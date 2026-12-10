@@ -1,0 +1,653 @@
+from __future__ import annotations
+
+import asyncio
+import base64
+import hashlib
+import json
+import mimetypes
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Awaitable, Callable
+
+import httpx
+
+from ..config import RESERVE_DRIVE_BYTES
+
+DRIVE_API = "https://www.googleapis.com/drive/v3"
+DRIVE_UPLOAD_API = "https://www.googleapis.com/upload/drive/v3"
+DRIVE_WEB_FILES_API = "https://clients6.google.com/drive/v2internal"
+DRIVE_WEB_UPLOAD_API = "https://clients6.google.com/upload/drive/v2internal"
+DRIVE_WEB_ORIGIN = "https://drive.google.com"
+DRIVE_WEB_API_KEY = "AIzaSyD_InbmSFufIEps5UAt2NmB_3LvBH3Sz_8"
+TOKEN_URL = "https://oauth2.googleapis.com/token"
+FOLDER_MIME = "application/vnd.google-apps.folder"
+FIELDS = "id,name,mimeType,size,parents,webViewLink,webContentLink"
+MULTIPART_MAX = 5 * 1024 * 1024
+UPLOAD_CHUNK_SIZE = 8 * 1024 * 1024
+
+QUOTA_ERROR_MARKERS = (
+    "storagequotaexceeded",
+    "quotaexceeded",
+    "teamdrivefilelimitexceeded",
+    "insufficient storage",
+    "domainpolicy",
+)
+
+TRANSIENT_RATE_MARKERS = (
+    "ratelimitexceeded",
+    "userratelimitexceeded",
+    "sharingratelimitexceeded",
+    "backenderror",
+    "internalerror",
+)
+
+
+class DriveQuotaExceededError(RuntimeError):
+    def __init__(self, account_id: str, message: str) -> None:
+        super().__init__(message)
+        self.account_id = account_id
+
+
+class DriveAuthExpiredError(RuntimeError):
+    def __init__(self, account_id: str, message: str) -> None:
+        super().__init__(message)
+        self.account_id = account_id
+
+
+class AllDriveAccountsExhaustedError(RuntimeError):
+    pass
+
+
+def _is_quota_error(status_code: int, body: str) -> bool:
+    low = (body or "").lower()
+    if status_code in (403, 507) and any(m in low for m in QUOTA_ERROR_MARKERS):
+        return True
+    return False
+
+
+def _is_transient_rate(status_code: int, body: str) -> bool:
+    if status_code in (429, 500, 502, 503, 504):
+        return True
+    if status_code == 403:
+        low = (body or "").lower()
+        return any(m in low for m in TRANSIENT_RATE_MARKERS) and not _is_quota_error(status_code, body)
+    return False
+
+
+def _q_escape(value: str) -> str:
+    return str(value).replace("\\", "\\\\").replace("'", "\\'")
+
+
+def _multipart_body(boundary: str, metadata: dict[str, Any], mime: str, raw: bytes) -> bytes:
+    return b"".join([
+        f"--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n".encode("utf-8"),
+        json.dumps(metadata, ensure_ascii=False).encode("utf-8"),
+        f"\r\n--{boundary}\r\nContent-Type: {mime}\r\n\r\n".encode("utf-8"),
+        raw,
+        f"\r\n--{boundary}--\r\n".encode("utf-8"),
+    ])
+
+
+def _read_at(fh: Any, offset: int, length: int) -> bytes:
+    fh.seek(offset)
+    return fh.read(length)
+
+
+def _sapisid_hash(cookies: dict[str, str], origin: str = DRIVE_WEB_ORIGIN) -> str:
+    ts = str(int(time.time()))
+    parts: list[str] = []
+    if cookies.get("SAPISID"):
+        d = hashlib.sha1(f"{ts} {cookies['SAPISID']} {origin}".encode("utf-8")).hexdigest()
+        parts.append(f"SAPISIDHASH {ts}_{d}")
+    if cookies.get("__Secure-1PAPISID"):
+        d = hashlib.sha1(f"{ts} {cookies['__Secure-1PAPISID']} {origin}".encode("utf-8")).hexdigest()
+        parts.append(f"SAPISID1PHASH {ts}_{d}")
+    if cookies.get("__Secure-3PAPISID"):
+        d = hashlib.sha1(f"{ts} {cookies['__Secure-3PAPISID']} {origin}".encode("utf-8")).hexdigest()
+        parts.append(f"SAPISID3PHASH {ts}_{d}")
+    return " ".join(parts)
+
+
+@dataclass
+class DriveAccount:
+    id: str
+    email: str = ""
+    displayName: str = ""
+    authMode: str = "oauth"
+    priority: int = 1
+    quotaTotal: int = 0
+    quotaUsed: int = 0
+    quotaFree: int = 0
+    accessToken: str = ""
+    expiresAt: float = 0.0
+    refreshToken: str = ""
+    clientId: str = ""
+    clientSecret: str = ""
+    cookies: dict[str, str] = field(default_factory=dict)
+    apiKeys: dict[str, str] = field(default_factory=dict)
+    authHeaders: dict[str, str] = field(default_factory=dict)
+    authuser: str = "0"
+    status: str = "OK"  # OK | QUOTA_FULL | RELOGIN_REQUIRED
+
+
+class DriveAccountPool:
+    def __init__(self, safety_buffer_bytes: int = RESERVE_DRIVE_BYTES) -> None:
+        self.safety_buffer_bytes = max(50 * 1024 * 1024, int(safety_buffer_bytes))
+        self.accounts: dict[str, DriveAccount] = {}
+        self._lock = asyncio.Lock()
+
+    def sync_accounts(self, raw_accounts: list[dict[str, Any]], *, safety_buffer_bytes: int | None = None) -> None:
+        if safety_buffer_bytes is not None:
+            self.safety_buffer_bytes = max(50 * 1024 * 1024, int(safety_buffer_bytes))
+        new_map: dict[str, DriveAccount] = {}
+        for item in raw_accounts or []:
+            aid = str(item.get("id") or "")
+            if not aid:
+                continue
+            prev = self.accounts.get(aid)
+            prev_status = prev.status if prev else "OK"
+            incoming_status = str(item.get("authState") or prev_status or "OK")
+            if prev and prev.status == "QUOTA_FULL" and incoming_status == "OK":
+                # Keep QUOTA_FULL if quotaFree didn't increase
+                if int(item.get("quotaFree") or 0) <= self.safety_buffer_bytes:
+                    incoming_status = "QUOTA_FULL"
+            new_map[aid] = DriveAccount(
+                id=aid,
+                email=str(item.get("email") or ""),
+                displayName=str(item.get("displayName") or ""),
+                authMode=str(item.get("authMode") or "oauth"),
+                priority=int(item.get("priority") or 100),
+                quotaTotal=int(item.get("quotaTotal") or 0),
+                quotaUsed=int(item.get("quotaUsed") or 0),
+                quotaFree=int(item.get("quotaFree") or 0),
+                accessToken=str(item.get("accessToken") or ""),
+                expiresAt=float(item.get("expiresAt") or 0),
+                refreshToken=str(item.get("refreshToken") or ""),
+                clientId=str(item.get("clientId") or ""),
+                clientSecret=str(item.get("clientSecret") or ""),
+                cookies=dict(item.get("cookies") or {}),
+                apiKeys=dict(item.get("apiKeys") or {}),
+                authHeaders=dict(item.get("authHeaders") or {}),
+                authuser=str(item.get("authuser") or "0"),
+                status=incoming_status,
+            )
+        self.accounts = new_map
+
+    def pick_account(self, required_bytes: int = 0, *, preferred_id: str = "", exclude_ids: set[str] | None = None) -> DriveAccount | None:
+        excluded = exclude_ids or set()
+        ordered = sorted(self.accounts.values(), key=lambda a: (a.priority, a.id))
+        if preferred_id and preferred_id in self.accounts:
+            pref = self.accounts[preferred_id]
+            ordered = [pref] + [a for a in ordered if a.id != preferred_id]
+
+        for acc in ordered:
+            if acc.id in excluded:
+                continue
+            if acc.status in {"QUOTA_FULL", "RELOGIN_REQUIRED"}:
+                continue
+            if acc.quotaTotal > 0 and (acc.quotaFree - self.safety_buffer_bytes) < required_bytes:
+                continue
+            return acc
+        return None
+
+    def mark_quota_full(self, account_id: str) -> None:
+        if account_id in self.accounts:
+            self.accounts[account_id].status = "QUOTA_FULL"
+
+    def mark_relogin_required(self, account_id: str) -> None:
+        if account_id in self.accounts:
+            self.accounts[account_id].status = "RELOGIN_REQUIRED"
+
+    def update_token(self, account_id: str, access_token: str, expires_at: float) -> None:
+        if account_id in self.accounts:
+            acc = self.accounts[account_id]
+            acc.accessToken = access_token
+            acc.expiresAt = expires_at
+            if acc.status == "RELOGIN_REQUIRED":
+                acc.status = "OK"
+
+    def deduct_quota_estimate(self, account_id: str, uploaded_bytes: int) -> None:
+        if account_id in self.accounts:
+            acc = self.accounts[account_id]
+            if acc.quotaTotal > 0:
+                acc.quotaUsed += uploaded_bytes
+                acc.quotaFree = max(0, acc.quotaFree - uploaded_bytes)
+
+
+class DriveUploader:
+    def __init__(
+        self,
+        *,
+        token_refresh_cb: Callable[[str], Awaitable[dict[str, Any] | None]] | None = None,
+        next_account_cb: Callable[[str, int], Awaitable[list[dict[str, Any]] | None]] | None = None,
+    ) -> None:
+        self.token_refresh_cb = token_refresh_cb
+        self.next_account_cb = next_account_cb
+        self._folder_cache: dict[tuple[str, str, str], str] = {}
+        self._folder_locks: dict[tuple[str, str, str], asyncio.Lock] = {}
+        self._refresh_locks: dict[str, asyncio.Lock] = {}
+        self._client = httpx.AsyncClient(
+            timeout=httpx.Timeout(connect=20.0, read=180.0, write=180.0, pool=60.0),
+            limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+            follow_redirects=True,
+        )
+
+    async def close(self) -> None:
+        await self._client.aclose()
+
+    def _folder_lock(self, account_id: str, parent_id: str, name: str) -> asyncio.Lock:
+        key = (account_id, parent_id, name.casefold())
+        if key not in self._folder_locks:
+            self._folder_locks[key] = asyncio.Lock()
+        return self._folder_locks[key]
+
+    async def _refresh_oauth_token(self, acc: DriveAccount) -> str:
+        lock = self._refresh_locks.setdefault(acc.id, asyncio.Lock())
+        async with lock:
+            # 1. Local refresh if refreshToken + clientId provided
+            if acc.refreshToken and acc.clientId:
+                data = {
+                    "client_id": acc.clientId,
+                    "refresh_token": acc.refreshToken,
+                    "grant_type": "refresh_token",
+                }
+                if acc.clientSecret:
+                    data["client_secret"] = acc.clientSecret
+                resp = await self._client.post(TOKEN_URL, data=data)
+                if resp.status_code < 400:
+                    payload = resp.json()
+                    acc.accessToken = str(payload.get("access_token") or "")
+                    acc.expiresAt = time.time() * 1000 + max(60, int(payload.get("expires_in") or 3600) - 60) * 1000
+                    return acc.accessToken
+
+            # 2. Ask Local Server via Cloudflare Relay
+            if self.token_refresh_cb:
+                refreshed = await self.token_refresh_cb(acc.id)
+                if refreshed and refreshed.get("accessToken"):
+                    acc.accessToken = str(refreshed["accessToken"])
+                    acc.expiresAt = float(refreshed.get("expiresAt") or (time.time() * 1000 + 3000 * 1000))
+                    return acc.accessToken
+
+            raise DriveAuthExpiredError(acc.id, f"Không thể làm mới token cho Drive account {acc.email or acc.id}")
+
+    async def _ensure_valid_token(self, acc: DriveAccount, *, force: bool = False) -> str:
+        if acc.authMode == "web_session":
+            return _sapisid_hash(acc.cookies) or f"Bearer {acc.accessToken}"
+        now_ms = time.time() * 1000
+        if not force and acc.accessToken and (not acc.expiresAt or acc.expiresAt > now_ms + 60_000):
+            return acc.accessToken
+        return await self._refresh_oauth_token(acc)
+
+    async def _oauth_request(self, acc: DriveAccount, method: str, url: str, **kwargs: Any) -> httpx.Response:
+        extra_headers = dict(kwargs.pop("headers", None) or {})
+        for attempt in range(4):
+            token = await self._ensure_valid_token(acc, force=(attempt > 0 and kwargs.pop("_force_refresh", False)))
+            headers = {"Authorization": f"Bearer {token}", **extra_headers}
+            resp = await self._client.request(method, url, headers=headers, **kwargs)
+            if resp.status_code == 401 and attempt == 0:
+                await self._ensure_valid_token(acc, force=True)
+                continue
+            if resp.status_code == 401:
+                raise DriveAuthExpiredError(acc.id, f"Drive OAuth 401 Unauthorized ({acc.email})")
+            if _is_quota_error(resp.status_code, resp.text[:600]):
+                raise DriveQuotaExceededError(acc.id, f"Drive account {acc.email or acc.id} hết dung lượng/quota: {resp.text[:200]}")
+            if _is_transient_rate(resp.status_code, resp.text[:600]) and attempt < 3:
+                await asyncio.sleep(min(2 ** attempt, 8))
+                continue
+            if resp.status_code >= 400:
+                raise RuntimeError(f"Drive API HTTP {resp.status_code}: {resp.text[:300]}")
+            return resp
+        raise RuntimeError("Drive API request failed after retries")
+
+    def _web_headers(self, acc: DriveAccount, extra: dict[str, str] | None = None) -> dict[str, str]:
+        cookie_str = "; ".join(f"{k}={v}" for k, v in (acc.cookies or {}).items() if k and v)
+        auth = _sapisid_hash(acc.cookies) or (f"Bearer {acc.accessToken}" if acc.accessToken else "")
+        headers = {
+            "origin": DRIVE_WEB_ORIGIN,
+            "referer": f"{DRIVE_WEB_ORIGIN}/",
+            "x-goog-authuser": str(acc.authuser or "0"),
+            **({"cookie": cookie_str} if cookie_str else {}),
+            **({"Authorization": auth} if auth else {}),
+        }
+        if extra:
+            headers.update(extra)
+        return headers
+
+    def _web_key(self, acc: DriveAccount) -> str:
+        keys = acc.apiKeys or {}
+        return str(keys.get("drivefrontend-pa.clients6.google.com") or keys.get("clients6.google.com") or DRIVE_WEB_API_KEY)
+
+    async def ensure_folder_path(self, acc: DriveAccount, relative_dir: str, root_id: str = "root") -> str:
+        parts = [p for p in str(relative_dir or "").replace("\\", "/").strip("/").split("/") if p and p not in {".", ".."}]
+        current = root_id or "root"
+        for part in parts:
+            cache_key = (acc.id, current, part.casefold())
+            if cache_key in self._folder_cache:
+                current = self._folder_cache[cache_key]
+                continue
+            async with self._folder_lock(acc.id, current, part):
+                if cache_key in self._folder_cache:
+                    current = self._folder_cache[cache_key]
+                    continue
+                if acc.authMode == "web_session":
+                    fid = await self._web_find_or_create_folder(acc, current, part)
+                else:
+                    fid = await self._oauth_find_or_create_folder(acc, current, part)
+                self._folder_cache[cache_key] = fid
+                current = fid
+        return current
+
+    async def _oauth_find_or_create_folder(self, acc: DriveAccount, parent_id: str, name: str) -> str:
+        q = f"'{_q_escape(parent_id)}' in parents and name='{_q_escape(name)}' and mimeType='{FOLDER_MIME}' and trashed=false"
+        resp = await self._oauth_request(
+            acc,
+            "GET",
+            f"{DRIVE_API}/files",
+            params={"q": q, "fields": "files(id,name)", "supportsAllDrives": "true", "includeItemsFromAllDrives": "true", "pageSize": "5"},
+        )
+        match = next(iter(resp.json().get("files") or []), None)
+        if match:
+            return str(match["id"])
+        created = await self._oauth_request(
+            acc,
+            "POST",
+            f"{DRIVE_API}/files",
+            params={"fields": FIELDS, "supportsAllDrives": "true"},
+            json={"name": name, "mimeType": FOLDER_MIME, "parents": [parent_id]},
+        )
+        return str(created.json()["id"])
+
+    async def _web_find_or_create_folder(self, acc: DriveAccount, parent_id: str, name: str) -> str:
+        key = self._web_key(acc)
+        q = f"'{_q_escape(parent_id)}' in parents and title='{_q_escape(name)}' and mimeType='{FOLDER_MIME}' and trashed = false"
+        resp = await self._client.get(
+            f"{DRIVE_WEB_FILES_API}/files",
+            params={"supportsTeamDrives": "true", "includeTeamDriveItems": "true", "q": q, "fields": "items(id,title)", "key": key},
+            headers=self._web_headers(acc),
+        )
+        if resp.status_code in (401, 403):
+            if _is_quota_error(resp.status_code, resp.text):
+                raise DriveQuotaExceededError(acc.id, resp.text[:200])
+            raise DriveAuthExpiredError(acc.id, "Drive web session expired")
+        body = json.loads(resp.text.lstrip(")]}'\n") or "{}")
+        match = next(iter(body.get("items") or []), None)
+        if match:
+            return str(match["id"])
+        created = await self._client.post(
+            f"{DRIVE_WEB_FILES_API}/files",
+            params={"supportsTeamDrives": "true", "fields": "id,title", "key": key},
+            headers=self._web_headers(acc),
+            json={"title": name, "mimeType": FOLDER_MIME, "parents": [{"id": parent_id}]},
+        )
+        if created.status_code >= 400:
+            raise RuntimeError(f"Drive web create folder error {created.status_code}: {created.text[:200]}")
+        c_body = json.loads(created.text.lstrip(")]}'\n") or "{}")
+        return str(c_body["id"])
+
+    async def upload_file(
+        self,
+        acc: DriveAccount,
+        local_path: Path,
+        drive_relative_dir: str,
+        *,
+        remote_name: str | None = None,
+        replace_existing: bool = False,
+        progress_cb: Callable[[int, int], Awaitable[None]] | None = None,
+    ) -> dict[str, Any]:
+        if not local_path.is_file():
+            raise FileNotFoundError(f"Local file not found: {local_path}")
+        parent_id = await self.ensure_folder_path(acc, drive_relative_dir)
+        name = remote_name or local_path.name
+        size = local_path.stat().st_size
+        mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
+
+        if acc.authMode == "web_session":
+            return await self._web_upload_file(acc, local_path, parent_id, name, mime, size, progress_cb)
+
+        existing_id = ""
+        if replace_existing:
+            q = f"'{_q_escape(parent_id)}' in parents and name='{_q_escape(name)}' and trashed=false"
+            list_resp = await self._oauth_request(
+                acc,
+                "GET",
+                f"{DRIVE_API}/files",
+                params={"q": q, "fields": "files(id,name)", "supportsAllDrives": "true", "includeItemsFromAllDrives": "true", "pageSize": "2"},
+            )
+            hit = next(iter(list_resp.json().get("files") or []), None)
+            if hit:
+                existing_id = str(hit["id"])
+
+        meta_dict: dict[str, Any] = {"name": name}
+        if not existing_id:
+            meta_dict["parents"] = [parent_id]
+
+        if size <= MULTIPART_MAX:
+            boundary = f"ctbcap-drv-{int(time.time() * 1000)}"
+            raw = await asyncio.to_thread(local_path.read_bytes)
+            body = _multipart_body(boundary, meta_dict, mime, raw)
+            method = "PATCH" if existing_id else "POST"
+            url = f"{DRIVE_UPLOAD_API}/files/{existing_id}" if existing_id else f"{DRIVE_UPLOAD_API}/files"
+            resp = await self._oauth_request(
+                acc,
+                method,
+                url,
+                params={"uploadType": "multipart", "fields": FIELDS, "supportsAllDrives": "true"},
+                headers={"Content-Type": f"multipart/related; boundary={boundary}"},
+                content=body,
+            )
+            if progress_cb:
+                await progress_cb(size, size)
+            data = resp.json()
+            return {
+                "fileId": data.get("id"),
+                "name": data.get("name") or name,
+                "size": int(data.get("size") or size),
+                "driveFolderId": parent_id,
+                "webViewLink": data.get("webViewLink") or f"https://drive.google.com/drive/folders/{parent_id}",
+                "driveAccountId": acc.id,
+                "driveAccountEmail": acc.email,
+            }
+
+        # Resumable upload (> 5MB)
+        method = "PATCH" if existing_id else "POST"
+        url = f"{DRIVE_UPLOAD_API}/files/{existing_id}" if existing_id else f"{DRIVE_UPLOAD_API}/files"
+        init = await self._oauth_request(
+            acc,
+            method,
+            url,
+            params={"uploadType": "resumable", "fields": FIELDS, "supportsAllDrives": "true"},
+            headers={
+                "Content-Type": "application/json; charset=UTF-8",
+                "X-Upload-Content-Type": mime,
+                "X-Upload-Content-Length": str(size),
+            },
+            content=json.dumps(meta_dict),
+        )
+        session_uri = init.headers.get("Location") or init.headers.get("location")
+        if not session_uri:
+            raise RuntimeError("Drive resumable session URI missing")
+
+        offset = 0
+        with local_path.open("rb") as fh:
+            while offset < size:
+                data = await asyncio.to_thread(_read_at, fh, offset, min(UPLOAD_CHUNK_SIZE, size - offset))
+                if not data:
+                    break
+                end = offset + len(data) - 1
+                for attempt in range(5):
+                    token = await self._ensure_valid_token(acc)
+                    resp = await self._client.put(
+                        session_uri,
+                        headers={
+                            "Authorization": f"Bearer {token}",
+                            "Content-Length": str(len(data)),
+                            "Content-Range": f"bytes {offset}-{end}/{size}",
+                        },
+                        content=data,
+                    )
+                    if resp.status_code in (200, 201):
+                        if progress_cb:
+                            await progress_cb(size, size)
+                        res_json = resp.json()
+                        return {
+                            "fileId": res_json.get("id"),
+                            "name": res_json.get("name") or name,
+                            "size": int(res_json.get("size") or size),
+                            "driveFolderId": parent_id,
+                            "webViewLink": res_json.get("webViewLink") or f"https://drive.google.com/drive/folders/{parent_id}",
+                            "driveAccountId": acc.id,
+                            "driveAccountEmail": acc.email,
+                        }
+                    if resp.status_code == 308:
+                        rng = resp.headers.get("Range") or resp.headers.get("range") or ""
+                        next_offset = int(rng.rsplit("-", 1)[1]) + 1 if "-" in rng else end + 1
+                        offset = next_offset
+                        if progress_cb:
+                            await progress_cb(offset, size)
+                        break
+                    if resp.status_code == 401 and attempt == 0:
+                        await self._ensure_valid_token(acc, force=True)
+                        continue
+                    if resp.status_code == 401:
+                        raise DriveAuthExpiredError(acc.id, "Drive OAuth 401 during chunk upload")
+                    if _is_quota_error(resp.status_code, resp.text[:500]):
+                        raise DriveQuotaExceededError(acc.id, f"Quota exceeded on {acc.email}: {resp.text[:200]}")
+                    if _is_transient_rate(resp.status_code, resp.text[:500]) and attempt < 4:
+                        await asyncio.sleep(min(2 ** attempt, 8))
+                        continue
+                    raise RuntimeError(f"Drive chunk upload error HTTP {resp.status_code}: {resp.text[:300]}")
+        raise RuntimeError("Drive resumable upload ended unexpectedly")
+
+    async def _web_upload_file(
+        self,
+        acc: DriveAccount,
+        local_path: Path,
+        parent_id: str,
+        name: str,
+        mime: str,
+        size: int,
+        progress_cb: Callable[[int, int], Awaitable[None]] | None,
+    ) -> dict[str, Any]:
+        key = self._web_key(acc)
+        init_payload = json.dumps({"title": name, "mimeType": mime, "parents": [{"id": parent_id}]})
+        init = await self._client.post(
+            f"{DRIVE_WEB_UPLOAD_API}/files",
+            params={"uploadType": "resumable", "supportsTeamDrives": "true", "key": key},
+            headers=self._web_headers(acc, {
+                "content-type": "application/json",
+                "x-upload-content-type": mime,
+                "x-upload-content-length": str(size),
+            }),
+            content=init_payload,
+        )
+        if _is_quota_error(init.status_code, init.text):
+            raise DriveQuotaExceededError(acc.id, init.text[:200])
+        if init.status_code in (401, 403):
+            raise DriveAuthExpiredError(acc.id, "Drive web session expired")
+        session_uri = init.headers.get("Location") or init.headers.get("location")
+        if not session_uri:
+            raise RuntimeError("Drive web resumable session missing")
+
+        offset = 0
+        with local_path.open("rb") as fh:
+            while offset < size:
+                data = await asyncio.to_thread(_read_at, fh, offset, min(UPLOAD_CHUNK_SIZE, size - offset))
+                if not data:
+                    break
+                end = offset + len(data) - 1
+                resp = await self._client.put(
+                    session_uri,
+                    headers=self._web_headers(acc, {
+                        "content-length": str(len(data)),
+                        "content-range": f"bytes {offset}-{end}/{size}",
+                        "content-type": mime,
+                    }),
+                    content=data,
+                )
+                if resp.status_code in (200, 201):
+                    if progress_cb:
+                        await progress_cb(size, size)
+                    body = json.loads(resp.text.lstrip(")]}'\n") or "{}")
+                    return {
+                        "fileId": body.get("id") or "",
+                        "name": body.get("title") or name,
+                        "size": size,
+                        "driveFolderId": parent_id,
+                        "webViewLink": f"https://drive.google.com/drive/folders/{parent_id}",
+                        "driveAccountId": acc.id,
+                        "driveAccountEmail": acc.email,
+                    }
+                if resp.status_code == 308:
+                    rng = resp.headers.get("Range") or resp.headers.get("range") or ""
+                    offset = int(rng.rsplit("-", 1)[1]) + 1 if "-" in rng else end + 1
+                    if progress_cb:
+                        await progress_cb(offset, size)
+                    continue
+                if _is_quota_error(resp.status_code, resp.text):
+                    raise DriveQuotaExceededError(acc.id, resp.text[:200])
+                raise RuntimeError(f"Drive web upload error HTTP {resp.status_code}: {resp.text[:200]}")
+        raise RuntimeError("Drive web upload ended early")
+
+    async def upload_with_failover(
+        self,
+        pool: DriveAccountPool,
+        local_path: Path,
+        drive_relative_dir: str,
+        *,
+        preferred_account_id: str = "",
+        remote_name: str | None = None,
+        replace_existing: bool = False,
+        on_log: Callable[[str], None] | None = None,
+        on_failover: Callable[[str, str, str], Awaitable[None]] | None = None,
+        progress_cb: Callable[[int, int], Awaitable[None]] | None = None,
+    ) -> dict[str, Any]:
+        """
+        Upload a file using DriveAccountPool.
+        Automatically switches to the next eligible Drive account on quota errors.
+        """
+        size = local_path.stat().st_size
+        tried_ids: set[str] = set()
+        current_pref = preferred_account_id
+
+        while True:
+            acc = pool.pick_account(required_bytes=size, preferred_id=current_pref, exclude_ids=tried_ids)
+            if not acc and self.next_account_cb:
+                extra = await self.next_account_cb(current_pref, size)
+                if extra:
+                    pool.sync_accounts(extra)
+                    acc = pool.pick_account(required_bytes=size, preferred_id=current_pref, exclude_ids=tried_ids)
+            if not acc:
+                raise AllDriveAccountsExhaustedError(
+                    "Tất cả tài khoản Google Drive trong Pool đã hết dung lượng hoặc hết hạn đăng nhập."
+                )
+
+            try:
+                res = await self.upload_file(
+                    acc,
+                    local_path,
+                    drive_relative_dir,
+                    remote_name=remote_name,
+                    replace_existing=replace_existing,
+                    progress_cb=progress_cb,
+                )
+                pool.deduct_quota_estimate(acc.id, size)
+                return res
+            except DriveQuotaExceededError as q_err:
+                tried_ids.add(acc.id)
+                pool.mark_quota_full(acc.id)
+                if on_log:
+                    on_log(f"[Drive Pool] Tài khoản {acc.email or acc.id} đã hết quota ({q_err}). Đang chuyển sang tài khoản tiếp theo...")
+                next_acc = pool.pick_account(required_bytes=size, exclude_ids=tried_ids)
+                if on_failover:
+                    await on_failover(acc.id, next_acc.id if next_acc else "", "QUOTA_FULL")
+                current_pref = next_acc.id if next_acc else ""
+            except DriveAuthExpiredError as a_err:
+                tried_ids.add(acc.id)
+                pool.mark_relogin_required(acc.id)
+                if on_log:
+                    on_log(f"[Drive Pool] Tài khoản {acc.email or acc.id} hết phiên đăng nhập ({a_err}). Chuyển tài khoản khác...")
+                next_acc = pool.pick_account(required_bytes=size, exclude_ids=tried_ids)
+                if on_failover:
+                    await on_failover(acc.id, next_acc.id if next_acc else "", "RELOGIN_REQUIRED")
+                current_pref = next_acc.id if next_acc else ""

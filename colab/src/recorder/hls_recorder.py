@@ -1,0 +1,608 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import shutil
+import subprocess
+import time
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Awaitable, Callable
+
+from ..config import DEFAULT_SPLIT_MINUTES, MIN_PART_SECONDS, SESSION_GAP_MINUTES
+from ..merger import (
+    PartCoalescer,
+    PendingFragment,
+    async_concat_media_files,
+    get_disk_free,
+    probe_media_info,
+    should_skip_merge_due_to_space,
+)
+from ..providers.drive_uploader import (
+    AllDriveAccountsExhaustedError,
+    DriveAccountPool,
+    DriveUploader,
+)
+from ..session_manager import SmartSessionManager, StreamSession
+
+
+@dataclass
+class RecordJobState:
+    job_id: str
+    session_id: str
+    username: str
+    platform: str
+    quality_label: str
+    quality_url: str
+    headers: dict[str, str] = field(default_factory=dict)
+    options: dict[str, Any] = field(default_factory=dict)
+    status: str = "queued"  # queued | recording | merging | uploading | waiting_target_account | completed | failed | cancelled
+    step: str = "queued"
+    current_file: str = ""
+    bytes_done: int = 0
+    speed: float = 0.0
+    error: str = ""
+    logs: list[str] = field(default_factory=list)
+    created_at: float = field(default_factory=time.time)
+    updated_at: float = field(default_factory=time.time)
+    stop_requested: bool = False
+    finalize_on_stop: bool = False
+    retry_event: asyncio.Event = field(default_factory=asyncio.Event)
+
+    def log(self, message: str) -> None:
+        ts = time.strftime("%H:%M:%S")
+        line = f"[{ts}] {message}"
+        self.logs.append(line)
+        if len(self.logs) > 1000:
+            self.logs = self.logs[-1000:]
+        self.updated_at = time.time()
+
+    def view(self, session: StreamSession | None = None) -> dict[str, Any]:
+        sess_pub = session.to_public_dict() if session else {}
+        return {
+            "jobId": self.job_id,
+            "id": self.job_id,
+            "sessionId": self.session_id,
+            "username": self.username,
+            "platform": self.platform,
+            "qualityLabel": self.quality_label,
+            "status": self.status,
+            "step": self.step,
+            "currentFile": self.current_file,
+            "bytesDone": self.bytes_done,
+            "speed": self.speed,
+            "error": self.error,
+            "logs": self.logs[-300:],
+            "createdAt": self.created_at,
+            "updatedAt": self.updated_at,
+            "parts": sess_pub.get("parts", []),
+            "uploadedParts": sess_pub.get("uploadedParts", []),
+            "driveRelativeDir": sess_pub.get("driveRelativeDir", ""),
+            "driveAccountEmail": sess_pub.get("activeDriveEmail", ""),
+            "driveFolderUrl": (
+                f"https://drive.google.com/drive/folders/{sess_pub['driveFoldersByAccount'][sess_pub['activeDriveAccountId']]}"
+                if sess_pub.get("activeDriveAccountId")
+                and sess_pub.get("driveFoldersByAccount", {}).get(sess_pub["activeDriveAccountId"])
+                else ""
+            ),
+            "reconnectCount": sess_pub.get("reconnectCount", 0),
+        }
+
+
+class RecordJobManager:
+    def __init__(
+        self,
+        session_manager: SmartSessionManager | None = None,
+        drive_pool: DriveAccountPool | None = None,
+        drive_uploader: DriveUploader | None = None,
+    ) -> None:
+        self.session_manager = session_manager or SmartSessionManager()
+        self.drive_pool = drive_pool or DriveAccountPool()
+        self.drive_uploader = drive_uploader or DriveUploader()
+        self.jobs: dict[str, RecordJobState] = {}
+        self._tasks: dict[str, asyncio.Task] = {}
+        self._coalescers: dict[str, PartCoalescer] = {}
+        self._upload_queues: dict[str, asyncio.Queue[Path | None]] = {}
+        self._upload_workers: dict[str, asyncio.Task] = {}
+        self._session_locks: dict[str, asyncio.Lock] = {}
+        self._active_procs: dict[str, subprocess.Popen] = {}
+        self.request_fresh_url_cb: Callable[[str, str, str, str], Awaitable[dict[str, Any] | None]] | None = None
+        self.notify_cb: Callable[[str, dict[str, Any]], Awaitable[None]] | None = None
+
+    def active_job_count(self) -> int:
+        return sum(
+            1 for j in self.jobs.values()
+            if j.status in {"queued", "recording", "merging", "uploading", "waiting_target_account"}
+        )
+
+    def sync_drive_pool(self, payload: dict[str, Any]) -> None:
+        accounts = payload.get("accounts") or []
+        settings = payload.get("poolSettings") or {}
+        buf = settings.get("safetyBufferBytes")
+        self.drive_pool.sync_accounts(accounts, safety_buffer_bytes=buf)
+        for job in self.jobs.values():
+            if job.status == "waiting_target_account":
+                job.retry_event.set()
+
+    def update_drive_token(self, account_id: str, access_token: str, expires_at: float) -> None:
+        self.drive_pool.update_token(account_id, access_token, expires_at)
+        for job in self.jobs.values():
+            if job.status == "waiting_target_account":
+                job.retry_event.set()
+
+    def _get_coalescer(self, session_id: str, options: dict[str, Any]) -> PartCoalescer:
+        if session_id not in self._coalescers:
+            min_sec = int(options.get("minPartSeconds") or MIN_PART_SECONDS)
+            split_mode = str(options.get("splitMode") or "time")
+            split_time_min = int(options.get("splitTime") or DEFAULT_SPLIT_MINUTES)
+            target_sec = max(min_sec, split_time_min * 60) if split_mode == "time" else max(min_sec, 1800)
+            self._coalescers[session_id] = PartCoalescer(min_part_seconds=min_sec, target_part_seconds=target_sec)
+        return self._coalescers[session_id]
+
+    def _session_lock(self, session_id: str) -> asyncio.Lock:
+        if session_id not in self._session_locks:
+            self._session_locks[session_id] = asyncio.Lock()
+        return self._session_locks[session_id]
+
+    async def _emit(self, event_type: str, job: RecordJobState) -> None:
+        if self.notify_cb:
+            sess = self.session_manager.get(job.session_id)
+            try:
+                await self.notify_cb(event_type, {"jobId": job.job_id, "job": job.view(sess)})
+            except Exception:
+                pass
+
+    def start_record(self, payload: dict[str, Any]) -> RecordJobState:
+        if payload.get("drivePool"):
+            self.sync_drive_pool(payload["drivePool"])
+
+        username = str(payload.get("username") or "").strip()
+        platform = str(payload.get("platform") or "stripchat").strip().lower()
+        quality_url = str(payload.get("qualityUrl") or "").strip()
+        quality_label = str(payload.get("qualityLabel") or "Auto").strip()
+        stream_id = str(payload.get("streamId") or "").strip()
+        options = dict(payload.get("options") or {})
+        gap_minutes = int(options.get("sessionGapMinutes") or SESSION_GAP_MINUTES)
+
+        # Avoid duplicate active recording for same streamer
+        for existing in self.jobs.values():
+            if (
+                existing.username.lower() == username.lower()
+                and existing.platform == platform
+                and existing.status in {"queued", "recording", "merging", "uploading", "waiting_target_account"}
+            ):
+                return existing
+
+        session, resumed = self.session_manager.resolve_or_create_session(
+            platform,
+            username,
+            stream_id=stream_id,
+            quality_label=quality_label,
+            gap_minutes=gap_minutes,
+        )
+
+        job_id = str(payload.get("jobId") or f"rec_{uuid.uuid4().hex[:10]}")
+        job = RecordJobState(
+            job_id=job_id,
+            session_id=session.session_id,
+            username=username,
+            platform=platform,
+            quality_label=quality_label,
+            quality_url=quality_url,
+            headers=dict(payload.get("headers") or {}),
+            options=options,
+            status="queued",
+            step="initializing",
+        )
+        if resumed:
+            job.log(f"Phát hiện buổi stream gần nhất (< {gap_minutes}p). Tiếp tục ghi vào folder: {session.folder_name} (part #{session.next_part_index})")
+        else:
+            job.log(f"Bắt đầu buổi stream mới: {session.folder_name}")
+
+        self.jobs[job_id] = job
+        self._tasks[job_id] = asyncio.create_task(self._run_record_job(job))
+        return job
+
+    def stop_record(self, job_id_or_username: str, *, finalize: bool = False) -> bool:
+        target = None
+        if job_id_or_username in self.jobs:
+            target = self.jobs[job_id_or_username]
+        else:
+            for j in self.jobs.values():
+                if j.username.lower() == job_id_or_username.lower() and j.status in {"queued", "recording", "waiting_target_account"}:
+                    target = j
+                    break
+        if not target:
+            return False
+
+        target.stop_requested = True
+        target.finalize_on_stop = finalize
+        target.retry_event.set()
+        proc = self._active_procs.get(target.job_id)
+        if proc and proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        return True
+
+    async def finalize_session(self, session_id: str, job: RecordJobState | None = None) -> dict[str, Any]:
+        sess = self.session_manager.get(session_id)
+        if not sess:
+            return {"ok": False, "error": "Session not found"}
+
+        async with self._session_lock(session_id):
+            if sess.status == "completed":
+                return {"ok": True, "session": sess.to_public_dict()}
+            sess.status = "finalizing"
+            self.session_manager.save_session(sess)
+
+            if job:
+                job.status = "merging"
+                job.step = "finalizing"
+                job.log(f"Đang đóng buổi stream {sess.folder_name} và hoàn tất upload các đoạn cuối...")
+                await self._emit("progress", job)
+
+            # 1. Flush any remaining pending short fragments in PartCoalescer
+            coalescer = self._coalescers.get(session_id)
+            if coalescer:
+                leftover = coalescer.flush_all()
+                if leftover:
+                    await self._build_and_upload_group(sess, leftover, job)
+
+            # 2. Optional Full Session Merge if disk space permits and requested
+            opts = job.options if job else {}
+            merge_mode = str(opts.get("mergeMode") or "coalesce_and_full")
+            local_part_files = [
+                Path(sess.local_dir) / "parts" / p["fileName"]
+                for p in sess.parts
+                if (Path(sess.local_dir) / "parts" / p["fileName"]).is_file()
+            ]
+            if merge_mode == "coalesce_and_full" and len(local_part_files) > 1:
+                total_bytes = sum(p.stat().st_size for p in local_part_files)
+                skip, reason, _ = should_skip_merge_due_to_space(Path(sess.local_dir), total_bytes, opts)
+                if skip:
+                    if job:
+                        job.log(f"[Merge] Bỏ qua ghép file tổng: {reason}. Tất cả {len(sess.uploaded_parts)} đoạn đã lưu trên Drive.")
+                else:
+                    full_name = f"{sess.username}_{sess.folder_name}_FULL.mkv"
+                    full_path = Path(sess.local_dir) / full_name
+                    try:
+                        if job:
+                            job.log(f"[Merge] Đang ghép {len(local_part_files)} phần thành {full_name}...")
+                        await async_concat_media_files(local_part_files, full_path)
+                        if job:
+                            job.status = "uploading"
+                            job.current_file = full_name
+                            await self._emit("progress", job)
+                        up_res = await self._upload_file_with_pool(sess, full_path, full_name, job)
+                        sess.merged_full_file = up_res
+                        if job:
+                            job.log(f"[Drive] Đã upload file ghép tổng {full_name} lên {up_res.get('driveAccountEmail')}")
+                    except Exception as m_err:
+                        if job:
+                            job.log(f"[Merge] Lỗi ghép tổng (các part lẻ vẫn an toàn trên Drive): {m_err}")
+                    finally:
+                        full_path.unlink(missing_ok=True)
+
+            # 3. Upload final _session_manifest.json to primary Drive folder
+            await self._sync_manifest_to_drive(sess, job)
+
+            # 4. Cleanup local temp parts after confirmed Drive upload
+            for lf in local_part_files:
+                if any(u.get("fileName") == lf.name for u in sess.uploaded_parts):
+                    lf.unlink(missing_ok=True)
+
+            sess.status = "completed"
+            sess.ended_at = time.time()
+            self.session_manager.save_session(sess)
+            if job:
+                job.status = "completed"
+                job.step = "completed"
+                job.log(f"Hoàn tất buổi stream {sess.folder_name} ({len(sess.uploaded_parts)} đoạn trên Drive).")
+                await self._emit("done", job)
+
+            return {"ok": True, "session": sess.to_public_dict()}
+
+    async def _upload_file_with_pool(
+        self,
+        sess: StreamSession,
+        local_path: Path,
+        remote_name: str,
+        job: RecordJobState | None = None,
+        *,
+        replace_existing: bool = False,
+    ) -> dict[str, Any]:
+        while True:
+            try:
+                async def on_failover(old_id: str, next_id: str, reason: str) -> None:
+                    if job:
+                        job.log(f"[Drive Failover] Chuyển từ {old_id} -> {next_id or 'chờ acc mới'} ({reason})")
+                        await self._emit("progress", job)
+
+                return await self.drive_uploader.upload_with_failover(
+                    self.drive_pool,
+                    local_path,
+                    sess.drive_relative_dir,
+                    preferred_account_id=sess.active_drive_account_id,
+                    remote_name=remote_name,
+                    replace_existing=replace_existing,
+                    on_log=job.log if job else None,
+                    on_failover=on_failover,
+                )
+            except AllDriveAccountsExhaustedError as exc:
+                if not job:
+                    raise
+                job.status = "waiting_target_account"
+                job.step = "uploading"
+                job.error = str(exc)
+                job.log(f"[Drive Pool] {exc} — Đang chờ thêm/đổi tài khoản Google Drive...")
+                job.retry_event.clear()
+                await self._emit("progress", job)
+                await job.retry_event.wait()
+                if job.stop_requested and job.finalize_on_stop:
+                    raise
+                job.error = ""
+                job.status = "uploading"
+
+    async def _sync_manifest_to_drive(self, sess: StreamSession, job: RecordJobState | None = None) -> None:
+        if not sess.manifest_path().is_file() or not self.drive_pool.accounts:
+            return
+        try:
+            await self._upload_file_with_pool(
+                sess,
+                sess.manifest_path(),
+                "_session_manifest.json",
+                job,
+                replace_existing=True,
+            )
+        except Exception:
+            pass
+
+    async def _build_and_upload_group(
+        self,
+        sess: StreamSession,
+        group: list[PendingFragment],
+        job: RecordJobState | None = None,
+    ) -> None:
+        if not group:
+            return
+        ext = group[0].path.suffix or ".mkv"
+        idx, filename, part_path = self.session_manager.allocate_part_name(
+            sess.session_id,
+            quality_label=job.quality_label if job else sess.quality_label,
+            ext=ext,
+        )
+        if job:
+            job.current_file = filename
+            if len(group) > 1:
+                job.log(f"[Smart Merge] Đang ghép {len(group)} mảnh nhỏ -> {filename}...")
+        await async_concat_media_files([g.path for g in group], part_path)
+
+        # Clean raw files now that part_path is created
+        for g in group:
+            g.path.unlink(missing_ok=True)
+
+        size = part_path.stat().st_size if part_path.is_file() else 0
+        total_dur = sum(g.duration for g in group)
+        self.session_manager.record_part_created(
+            sess.session_id,
+            {
+                "index": idx,
+                "fileName": filename,
+                "size": size,
+                "duration": round(total_dur, 2),
+                "fragmentCount": len(group),
+                "createdAt": time.time(),
+            },
+        )
+
+        if job:
+            job.status = "uploading"
+            job.step = "uploading"
+            job.log(f"[Drive Upload] Đang tải lên {filename} ({size / (1024*1024):.1f} MB)...")
+            await self._emit("progress", job)
+
+        up_res = await self._upload_file_with_pool(sess, part_path, filename, job)
+        self.session_manager.record_part_uploaded(sess.session_id, {**up_res, "fileName": filename, "index": idx})
+        await self._sync_manifest_to_drive(sess, job)
+
+        if job:
+            job.bytes_done += size
+            job.log(f"[Drive] Đã tải lên {filename} -> {up_res.get('driveAccountEmail') or up_res.get('driveAccountId')}")
+            await self._emit("progress", job)
+
+        # Free disk if keeping full merge is not safe or disabled
+        opts = job.options if job else {}
+        merge_mode = str(opts.get("mergeMode") or "coalesce_and_full")
+        if merge_mode == "parts_only" or get_disk_free(part_path) < 4 * 1024 * 1024 * 1024:
+            part_path.unlink(missing_ok=True)
+
+    async def _run_record_job(self, job: RecordJobState) -> None:
+        sess = self.session_manager.get(job.session_id)
+        if not sess:
+            job.status = "failed"
+            job.error = "Session missing"
+            await self._emit("error", job)
+            return
+
+        coalescer = self._get_coalescer(sess.session_id, job.options)
+        raw_dir = Path(sess.local_dir) / "raw"
+        raw_dir.mkdir(parents=True, exist_ok=True)
+
+        split_mode = str(job.options.get("splitMode") or "time")
+        split_time_sec = max(60, int(job.options.get("splitTime") or DEFAULT_SPLIT_MINUTES) * 60)
+        split_size_bytes = max(50 * 1024 * 1024, int(job.options.get("splitSize") or 1024) * 1024 * 1024)
+
+        reconnect_attempts = 0
+        max_reconnects = int(job.options.get("maxReconnects") or 6)
+        processed_raw: set[str] = set()
+
+        try:
+            while not job.stop_requested:
+                if not job.quality_url and self.request_fresh_url_cb:
+                    fresh = await self.request_fresh_url_cb(job.job_id, job.username, job.platform, job.quality_label)
+                    if fresh and fresh.get("qualityUrl"):
+                        job.quality_url = str(fresh["qualityUrl"])
+                        if fresh.get("qualityLabel"):
+                            job.quality_label = str(fresh["qualityLabel"])
+                        if fresh.get("headers"):
+                            job.headers = dict(fresh["headers"])
+
+                if not job.quality_url:
+                    raise RuntimeError("Không lấy được stream URL hợp lệ cho streamer.")
+
+                run_tag = time.strftime("%Y%m%d_%H%M%S")
+                raw_pattern = (raw_dir / f"run_{run_tag}_%04d.mkv").as_posix()
+                seg_opt = ["-segment_size", str(split_size_bytes)] if split_mode == "size" else ["-segment_time", str(split_time_sec)]
+                ua = job.headers.get("User-Agent") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
+                hdr_lines = "".join(f"{k}: {v}\r\n" for k, v in job.headers.items() if k.lower() != "user-agent")
+
+                cmd = [
+                    "ffmpeg",
+                    "-y",
+                    "-loglevel",
+                    "warning",
+                    "-nostdin",
+                    "-user_agent",
+                    ua,
+                    *(["-headers", hdr_lines] if hdr_lines else []),
+                    "-reconnect", "1",
+                    "-reconnect_at_eof", "1",
+                    "-reconnect_on_network_error", "1",
+                    "-reconnect_on_http_error", "4xx,5xx",
+                    "-reconnect_streamed", "1",
+                    "-reconnect_delay_max", "5",
+                    "-rw_timeout", "15000000",
+                    "-live_start_index", "-9999",
+                    "-i", job.quality_url,
+                    "-codec", "copy",
+                    "-f", "segment",
+                    *seg_opt,
+                    "-segment_start_number", "1",
+                    "-reset_timestamps", "1",
+                    raw_pattern,
+                ]
+
+                job.status = "recording"
+                job.step = "recording"
+                job.log(f"Đang ghi {job.username} ({job.quality_label}) trên {os.environ.get('VAULTBOX_ENV', 'Colab')}...")
+                await self._emit("progress", job)
+
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                self._active_procs[job.job_id] = proc
+
+                last_emit = 0.0
+                while proc.poll() is None:
+                    if job.stop_requested:
+                        proc.terminate()
+                        break
+
+                    self.session_manager.touch_activity(sess.session_id)
+                    raw_files = sorted(raw_dir.glob("run_*.mkv"), key=lambda p: p.stat().st_mtime)
+                    # All files except the newest active one are finalized by ffmpeg segmenter
+                    if len(raw_files) > 1:
+                        for closed_file in raw_files[:-1]:
+                            if str(closed_file) in processed_raw:
+                                continue
+                            processed_raw.add(str(closed_file))
+                            info = await asyncio.to_thread(probe_media_info, closed_file)
+                            frag = PendingFragment(
+                                path=closed_file,
+                                duration=info["duration"],
+                                size=info["size"],
+                                signature=info["signature"],
+                            )
+                            groups = coalescer.push_fragment(frag)
+                            for grp in groups:
+                                await self._build_and_upload_group(sess, grp, job)
+                            job.status = "recording"
+                            job.step = "recording"
+
+                    now_m = time.monotonic()
+                    if now_m - last_emit >= 3.0:
+                        last_emit = now_m
+                        active_raw = raw_files[-1] if raw_files else None
+                        if active_raw and active_raw.is_file():
+                            job.current_file = active_raw.name
+                        await self._emit("progress", job)
+                    await asyncio.sleep(2.0)
+
+                rc = proc.wait()
+                self._active_procs.pop(job.job_id, None)
+                stderr_tail = ""
+                if proc.stderr:
+                    try:
+                        stderr_tail = proc.stderr.read()[-400:].strip()
+                    except Exception:
+                        pass
+
+                # Process any remaining closed raw files from this run
+                for remaining in sorted(raw_dir.glob("run_*.mkv"), key=lambda p: p.stat().st_mtime):
+                    if str(remaining) in processed_raw:
+                        continue
+                    processed_raw.add(str(remaining))
+                    if remaining.stat().st_size == 0:
+                        remaining.unlink(missing_ok=True)
+                        continue
+                    info = await asyncio.to_thread(probe_media_info, remaining)
+                    frag = PendingFragment(
+                        path=remaining,
+                        duration=info["duration"],
+                        size=info["size"],
+                        signature=info["signature"],
+                    )
+                    groups = coalescer.push_fragment(frag)
+                    for grp in groups:
+                        await self._build_and_upload_group(sess, grp, job)
+
+                if job.stop_requested:
+                    break
+
+                # Unexpected exit -> try refreshing URL and reconnecting within same session
+                reconnect_attempts += 1
+                if reconnect_attempts > max_reconnects:
+                    job.log(f"Luồng {job.username} kết thúc hoặc offline ({stderr_tail or f'code {rc}'}). Chuyển phiên sang grace_period ({SESSION_GAP_MINUTES}p).")
+                    break
+
+                job.log(f"FFmpeg ngắt kết nối (code {rc}). Thử lấy lại URL mới & reconnect ({reconnect_attempts}/{max_reconnects})...")
+                await self._emit("progress", job)
+                await asyncio.sleep(min(5 * reconnect_attempts, 20))
+                if self.request_fresh_url_cb:
+                    fresh = await self.request_fresh_url_cb(job.job_id, job.username, job.platform, job.quality_label)
+                    if fresh and fresh.get("online") is False:
+                        job.log(f"{job.username} đã offline. Giữ phiên ở chế độ chờ nối lại trong {SESSION_GAP_MINUTES} phút.")
+                        break
+                    if fresh and fresh.get("qualityUrl"):
+                        job.quality_url = str(fresh["qualityUrl"])
+                        if fresh.get("headers"):
+                            job.headers = dict(fresh["headers"])
+
+            if job.finalize_on_stop:
+                await self.finalize_session(sess.session_id, job)
+            else:
+                # Flush buffered short fragments into a safe part on Drive so nothing is lost,
+                # while keeping session in grace_period for 20 minutes in case streamer comes right back.
+                leftover = coalescer.flush_all()
+                if leftover:
+                    await self._build_and_upload_group(sess, leftover, job)
+                sess.status = "grace_period"
+                self.session_manager.save_session(sess)
+                job.status = "completed"
+                job.step = "grace_period"
+                job.log(f"Tạm xong lượt ghi. Folder {sess.folder_name} giữ mở {SESSION_GAP_MINUTES}p để tự gộp nếu stream quay lại.")
+                await self._emit("done", job)
+
+        except Exception as exc:
+            job.status = "failed"
+            job.step = "error"
+            job.error = str(exc)
+            job.log(f"Lỗi ghi hình: {exc}")
+            await self._emit("error", job)
