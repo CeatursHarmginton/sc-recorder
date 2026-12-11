@@ -140,20 +140,48 @@ class CloudPresenceWatcher:
         self.draining = bool(draining)
         self._wake_event.set()
 
+    @staticmethod
+    def _clean_valid_streamer(raw_s: Any) -> dict[str, Any] | None:
+        if not isinstance(raw_s, dict) or not raw_s.get("username"):
+            return None
+        raw_u = str(raw_s.get("username") or "").strip()
+        raw_p = str(raw_s.get("platform") or "stripchat").strip().lower()
+        if not raw_u or raw_u.startswith("#") or raw_p.startswith("#"):
+            return None
+        loved = bool(raw_s.get("loved"))
+        m_full = re.match(r"^(stripchat|chaturbate)\s+(\S+)(?:\s+(loved))?$", raw_u, re.IGNORECASE)
+        if m_full:
+            plat = m_full.group(1).lower()
+            clean_u = m_full.group(2)
+            loved = loved or bool(m_full.group(3))
+        else:
+            m_loved = re.match(r"^(\S+)\s+loved$", raw_u, re.IGNORECASE)
+            clean_u = m_loved.group(1) if m_loved else raw_u
+            loved = loved or bool(m_loved)
+            plat = raw_p
+        if plat in {"sc", "st", "stc"}:
+            plat = "stripchat"
+        elif plat in {"cb", "ctb"}:
+            plat = "chaturbate"
+        if plat not in {"stripchat", "chaturbate"}:
+            return None
+        if not re.match(r"^[A-Za-z0-9_.-]{2,64}$", clean_u):
+            return None
+        if clean_u.lower() in {"platform", "username"}:
+            return None
+        return {**raw_s, "platform": plat, "username": clean_u, "loved": loved}
+
+    @staticmethod
+    def _merge_prev_names_into_note(raw_note: str, prev_names: list[str]) -> str:
+        clean_names = [str(n).strip() for n in (prev_names or []) if str(n).strip()]
+        base_note = re.sub(r"\[Tên cũ:\s*[^\]]*\]\s*", "", str(raw_note or ""), flags=re.IGNORECASE).strip()
+        if not clean_names:
+            return base_note[:1000]
+        prefix = f"[Tên cũ: {', '.join(clean_names)}]"
+        return (f"{prefix} {base_note}" if base_note else prefix)[:1000]
+
     def assigned_count(self) -> int:
-        all_streamers = []
-        for raw_s in (self.config.get("streamers") or []):
-            if not isinstance(raw_s, dict) or not raw_s.get("username"):
-                continue
-            raw_u = str(raw_s.get("username") or "").strip()
-            raw_p = str(raw_s.get("platform") or "stripchat").strip().lower()
-            m_full = re.match(r"^(stripchat|chaturbate)\s+(\S+)(?:\s+loved)?$", raw_u, re.IGNORECASE)
-            if m_full:
-                all_streamers.append({**raw_s, "platform": m_full.group(1).lower(), "username": m_full.group(2)})
-            else:
-                m_loved = re.match(r"^(\S+)\s+loved$", raw_u, re.IGNORECASE)
-                clean_u = m_loved.group(1) if m_loved else raw_u
-                all_streamers.append({**raw_s, "platform": raw_p, "username": clean_u})
+        all_streamers = [c for c in (self._clean_valid_streamer(s) for s in (self.config.get("streamers") or [])) if c]
         if self.assigned_streamers is None:
             return len(all_streamers)
         return sum(1 for s in all_streamers if str(s["username"]).strip().lower() in self.assigned_streamers)
@@ -354,18 +382,20 @@ class CloudPresenceWatcher:
             if cs and cs.lower() != new_lower and not any(p.lower() == cs.lower() for p in prev_names):
                 prev_names.append(cs)
 
-        old_note = str(old_meta.get("note") or "").strip()
-        new_note = str(new_meta.get("note") or "").strip()
-        combined_note = new_note if (not old_note or old_note == new_note) else (f"{new_note} | {old_note}" if new_note else old_note)
+        old_note = re.sub(r"\[Tên cũ:\s*[^\]]*\]\s*", "", str(old_meta.get("note") or ""), flags=re.IGNORECASE).strip()
+        new_note = re.sub(r"\[Tên cũ:\s*[^\]]*\]\s*", "", str(new_meta.get("note") or ""), flags=re.IGNORECASE).strip()
+        raw_combined = new_note if (not old_note or old_note == new_note) else (f"{new_note} | {old_note}" if new_note else old_note)
+        final_prev = prev_names[-10:]
+        combined_note = self._merge_prev_names_into_note(raw_combined, final_prev)
 
         meta_map[new_u] = {
             **old_meta,
             **new_meta,
             "rating": max(int(old_meta.get("rating") or 0), int(new_meta.get("rating") or 0)),
-            "note": combined_note[:1000],
+            "note": combined_note,
             "renamedFrom": old_u,
             "renamedAt": int(time.time() * 1000),
-            "previousUsernames": prev_names[-10:],
+            "previousUsernames": final_prev,
             **(
                 {"modelId": str(model_id or new_meta.get("modelId") or old_meta.get("modelId"))}
                 if (model_id or new_meta.get("modelId") or old_meta.get("modelId"))
@@ -493,19 +523,7 @@ class CloudPresenceWatcher:
     async def tick_once(self, *, force_all: bool = False) -> dict[str, Any]:
         if self.draining or getattr(self.manager, "draining", False):
             return {}
-        all_streamers = []
-        for raw_s in (self.config.get("streamers") or []):
-            if not isinstance(raw_s, dict) or not raw_s.get("username"):
-                continue
-            raw_u = str(raw_s.get("username") or "").strip()
-            raw_p = str(raw_s.get("platform") or "stripchat").strip().lower()
-            m_full = re.match(r"^(stripchat|chaturbate)\s+(\S+)(?:\s+loved)?$", raw_u, re.IGNORECASE)
-            if m_full:
-                all_streamers.append({**raw_s, "platform": m_full.group(1).lower(), "username": m_full.group(2)})
-            else:
-                m_loved = re.match(r"^(\S+)\s+loved$", raw_u, re.IGNORECASE)
-                clean_u = m_loved.group(1) if m_loved else raw_u
-                all_streamers.append({**raw_s, "platform": raw_p, "username": clean_u})
+        all_streamers = [c for c in (self._clean_valid_streamer(s) for s in (self.config.get("streamers") or [])) if c]
         if self.assigned_streamers is not None:
             streamers = [
                 s for s in all_streamers
@@ -595,12 +613,25 @@ class CloudPresenceWatcher:
                             "modelId": model_id,
                         })
 
-            # 3. Persist permanent modelId in meta if newly discovered
-            if model_id:
+            # 3. Persist permanent modelId & any Stripchat-reported previousUsername in user meta
+            if model_id or (prev_u and prev_u.lower() != uname.lower()):
                 meta_map = self.config.setdefault("meta", {})
-                cur_m = meta_map.get(uname)
-                if not isinstance(cur_m, dict) or str(cur_m.get("modelId") or "") != model_id:
-                    meta_map[uname] = {**(cur_m if isinstance(cur_m, dict) else {}), "modelId": model_id}
+                cur_m = dict(meta_map.get(uname) if isinstance(meta_map.get(uname), dict) else {})
+                item_changed = False
+                if model_id and str(cur_m.get("modelId") or "") != model_id:
+                    cur_m["modelId"] = model_id
+                    item_changed = True
+                if prev_u and prev_u.lower() != uname.lower():
+                    cur_prev = [str(p).strip() for p in (cur_m.get("previousUsernames") or []) if str(p).strip()]
+                    if not any(p.lower() == prev_u.lower() for p in cur_prev):
+                        cur_prev.append(prev_u)
+                        cur_m["previousUsernames"] = cur_prev[-10:]
+                        if not cur_m.get("renamedFrom"):
+                            cur_m["renamedFrom"] = prev_u
+                        cur_m["note"] = self._merge_prev_names_into_note(str(cur_m.get("note") or ""), cur_m["previousUsernames"])
+                        item_changed = True
+                if item_changed:
+                    meta_map[uname] = cur_m
                     meta_dirty = True
 
             presence["username"] = uname

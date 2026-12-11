@@ -346,6 +346,8 @@ async def test_watcher_auto_detects_streamer_rename_dedupes_and_triggers_auto_re
     # Simulate old username HaLa_Madrid20 (with Auto-Record & Loved & Meta) + accidental duplicate Hala_ferrari
     watcher.update_config({
         "streamers": [
+            {"platform": "stripchat", "username": "# Danh sách streamers cần ghi", "loved": False},
+            {"platform": "# format", "username": "platform username [loved]", "loved": False},
             {"platform": "stripchat", "username": "HaLa_Madrid20", "loved": True},
             {"platform": "stripchat", "username": "Hala_ferrari", "loved": False},
         ],
@@ -405,6 +407,8 @@ async def test_watcher_auto_detects_streamer_rename_dedupes_and_triggers_auto_re
     assert "HaLa_Madrid20" not in watcher.config["meta"]
     assert watcher.config["meta"]["Hala_ferrari"]["modelId"] == "127962597"
     assert watcher.config["meta"]["Hala_ferrari"]["renamedFrom"] == "HaLa_Madrid20"
+    assert watcher.config["meta"]["Hala_ferrari"]["previousUsernames"] == ["HaLa_Madrid20"]
+    assert "[Tên cũ: HaLa_Madrid20]" in watcher.config["meta"]["Hala_ferrari"]["note"]
     assert watcher.config["meta"]["Hala_ferrari"]["rating"] == 5
     # 4. streamer_renamed event emitted to Cloudflare Relay
     rename_ev = next((d for t, d in emitted if t == "streamer_renamed"), None)
