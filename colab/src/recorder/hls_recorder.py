@@ -761,9 +761,31 @@ class RecordJobManager:
         while True:
             try:
                 async def on_failover(old_id: str, next_id: str, reason: str) -> None:
+                    old_acc = self.drive_pool.accounts.get(old_id)
+                    next_acc = self.drive_pool.accounts.get(next_id) if next_id else None
+                    old_slot = self.drive_pool.account_slot_number(old_id)
+                    next_slot = self.drive_pool.account_slot_number(next_id) if next_id else 0
                     if job:
-                        job.log(f"[Drive Failover] Chuyển từ {old_id} -> {next_id or 'chờ acc mới'} ({reason})")
+                        old_lbl = f"#{old_slot} ({old_acc.email or old_id})" if old_acc else old_id
+                        next_lbl = f"#{next_slot} ({next_acc.email or next_id})" if next_acc else "chờ acc mới"
+                        job.log(f"[Drive Failover] Chuyển theo thứ tự cố định: {old_lbl} -> {next_lbl} ({reason})")
                         await self._emit("progress", job)
+                    if self.notify_cb:
+                        try:
+                            await self.notify_cb(
+                                "drive_account_status",
+                                {
+                                    "accountId": old_id,
+                                    "accountEmail": old_acc.email if old_acc else "",
+                                    "nextAccountId": next_id,
+                                    "nextAccountEmail": next_acc.email if next_acc else "",
+                                    "status": reason,
+                                    "dailyLimitUntil": int((old_acc.dailyLimitUntil if old_acc else 0.0) * 1000),
+                                    "dailyUploadedBytes": int(old_acc.dailyUploadedBytes if old_acc else 0),
+                                },
+                            )
+                        except Exception:
+                            pass
 
                 return await self.drive_uploader.upload_with_failover(
                     self.drive_pool,

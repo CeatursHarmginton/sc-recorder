@@ -35,6 +35,26 @@ QUOTA_ERROR_MARKERS = (
     "domainpolicy",
 )
 
+# Google Drive 750 GB / 24h daily upload cap markers:
+# - Explicit daily/upload markers fail over immediately on the first HTTP 403.
+# - Persistent userRateLimitExceeded / rateLimitExceeded on write/upload endpoints
+#   after 2 quick burst-filter retries indicates the 750 GB daily upload cap is exhausted.
+DAILY_LIMIT_IMMEDIATE_MARKERS = (
+    "dailylimitexceeded",
+    "dailylimitexceededunreg",
+    "uploadlimitexceeded",
+    "daily upload",
+    "upload quota",
+    "750 gb",
+    "750gb",
+)
+
+UPLOAD_RATE_LIMIT_MARKERS = (
+    "userratelimitexceeded",
+    "user rate limit exceeded",
+    "ratelimitexceeded",
+)
+
 TRANSIENT_RATE_MARKERS = (
     "ratelimitexceeded",
     "userratelimitexceeded",
@@ -43,11 +63,21 @@ TRANSIENT_RATE_MARKERS = (
     "internalerror",
 )
 
+DAILY_UPLOAD_SAFE_CAP_BYTES = 740 * (1024 ** 3)  # 740 GB / 24h proactive safety cap before Google's hard 750 GB wall
+DAILY_LIMIT_COOLDOWN_SECONDS = 6 * 3600          # 6h rolling cooldown before re-testing Account #1
+DAILY_WINDOW_SECONDS = 24 * 3600
+
 
 class DriveQuotaExceededError(RuntimeError):
-    def __init__(self, account_id: str, message: str) -> None:
+    def __init__(self, account_id: str, message: str, *, reason_code: str = "QUOTA_FULL") -> None:
         super().__init__(message)
         self.account_id = account_id
+        self.reason_code = reason_code
+
+
+class DriveDailyUploadLimitError(DriveQuotaExceededError):
+    def __init__(self, account_id: str, message: str) -> None:
+        super().__init__(account_id, message, reason_code="DAILY_LIMIT")
 
 
 class DriveAuthExpiredError(RuntimeError):
@@ -60,6 +90,20 @@ class AllDriveAccountsExhaustedError(RuntimeError):
     pass
 
 
+def _is_daily_upload_limit_immediate(status_code: int, body: str) -> bool:
+    if status_code not in (403, 429):
+        return False
+    low = (body or "").lower()
+    return any(m in low for m in DAILY_LIMIT_IMMEDIATE_MARKERS)
+
+
+def _is_upload_rate_limit_403(status_code: int, body: str) -> bool:
+    if status_code != 403:
+        return False
+    low = (body or "").lower()
+    return any(m in low for m in UPLOAD_RATE_LIMIT_MARKERS)
+
+
 def _is_quota_error(status_code: int, body: str) -> bool:
     low = (body or "").lower()
     if status_code in (403, 507) and any(m in low for m in QUOTA_ERROR_MARKERS):
@@ -69,10 +113,12 @@ def _is_quota_error(status_code: int, body: str) -> bool:
 
 def _is_transient_rate(status_code: int, body: str) -> bool:
     if status_code in (429, 500, 502, 503, 504):
-        return True
+        return not _is_daily_upload_limit_immediate(status_code, body)
     if status_code == 403:
+        if _is_quota_error(status_code, body) or _is_daily_upload_limit_immediate(status_code, body):
+            return False
         low = (body or "").lower()
-        return any(m in low for m in TRANSIENT_RATE_MARKERS) and not _is_quota_error(status_code, body)
+        return any(m in low for m in TRANSIENT_RATE_MARKERS)
     return False
 
 
@@ -117,6 +163,8 @@ class DriveAccount:
     displayName: str = ""
     authMode: str = "oauth"
     priority: int = 1
+    orderIndex: int = 0
+    enabled: bool = True
     quotaTotal: int = 0
     quotaUsed: int = 0
     quotaFree: int = 0
@@ -129,65 +177,137 @@ class DriveAccount:
     apiKeys: dict[str, str] = field(default_factory=dict)
     authHeaders: dict[str, str] = field(default_factory=dict)
     authuser: str = "0"
-    status: str = "OK"  # OK | QUOTA_FULL | RELOGIN_REQUIRED
+    status: str = "OK"  # OK | DAILY_LIMIT | QUOTA_FULL | RELOGIN_REQUIRED
+    dailyLimitUntil: float = 0.0  # epoch seconds
+    dailyUploadedBytes: int = 0
+    dailyWindowStartedAt: float = 0.0
 
 
 class DriveAccountPool:
-    def __init__(self, safety_buffer_bytes: int = RESERVE_DRIVE_BYTES) -> None:
+    def __init__(
+        self,
+        safety_buffer_bytes: int = RESERVE_DRIVE_BYTES,
+        *,
+        daily_upload_cap_bytes: int = DAILY_UPLOAD_SAFE_CAP_BYTES,
+    ) -> None:
         self.safety_buffer_bytes = max(50 * 1024 * 1024, int(safety_buffer_bytes))
+        self.daily_upload_cap_bytes = max(0, int(daily_upload_cap_bytes))
         self.accounts: dict[str, DriveAccount] = {}
         self._lock = asyncio.Lock()
 
     def sync_accounts(self, raw_accounts: list[dict[str, Any]], *, safety_buffer_bytes: int | None = None) -> None:
         if safety_buffer_bytes is not None:
             self.safety_buffer_bytes = max(50 * 1024 * 1024, int(safety_buffer_bytes))
+        now_sec = time.time()
         new_map: dict[str, DriveAccount] = {}
-        for item in raw_accounts or []:
+        for idx, item in enumerate(raw_accounts or []):
             aid = str(item.get("id") or "")
             if not aid:
                 continue
             prev = self.accounts.get(aid)
             prev_status = prev.status if prev else "OK"
             incoming_status = str(item.get("authState") or prev_status or "OK")
+
+            raw_until = float(item.get("dailyLimitUntil") or 0.0)
+            # Accept either ms or seconds
+            if raw_until > 1e11:
+                raw_until = raw_until / 1000.0
+            daily_until = max(raw_until, prev.dailyLimitUntil if prev else 0.0)
+
             if prev and prev.status == "QUOTA_FULL" and incoming_status == "OK":
-                # Keep QUOTA_FULL if quotaFree didn't increase
+                # Keep QUOTA_FULL if quotaFree didn't increase above safety buffer
                 if int(item.get("quotaFree") or 0) <= self.safety_buffer_bytes:
                     incoming_status = "QUOTA_FULL"
+            if (prev and prev.status == "DAILY_LIMIT" or incoming_status == "DAILY_LIMIT") and daily_until > now_sec:
+                incoming_status = "DAILY_LIMIT"
+            elif incoming_status == "DAILY_LIMIT" and daily_until <= now_sec:
+                incoming_status = "OK"
+                daily_until = 0.0
+
+            raw_prio = item.get("priority")
+            prio = int(raw_prio) if raw_prio not in (None, "", 0) else (idx + 1)
+
+            prev_window_start = prev.dailyWindowStartedAt if prev else 0.0
+            prev_daily_bytes = prev.dailyUploadedBytes if prev else 0
+            inc_daily_bytes = int(item.get("dailyUploadedBytes") or 0)
+            if prev_window_start and (now_sec - prev_window_start) >= DAILY_WINDOW_SECONDS:
+                prev_window_start = now_sec
+                prev_daily_bytes = 0
+
             new_map[aid] = DriveAccount(
                 id=aid,
                 email=str(item.get("email") or ""),
                 displayName=str(item.get("displayName") or ""),
                 authMode=str(item.get("authMode") or "oauth"),
-                priority=int(item.get("priority") or 100),
+                priority=prio,
+                orderIndex=idx,
+                enabled=bool(item.get("enabled", True)),
                 quotaTotal=int(item.get("quotaTotal") or 0),
                 quotaUsed=int(item.get("quotaUsed") or 0),
                 quotaFree=int(item.get("quotaFree") or 0),
-                accessToken=str(item.get("accessToken") or ""),
-                expiresAt=float(item.get("expiresAt") or 0),
-                refreshToken=str(item.get("refreshToken") or ""),
-                clientId=str(item.get("clientId") or ""),
-                clientSecret=str(item.get("clientSecret") or ""),
-                cookies=dict(item.get("cookies") or {}),
-                apiKeys=dict(item.get("apiKeys") or {}),
-                authHeaders=dict(item.get("authHeaders") or {}),
+                accessToken=str(item.get("accessToken") or (prev.accessToken if prev else "") or ""),
+                expiresAt=float(item.get("expiresAt") or (prev.expiresAt if prev else 0) or 0),
+                refreshToken=str(item.get("refreshToken") or (prev.refreshToken if prev else "") or ""),
+                clientId=str(item.get("clientId") or (prev.clientId if prev else "") or ""),
+                clientSecret=str(item.get("clientSecret") or (prev.clientSecret if prev else "") or ""),
+                cookies=dict(item.get("cookies") or (prev.cookies if prev else {}) or {}),
+                apiKeys=dict(item.get("apiKeys") or (prev.apiKeys if prev else {}) or {}),
+                authHeaders=dict(item.get("authHeaders") or (prev.authHeaders if prev else {}) or {}),
                 authuser=str(item.get("authuser") or "0"),
                 status=incoming_status,
+                dailyLimitUntil=daily_until,
+                dailyUploadedBytes=max(prev_daily_bytes, inc_daily_bytes),
+                dailyWindowStartedAt=prev_window_start or now_sec,
             )
         self.accounts = new_map
 
-    def pick_account(self, required_bytes: int = 0, *, preferred_id: str = "", exclude_ids: set[str] | None = None) -> DriveAccount | None:
+    def ordered_accounts(self) -> list[DriveAccount]:
+        """Return accounts in strict, deterministic fixed sequential order (#1 -> #2 -> #3 -> ...), never random."""
+        return sorted(self.accounts.values(), key=lambda a: (a.priority, a.orderIndex))
+
+    def account_slot_number(self, account_id: str) -> int:
+        for idx, acc in enumerate(self.ordered_accounts(), start=1):
+            if acc.id == account_id:
+                return idx
+        return 0
+
+    def _refresh_daily_windows(self, now_sec: float | None = None) -> None:
+        ts = float(now_sec if now_sec is not None else time.time())
+        for acc in self.accounts.values():
+            if acc.dailyWindowStartedAt and (ts - acc.dailyWindowStartedAt) >= DAILY_WINDOW_SECONDS:
+                acc.dailyWindowStartedAt = ts
+                acc.dailyUploadedBytes = 0
+            if acc.status == "DAILY_LIMIT" and acc.dailyLimitUntil > 0 and ts >= acc.dailyLimitUntil:
+                acc.status = "OK"
+                acc.dailyLimitUntil = 0.0
+
+    def pick_account(
+        self,
+        required_bytes: int = 0,
+        *,
+        preferred_id: str = "",
+        exclude_ids: set[str] | None = None,
+        now_sec: float | None = None,
+    ) -> DriveAccount | None:
+        ts = float(now_sec if now_sec is not None else time.time())
+        self._refresh_daily_windows(ts)
         excluded = exclude_ids or set()
-        ordered = sorted(self.accounts.values(), key=lambda a: (a.priority, a.id))
+        ordered = self.ordered_accounts()
         if preferred_id and preferred_id in self.accounts:
             pref = self.accounts[preferred_id]
             ordered = [pref] + [a for a in ordered if a.id != preferred_id]
 
         for acc in ordered:
-            if acc.id in excluded:
+            if not acc.enabled or acc.id in excluded:
                 continue
-            if acc.status in {"QUOTA_FULL", "RELOGIN_REQUIRED"}:
+            if acc.status in {"QUOTA_FULL", "DAILY_LIMIT", "RELOGIN_REQUIRED"}:
                 continue
             if acc.quotaTotal > 0 and (acc.quotaFree - self.safety_buffer_bytes) < required_bytes:
+                continue
+            if self.daily_upload_cap_bytes > 0 and (acc.dailyUploadedBytes + required_bytes) > self.daily_upload_cap_bytes:
+                window_reset = (acc.dailyWindowStartedAt or ts) + DAILY_WINDOW_SECONDS
+                acc.status = "DAILY_LIMIT"
+                acc.dailyLimitUntil = max(ts + 3600, window_reset)
                 continue
             return acc
         return None
@@ -195,6 +315,21 @@ class DriveAccountPool:
     def mark_quota_full(self, account_id: str) -> None:
         if account_id in self.accounts:
             self.accounts[account_id].status = "QUOTA_FULL"
+
+    def mark_daily_upload_limit(
+        self,
+        account_id: str,
+        *,
+        cooldown_seconds: float = DAILY_LIMIT_COOLDOWN_SECONDS,
+        now_sec: float | None = None,
+    ) -> float:
+        ts = float(now_sec if now_sec is not None else time.time())
+        until = ts + max(300.0, float(cooldown_seconds))
+        if account_id in self.accounts:
+            acc = self.accounts[account_id]
+            acc.status = "DAILY_LIMIT"
+            acc.dailyLimitUntil = until
+        return until
 
     def mark_relogin_required(self, account_id: str) -> None:
         if account_id in self.accounts:
@@ -208,9 +343,14 @@ class DriveAccountPool:
             if acc.status == "RELOGIN_REQUIRED":
                 acc.status = "OK"
 
-    def deduct_quota_estimate(self, account_id: str, uploaded_bytes: int) -> None:
+    def deduct_quota_estimate(self, account_id: str, uploaded_bytes: int, *, now_sec: float | None = None) -> None:
+        ts = float(now_sec if now_sec is not None else time.time())
         if account_id in self.accounts:
             acc = self.accounts[account_id]
+            if not acc.dailyWindowStartedAt or (ts - acc.dailyWindowStartedAt) >= DAILY_WINDOW_SECONDS:
+                acc.dailyWindowStartedAt = ts
+                acc.dailyUploadedBytes = 0
+            acc.dailyUploadedBytes += max(0, int(uploaded_bytes))
             if acc.quotaTotal > 0:
                 acc.quotaUsed += uploaded_bytes
                 acc.quotaFree = max(0, acc.quotaFree - uploaded_bytes)
@@ -282,7 +422,9 @@ class DriveUploader:
 
     async def _oauth_request(self, acc: DriveAccount, method: str, url: str, **kwargs: Any) -> httpx.Response:
         extra_headers = dict(kwargs.pop("headers", None) or {})
-        for attempt in range(4):
+        is_write = method.upper() in {"POST", "PUT", "PATCH"}
+        max_attempts = 3 if is_write else 4
+        for attempt in range(max_attempts):
             token = await self._ensure_valid_token(acc, force=(attempt > 0 and kwargs.pop("_force_refresh", False)))
             headers = {"Authorization": f"Bearer {token}", **extra_headers}
             resp = await self._client.request(method, url, headers=headers, **kwargs)
@@ -291,10 +433,21 @@ class DriveUploader:
                 continue
             if resp.status_code == 401:
                 raise DriveAuthExpiredError(acc.id, f"Drive OAuth 401 Unauthorized ({acc.email})")
-            if _is_quota_error(resp.status_code, resp.text[:600]):
-                raise DriveQuotaExceededError(acc.id, f"Drive account {acc.email or acc.id} hết dung lượng/quota: {resp.text[:200]}")
-            if _is_transient_rate(resp.status_code, resp.text[:600]) and attempt < 3:
-                await asyncio.sleep(min(2 ** attempt, 8))
+            snippet = resp.text[:600]
+            if _is_daily_upload_limit_immediate(resp.status_code, snippet):
+                raise DriveDailyUploadLimitError(
+                    acc.id,
+                    f"Drive account {acc.email or acc.id} chạm giới hạn upload 750GB/ngày: {snippet[:200]}",
+                )
+            if _is_quota_error(resp.status_code, snippet):
+                raise DriveQuotaExceededError(acc.id, f"Drive account {acc.email or acc.id} hết dung lượng/quota: {snippet[:200]}")
+            if is_write and _is_upload_rate_limit_403(resp.status_code, snippet) and attempt >= max_attempts - 1:
+                raise DriveDailyUploadLimitError(
+                    acc.id,
+                    f"Drive account {acc.email or acc.id} hết hạn mức upload 750GB/ngày (userRateLimitExceeded): {snippet[:200]}",
+                )
+            if _is_transient_rate(resp.status_code, snippet) and attempt < max_attempts - 1:
+                await asyncio.sleep(min(2 ** attempt, 4 if is_write else 8))
                 continue
             if resp.status_code >= 400:
                 raise RuntimeError(f"Drive API HTTP {resp.status_code}: {resp.text[:300]}")
@@ -513,10 +666,21 @@ class DriveUploader:
                         continue
                     if resp.status_code == 401:
                         raise DriveAuthExpiredError(acc.id, "Drive OAuth 401 during chunk upload")
-                    if _is_quota_error(resp.status_code, resp.text[:500]):
-                        raise DriveQuotaExceededError(acc.id, f"Quota exceeded on {acc.email}: {resp.text[:200]}")
-                    if _is_transient_rate(resp.status_code, resp.text[:500]) and attempt < 4:
-                        await asyncio.sleep(min(2 ** attempt, 8))
+                    chunk_snip = resp.text[:500]
+                    if _is_daily_upload_limit_immediate(resp.status_code, chunk_snip):
+                        raise DriveDailyUploadLimitError(
+                            acc.id,
+                            f"Chạm giới hạn upload 750GB/ngày trên {acc.email or acc.id}: {chunk_snip[:200]}",
+                        )
+                    if _is_quota_error(resp.status_code, chunk_snip):
+                        raise DriveQuotaExceededError(acc.id, f"Quota exceeded on {acc.email}: {chunk_snip[:200]}")
+                    if _is_upload_rate_limit_403(resp.status_code, chunk_snip) and attempt >= 2:
+                        raise DriveDailyUploadLimitError(
+                            acc.id,
+                            f"Hết hạn mức upload 750GB/ngày trên {acc.email or acc.id} (userRateLimitExceeded): {chunk_snip[:200]}",
+                        )
+                    if _is_transient_rate(resp.status_code, chunk_snip) and attempt < 4:
+                        await asyncio.sleep(min(2 ** attempt, 4))
                         continue
                     raise RuntimeError(f"Drive chunk upload error HTTP {resp.status_code}: {resp.text[:300]}")
         raise RuntimeError("Drive resumable upload ended unexpectedly")
@@ -543,6 +707,8 @@ class DriveUploader:
             }),
             content=init_payload,
         )
+        if _is_daily_upload_limit_immediate(init.status_code, init.text) or _is_upload_rate_limit_403(init.status_code, init.text):
+            raise DriveDailyUploadLimitError(acc.id, init.text[:200])
         if _is_quota_error(init.status_code, init.text):
             raise DriveQuotaExceededError(acc.id, init.text[:200])
         if init.status_code in (401, 403):
@@ -586,6 +752,8 @@ class DriveUploader:
                     if progress_cb:
                         await progress_cb(offset, size)
                     continue
+                if _is_daily_upload_limit_immediate(resp.status_code, resp.text) or _is_upload_rate_limit_403(resp.status_code, resp.text):
+                    raise DriveDailyUploadLimitError(acc.id, resp.text[:200])
                 if _is_quota_error(resp.status_code, resp.text):
                     raise DriveQuotaExceededError(acc.id, resp.text[:200])
                 raise RuntimeError(f"Drive web upload error HTTP {resp.status_code}: {resp.text[:200]}")
@@ -638,24 +806,52 @@ class DriveUploader:
                 )
                 pool.deduct_quota_estimate(acc.id, size)
                 return res
+            except DriveDailyUploadLimitError as d_err:
+                tried_ids.add(acc.id)
+                old_slot = pool.account_slot_number(acc.id)
+                pool.mark_daily_upload_limit(acc.id)
+                # Always pick next eligible account strictly in fixed sequential order (#1 -> #2 -> #3 -> ...)
+                next_acc = pool.pick_account(required_bytes=size, preferred_id="", exclude_ids=tried_ids)
+                next_slot = pool.account_slot_number(next_acc.id) if next_acc else 0
+                if on_log:
+                    next_desc = f"#{next_slot} ({next_acc.email or next_acc.id})" if next_acc else "hết tài khoản khả dụng"
+                    on_log(
+                        f"[Drive Pool] Tài khoản #{old_slot} ({acc.email or acc.id}) đã hết hạn mức upload 750GB/ngày ({d_err}). "
+                        f"Chuyển theo thứ tự cố định sang {next_desc}..."
+                    )
+                if on_failover:
+                    await on_failover(acc.id, next_acc.id if next_acc else "", "DAILY_LIMIT")
+                current_pref = ""
             except DriveQuotaExceededError as q_err:
                 tried_ids.add(acc.id)
+                old_slot = pool.account_slot_number(acc.id)
                 pool.mark_quota_full(acc.id)
+                next_acc = pool.pick_account(required_bytes=size, preferred_id="", exclude_ids=tried_ids)
+                next_slot = pool.account_slot_number(next_acc.id) if next_acc else 0
                 if on_log:
-                    on_log(f"[Drive Pool] Tài khoản {acc.email or acc.id} đã hết quota ({q_err}). Đang chuyển sang tài khoản tiếp theo...")
-                next_acc = pool.pick_account(required_bytes=size, exclude_ids=tried_ids)
+                    next_desc = f"#{next_slot} ({next_acc.email or next_acc.id})" if next_acc else "hết tài khoản khả dụng"
+                    on_log(
+                        f"[Drive Pool] Tài khoản #{old_slot} ({acc.email or acc.id}) đã đầy dung lượng ({q_err}). "
+                        f"Chuyển theo thứ tự cố định sang {next_desc}..."
+                    )
                 if on_failover:
                     await on_failover(acc.id, next_acc.id if next_acc else "", "QUOTA_FULL")
-                current_pref = next_acc.id if next_acc else ""
+                current_pref = ""
             except DriveAuthExpiredError as a_err:
                 tried_ids.add(acc.id)
+                old_slot = pool.account_slot_number(acc.id)
                 pool.mark_relogin_required(acc.id)
+                next_acc = pool.pick_account(required_bytes=size, preferred_id="", exclude_ids=tried_ids)
+                next_slot = pool.account_slot_number(next_acc.id) if next_acc else 0
                 if on_log:
-                    on_log(f"[Drive Pool] Tài khoản {acc.email or acc.id} hết phiên đăng nhập ({a_err}). Chuyển tài khoản khác...")
-                next_acc = pool.pick_account(required_bytes=size, exclude_ids=tried_ids)
+                    next_desc = f"#{next_slot} ({next_acc.email or next_acc.id})" if next_acc else "hết tài khoản khả dụng"
+                    on_log(
+                        f"[Drive Pool] Tài khoản #{old_slot} ({acc.email or acc.id}) hết phiên đăng nhập ({a_err}). "
+                        f"Chuyển theo thứ tự cố định sang {next_desc}..."
+                    )
                 if on_failover:
                     await on_failover(acc.id, next_acc.id if next_acc else "", "RELOGIN_REQUIRED")
-                current_pref = next_acc.id if next_acc else ""
+                current_pref = ""
 
     async def list_manifest_files(self, acc: DriveAccount, *, page_size: int = 100) -> list[dict[str, Any]]:
         if acc.authMode == "web_session":

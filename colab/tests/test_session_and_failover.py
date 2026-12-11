@@ -125,6 +125,86 @@ def test_drive_pool_raises_exhausted_when_all_accounts_full(tmp_path: Path) -> N
         asyncio.run(uploader.upload_with_failover(pool, part, "CtbCap_Recordings/Stripchat/Test/sess"))
 
 
+def test_drive_pool_750gb_daily_upload_limit_switches_in_strict_fixed_order_and_recovers(tmp_path: Path) -> None:
+    from src.providers.drive_uploader import DriveDailyUploadLimitError, _is_daily_upload_limit_immediate, _is_upload_rate_limit_403
+
+    assert _is_daily_upload_limit_immediate(403, '{"error":{"errors":[{"reason":"dailyLimitExceeded"}]}}') is True
+    assert _is_upload_rate_limit_403(403, '{"error":{"errors":[{"reason":"userRateLimitExceeded","message":"User rate limit exceeded."}]}}') is True
+
+    part = tmp_path / "part_daily.mkv"
+    part.write_bytes(b"v" * 2048)
+
+    # Deliberately give accounts reverse-alphabetical hex IDs and NO explicit priority to verify strict fixed list order (#1 -> #2 -> #3), NEVER random/ID-sorted!
+    pool = DriveAccountPool(safety_buffer_bytes=50 * 1024 * 1024, daily_upload_cap_bytes=10 * 1024)
+    pool.sync_accounts([
+        {"id": "drv_zzz_first", "email": "acc1@gmail.com", "quotaTotal": 2 * 1024**4, "quotaFree": 1 * 1024**4, "accessToken": "t1"},
+        {"id": "drv_aaa_second", "email": "acc2@gmail.com", "quotaTotal": 2 * 1024**4, "quotaFree": 1 * 1024**4, "accessToken": "t2"},
+        {"id": "drv_mmm_third", "email": "acc3@gmail.com", "quotaTotal": 2 * 1024**4, "quotaFree": 1 * 1024**4, "accessToken": "t3"},
+    ])
+    assert [a.id for a in pool.ordered_accounts()] == ["drv_zzz_first", "drv_aaa_second", "drv_mmm_third"]
+
+    uploader = DriveUploader()
+    attempted_order: list[str] = []
+    failover_events: list[tuple[str, str, str]] = []
+
+    async def fake_upload_file(acc, local_path, rel_dir, **kwargs):
+        attempted_order.append(acc.id)
+        if acc.id == "drv_zzz_first":
+            # Simulate Google Drive 750GB/day HTTP 403 userRateLimitExceeded on Account #1 (even though storage free is 1 TB!)
+            raise DriveDailyUploadLimitError(acc.id, "HTTP 403 userRateLimitExceeded (750GB daily upload cap)")
+        return {
+            "fileId": f"fid_{acc.id}",
+            "name": local_path.name,
+            "size": local_path.stat().st_size,
+            "driveFolderId": "fld_seq",
+            "webViewLink": "https://drive.google.com/drive/folders/fld_seq",
+            "driveAccountId": acc.id,
+            "driveAccountEmail": acc.email,
+        }
+
+    uploader.upload_file = fake_upload_file  # type: ignore[method-assign]
+
+    async def on_failover(old_id: str, next_id: str, reason: str) -> None:
+        failover_events.append((old_id, next_id, reason))
+
+    # 1. Account #1 hits 750GB daily upload cap -> MUST fail over strictly to Account #2 (drv_aaa_second), NOT drv_mmm_third!
+    res1 = asyncio.run(
+        uploader.upload_with_failover(
+            pool,
+            part,
+            "CtbCap_Recordings/Hala_ferrari/sess_1",
+            on_failover=on_failover,
+        )
+    )
+    assert attempted_order == ["drv_zzz_first", "drv_aaa_second"]
+    assert res1["driveAccountId"] == "drv_aaa_second"
+    assert pool.accounts["drv_zzz_first"].status == "DAILY_LIMIT"
+    assert failover_events == [("drv_zzz_first", "drv_aaa_second", "DAILY_LIMIT")]
+
+    # 2. Periodic credential sync with authState="OK" and 1 TB free MUST NOT wipe out Account #1's active DAILY_LIMIT cooldown!
+    pool.sync_accounts([
+        {"id": "drv_zzz_first", "email": "acc1@gmail.com", "authState": "OK", "quotaTotal": 2 * 1024**4, "quotaFree": 1 * 1024**4, "accessToken": "t1"},
+        {"id": "drv_aaa_second", "email": "acc2@gmail.com", "authState": "OK", "quotaTotal": 2 * 1024**4, "quotaFree": 1 * 1024**4, "accessToken": "t2"},
+        {"id": "drv_mmm_third", "email": "acc3@gmail.com", "authState": "OK", "quotaTotal": 2 * 1024**4, "quotaFree": 1 * 1024**4, "accessToken": "t3"},
+    ])
+    assert pool.accounts["drv_zzz_first"].status == "DAILY_LIMIT"
+    assert pool.pick_account(2048).id == "drv_aaa_second"  # type: ignore[union-attr]
+
+    # 3. Proactive daily byte cap: push Account #2 over 10KB daily_upload_cap_bytes -> MUST advance strictly to Account #3 (drv_mmm_third)!
+    pool.deduct_quota_estimate("drv_aaa_second", 9 * 1024)
+    picked_after_acc2_cap = pool.pick_account(2048)
+    assert picked_after_acc2_cap is not None
+    assert picked_after_acc2_cap.id == "drv_mmm_third"
+    assert pool.accounts["drv_aaa_second"].status == "DAILY_LIMIT"
+
+    # 4. Next day (after cooldown expires): Account #1 automatically recovers and returns to #1 priority!
+    future_ts = pool.accounts["drv_zzz_first"].dailyLimitUntil + 10.0
+    recovered = pool.pick_account(2048, now_sec=future_ts)
+    assert recovered is not None
+    assert recovered.id == "drv_zzz_first"
+    assert pool.accounts["drv_zzz_first"].status == "OK"
+
+
 def test_should_skip_merge_due_to_space_respects_options(tmp_path: Path) -> None:
     skip, reason, _ = should_skip_merge_due_to_space(tmp_path, 1000, {"partsOnly": True})
     assert skip is True
