@@ -42,6 +42,7 @@ class RecordJobState:
     step: str = "queued"
     current_file: str = ""
     bytes_done: int = 0
+    uploaded_bytes: int = 0
     speed: float = 0.0
     error: str = ""
     logs: list[str] = field(default_factory=list)
@@ -72,6 +73,7 @@ class RecordJobState:
             "step": self.step,
             "currentFile": self.current_file,
             "bytesDone": self.bytes_done,
+            "uploadedBytes": self.uploaded_bytes,
             "speed": self.speed,
             "error": self.error,
             "logs": self.logs[-300:],
@@ -410,7 +412,8 @@ class RecordJobManager:
         await self._sync_manifest_to_drive(sess, job)
 
         if job:
-            job.bytes_done += size
+            job.uploaded_bytes += size
+            job.bytes_done = self._calc_total_bytes(sess, job, raw_dir=Path(sess.local_dir) / "raw")
             job.log(f"[Drive] Đã tải lên {filename} -> {up_res.get('driveAccountEmail') or up_res.get('driveAccountId')}")
             await self._emit("progress", job)
 
@@ -419,6 +422,29 @@ class RecordJobManager:
         merge_mode = str(opts.get("mergeMode") or "coalesce_and_full")
         if merge_mode == "parts_only" or get_disk_free(part_path) < 4 * 1024 * 1024 * 1024:
             part_path.unlink(missing_ok=True)
+
+    @staticmethod
+    def _calc_total_bytes(sess: StreamSession, job: RecordJobState, *, raw_dir: Path | None = None) -> int:
+        uploaded_names = {u.get("fileName") for u in sess.uploaded_parts if u.get("fileName")}
+        local_raw = 0
+        r_dir = raw_dir or (Path(sess.local_dir) / "raw")
+        if r_dir.is_dir():
+            for f in r_dir.glob("run_*.mkv"):
+                try:
+                    if f.is_file():
+                        local_raw += f.stat().st_size
+                except OSError:
+                    pass
+        parts_dir = Path(sess.local_dir) / "parts"
+        local_pending_parts = 0
+        if parts_dir.is_dir():
+            for f in parts_dir.iterdir():
+                try:
+                    if f.is_file() and f.name not in uploaded_names:
+                        local_pending_parts += f.stat().st_size
+                except OSError:
+                    pass
+        return job.uploaded_bytes + local_raw + local_pending_parts
 
     async def _run_record_job(self, job: RecordJobState) -> None:
         sess = self.session_manager.get(job.session_id)
@@ -479,6 +505,7 @@ class RecordJobManager:
                     "-live_start_index", "-9999",
                     "-i", job.quality_url,
                     "-codec", "copy",
+                    "-flush_packets", "1",
                     "-f", "segment",
                     *seg_opt,
                     "-segment_start_number", "1",
@@ -498,8 +525,27 @@ class RecordJobManager:
                     text=True,
                 )
                 self._active_procs[job.job_id] = proc
+                stderr_recent: list[str] = []
+
+                def _drain_stderr() -> None:
+                    if not proc.stderr:
+                        return
+                    try:
+                        for raw_line in proc.stderr:
+                            line = raw_line.strip()
+                            if not line:
+                                continue
+                            stderr_recent.append(line)
+                            if len(stderr_recent) > 30:
+                                del stderr_recent[:-30]
+                    except Exception:
+                        pass
+
+                stderr_task = asyncio.create_task(asyncio.to_thread(_drain_stderr))
 
                 last_emit = 0.0
+                prev_bytes = job.bytes_done
+                prev_ts = time.monotonic()
                 while proc.poll() is None:
                     if job.stop_requested:
                         proc.terminate()
@@ -532,17 +578,23 @@ class RecordJobManager:
                         active_raw = raw_files[-1] if raw_files else None
                         if active_raw and active_raw.is_file():
                             job.current_file = active_raw.name
+                        total_bytes = self._calc_total_bytes(sess, job, raw_dir=raw_dir)
+                        dt = now_m - prev_ts
+                        if dt >= 0.5 and total_bytes >= prev_bytes:
+                            job.speed = round((total_bytes - prev_bytes) / dt, 1)
+                        prev_bytes = total_bytes
+                        prev_ts = now_m
+                        job.bytes_done = total_bytes
                         await self._emit("progress", job)
                     await asyncio.sleep(2.0)
 
                 rc = proc.wait()
                 self._active_procs.pop(job.job_id, None)
-                stderr_tail = ""
-                if proc.stderr:
-                    try:
-                        stderr_tail = proc.stderr.read()[-400:].strip()
-                    except Exception:
-                        pass
+                try:
+                    await asyncio.wait_for(stderr_task, timeout=2.0)
+                except Exception:
+                    pass
+                stderr_tail = " | ".join(stderr_recent[-5:])[-400:]
 
                 # Process any remaining closed raw files from this run
                 for remaining in sorted(raw_dir.glob("run_*.mkv"), key=lambda p: p.stat().st_mtime):

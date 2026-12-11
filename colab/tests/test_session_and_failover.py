@@ -127,3 +127,40 @@ def test_should_skip_merge_due_to_space_respects_options(tmp_path: Path) -> None
     skip, reason, _ = should_skip_merge_due_to_space(tmp_path, 1000, {"partsOnly": True})
     assert skip is True
     assert "tiết kiệm đĩa" in reason
+
+
+def test_calc_total_bytes_tracks_live_raw_without_double_counting_uploaded_parts(tmp_path: Path) -> None:
+    from src.recorder.hls_recorder import RecordJobManager, RecordJobState
+    from src.session_manager import StreamSession
+
+    sess_dir = tmp_path / "sess"
+    raw_dir = sess_dir / "raw"
+    parts_dir = sess_dir / "parts"
+    raw_dir.mkdir(parents=True)
+    parts_dir.mkdir(parents=True)
+
+    (parts_dir / "part_001.mkv").write_bytes(b"a" * 500)
+    (parts_dir / "part_002.mkv").write_bytes(b"b" * 300)
+    (raw_dir / "run_20261211_033556_0001.mkv").write_bytes(b"c" * 250)
+
+    sess = StreamSession(
+        session_id="s1",
+        username="Eimi_Fukadaa",
+        platform="stripchat",
+        folder_name="20261211_033556",
+        local_dir=str(sess_dir),
+        drive_relative_dir="CtbCap/Eimi_Fukadaa/20261211_033556",
+        uploaded_parts=[{"fileName": "part_001.mkv"}],
+    )
+    job = RecordJobState(
+        job_id="j1",
+        session_id="s1",
+        username="Eimi_Fukadaa",
+        platform="stripchat",
+        quality_label="480p",
+        quality_url="https://example.com/live.m3u8",
+        uploaded_bytes=500,
+    )
+
+    total = RecordJobManager._calc_total_bytes(sess, job, raw_dir=raw_dir)
+    assert total == 500 + 300 + 250
