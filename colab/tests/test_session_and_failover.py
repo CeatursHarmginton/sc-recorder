@@ -552,6 +552,7 @@ def test_finalize_session_uploads_exact_folder_name_mkv_to_parent_and_deletes_fo
         platform="stripchat",
         quality_label="source",
         quality_url="",
+        options={"mergeMode": "coalesce_and_full"},
         status="completed",
         step="grace_period",
     )
@@ -636,6 +637,44 @@ def test_finalize_session_uploads_exact_folder_name_mkv_to_parent_and_deletes_fo
     assert sess.merged_full_file["name"] == "2026-12-11_05-15_Stripchat_84430f.mp4"
     assert not local_p1.exists()
     assert any("2026-12-11_05-15_Stripchat_84430f.mp4" in lg for lg in rec_job.logs)
+
+
+def test_default_finalize_session_is_parts_only_without_reuploading_full_video(tmp_path: Path, monkeypatch) -> None:
+    """Default finalize_session must NOT download/merge/re-upload full MP4 (saving 2x Drive quota), only syncing _session_manifest.json."""
+    from src.recorder import hls_recorder as hr
+
+    sm = SmartSessionManager(base_sessions_dir=tmp_path / "sessions")
+    mgr = hr.RecordJobManager(session_manager=sm)
+    mgr.drive_pool.sync_accounts([
+        {"id": "acc1", "email": "acc1@gmail.com", "priority": 1, "authState": "OK", "quotaTotal": 15 * 1024**3, "quotaFree": 10 * 1024**3, "accessToken": "t1"},
+    ])
+
+    sess, _ = sm.resolve_or_create_session("stripchat", "Eimi_Fukadaa", quality_label="1080p")
+    sess.status = "grace_period"
+    sess.uploaded_parts = [
+        {"index": 1, "fileName": "Eimi_1080p_part001.mkv", "fileId": "p1", "size": 5000, "driveAccountId": "acc1"},
+    ]
+    sm.save_session(sess)
+
+    uploaded_names: list[str] = []
+
+    async def fake_upload(acc, local_path, rel_dir, *, remote_name=None, **kwargs):
+        name = remote_name or local_path.name
+        uploaded_names.append(name)
+        return {"fileId": f"fid_{name}", "name": name, "size": local_path.stat().st_size, "driveAccountId": acc.id, "driveAccountEmail": acc.email}
+
+    async def fail_if_called(*args, **kwargs):
+        raise AssertionError("discover_session_parts_across_accounts / full merge must NOT run by default!")
+
+    monkeypatch.setattr(mgr.drive_uploader, "upload_file", fake_upload)
+    monkeypatch.setattr(mgr.drive_uploader, "discover_session_parts_across_accounts", fail_if_called)
+
+    res = asyncio.run(mgr.finalize_session(sess.session_id))
+    assert res["ok"] is True
+    assert sess.status == "completed"
+    assert sess.merged_full_file is None
+    assert len(sess.uploaded_parts) == 1
+    assert uploaded_names == ["_session_manifest.json"]
 
 
 def test_convert_drive_video_downloads_remuxes_uploads_and_deletes_old_mkv(tmp_path: Path, monkeypatch) -> None:

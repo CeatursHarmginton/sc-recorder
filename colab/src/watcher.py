@@ -129,12 +129,18 @@ class CloudPresenceWatcher:
 
         if any(k in incoming for k in ("streamers", "settings", "meta")):
             raw_streamers = incoming.get("streamers") if "streamers" in incoming else (self.config.get("streamers") or [])
+            next_settings = dict(incoming.get("settings") if "settings" in incoming else (self.config.get("settings") or {}))
             self.config = {
                 "streamers": self._sanitize_streamer_list(raw_streamers),
-                "settings": dict(incoming.get("settings") if "settings" in incoming else (self.config.get("settings") or {})),
+                "settings": next_settings,
                 "meta": dict(incoming.get("meta") if "meta" in incoming else (self.config.get("meta") or {})),
                 "updatedAt": int(incoming.get("updatedAt") or time.time() * 1000),
             }
+            new_merge_mode = str(next_settings.get("cloudMergeMode") or "").strip()
+            if new_merge_mode:
+                for active_job in self.manager.jobs.values():
+                    if active_job.status in {"queued", "recording", "waiting_target_account"} and not active_job.job_id.startswith(("merge_", "conv_")):
+                        active_job.options["mergeMode"] = new_merge_mode
             self._save_local()
         self._wake_event.set()
 
@@ -528,7 +534,7 @@ class CloudPresenceWatcher:
                 "splitTime": int(settings.get("cloudSplitMinutes") or 6),
                 "splitSize": int(settings.get("splitSize") or 2048),
                 "sessionGapMinutes": int(settings.get("sessionGapMinutes") or SESSION_GAP_MINUTES),
-                "mergeMode": settings.get("cloudMergeMode") or "coalesce_and_full",
+                "mergeMode": settings.get("cloudMergeMode") or "parts_only",
                 "minPartSeconds": int(settings.get("minPartSeconds") or 120),
                 "alwaysBestQuality": True,
             },

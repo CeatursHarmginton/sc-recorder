@@ -595,10 +595,16 @@ class RecordJobManager:
                 sess.status = "finalizing"
                 self.session_manager.save_session(sess)
 
+                opts = job.options if job else {}
+                merge_mode = str(opts.get("mergeMode") or "parts_only")
+
                 if job:
-                    job.status = "merging"
+                    job.status = "uploading" if merge_mode == "parts_only" else "merging"
                     job.step = "finalizing"
-                    job.log(f"Đang đóng buổi stream {sess.folder_name} và tự động ghép thành video hoàn chỉnh...")
+                    if merge_mode == "parts_only":
+                        job.log(f"Đang đóng buổi stream {sess.folder_name} (chế độ giữ nguyên từng part trên Drive, không tự ghép full để tiết kiệm quota)...")
+                    else:
+                        job.log(f"Đang đóng buổi stream {sess.folder_name} và tự động ghép thành video hoàn chỉnh...")
                     await self._emit("progress", job)
 
                 # 1. Flush any remaining pending short fragments in PartCoalescer
@@ -608,9 +614,7 @@ class RecordJobManager:
                     if leftover:
                         await self._build_and_upload_group(sess, leftover, job)
 
-                # 2. Full Session Merge across ALL Drive accounts -> upload <folder_name>.mkv to parent folder & delete part folder
-                opts = job.options if job else {}
-                merge_mode = str(opts.get("mergeMode") or "coalesce_and_full")
+                # 2. Full Session Merge across ALL Drive accounts (only when explicitly enabled, skipped in parts_only mode)
                 local_parts_dir = Path(sess.local_dir) / "parts"
                 local_by_name = {
                     p.name.lower(): p
@@ -938,7 +942,7 @@ class RecordJobManager:
 
         # Free disk aggressively on Colab/Kaggle to prevent ENOSPC with many 1080p streams
         opts = job.options if job else {}
-        merge_mode = str(opts.get("mergeMode") or "coalesce_and_full")
+        merge_mode = str(opts.get("mergeMode") or "parts_only")
         parts_dir = part_path.parent
         retained_bytes = sum(f.stat().st_size for f in parts_dir.iterdir() if f.is_file()) if parts_dir.is_dir() else 0
         min_keep_free = (15 * 1024 * 1024 * 1024) if (IS_COLAB or IS_KAGGLE) else (4 * 1024 * 1024 * 1024)
