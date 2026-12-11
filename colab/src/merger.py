@@ -105,6 +105,8 @@ def concat_media_files(input_paths: list[Path], output_path: Path) -> Path:
             "-y",
             "-loglevel",
             "error",
+            "-threads",
+            "1",
             "-f",
             "concat",
             "-safe",

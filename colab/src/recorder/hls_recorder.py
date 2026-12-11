@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
-from ..config import DEFAULT_SPLIT_MINUTES, ENV_NAME, MIN_PART_SECONDS, SESSION_GAP_MINUTES
+from ..config import DEFAULT_SPLIT_MINUTES, ENV_NAME, IS_COLAB, IS_KAGGLE, MIN_PART_SECONDS, SESSION_GAP_MINUTES
 from ..merger import (
     PartCoalescer,
     PendingFragment,
@@ -107,10 +107,12 @@ class RecordJobManager:
         self.jobs: dict[str, RecordJobState] = {}
         self._tasks: dict[str, asyncio.Task] = {}
         self._coalescers: dict[str, PartCoalescer] = {}
-        self._upload_queues: dict[str, asyncio.Queue[Path | None]] = {}
+        self._upload_queues: dict[str, asyncio.Queue[list[PendingFragment] | None]] = {}
         self._upload_workers: dict[str, asyncio.Task] = {}
         self._session_locks: dict[str, asyncio.Lock] = {}
         self._active_procs: dict[str, subprocess.Popen] = {}
+        self._concat_sem = asyncio.Semaphore(2)
+        self._upload_sem = asyncio.Semaphore(3)
         self.request_fresh_url_cb: Callable[[str, str, str, str], Awaitable[dict[str, Any] | None]] | None = None
         self.notify_cb: Callable[[str, dict[str, Any]], Awaitable[None]] | None = None
 
@@ -348,7 +350,8 @@ class RecordJobManager:
                 if job.stop_requested and job.finalize_on_stop:
                     raise
                 job.error = ""
-                job.status = "uploading"
+                job.status = "recording" if job.job_id in self._active_procs else "uploading"
+                job.step = "recording" if job.job_id in self._active_procs else "uploading"
 
     async def _sync_manifest_to_drive(self, sess: StreamSession, job: RecordJobState | None = None) -> None:
         if not sess.manifest_path().is_file() or not self.drive_pool.accounts:
@@ -383,7 +386,8 @@ class RecordJobManager:
             job.current_file = filename
             if len(group) > 1:
                 job.log(f"[Smart Merge] Đang ghép {len(group)} mảnh nhỏ -> {filename}...")
-        await async_concat_media_files([g.path for g in group], part_path)
+        async with self._concat_sem:
+            await async_concat_media_files([g.path for g in group], part_path)
 
         # Clean raw files now that part_path is created
         for g in group:
@@ -404,12 +408,11 @@ class RecordJobManager:
         )
 
         if job:
-            job.status = "uploading"
-            job.step = "uploading"
             job.log(f"[Drive Upload] Đang tải lên {filename} ({size / (1024*1024):.1f} MB)...")
             await self._emit("progress", job)
 
-        up_res = await self._upload_file_with_pool(sess, part_path, filename, job)
+        async with self._upload_sem:
+            up_res = await self._upload_file_with_pool(sess, part_path, filename, job)
         self.session_manager.record_part_uploaded(sess.session_id, {**up_res, "fileName": filename, "index": idx})
         await self._sync_manifest_to_drive(sess, job)
 
@@ -419,10 +422,14 @@ class RecordJobManager:
             job.log(f"[Drive] Đã tải lên {filename} -> {up_res.get('driveAccountEmail') or up_res.get('driveAccountId')}")
             await self._emit("progress", job)
 
-        # Free disk if keeping full merge is not safe or disabled
+        # Free disk aggressively on Colab/Kaggle to prevent ENOSPC with many 1080p streams
         opts = job.options if job else {}
         merge_mode = str(opts.get("mergeMode") or "coalesce_and_full")
-        if merge_mode == "parts_only" or get_disk_free(part_path) < 4 * 1024 * 1024 * 1024:
+        parts_dir = part_path.parent
+        retained_bytes = sum(f.stat().st_size for f in parts_dir.iterdir() if f.is_file()) if parts_dir.is_dir() else 0
+        min_keep_free = (15 * 1024 * 1024 * 1024) if (IS_COLAB or IS_KAGGLE) else (4 * 1024 * 1024 * 1024)
+        max_retained = (4 * 1024 * 1024 * 1024) if (IS_COLAB or IS_KAGGLE) else (20 * 1024 * 1024 * 1024)
+        if merge_mode == "parts_only" or get_disk_free(part_path) < min_keep_free or retained_bytes > max_retained:
             part_path.unlink(missing_ok=True)
 
     @staticmethod
@@ -467,6 +474,24 @@ class RecordJobManager:
         reconnect_attempts = 0
         max_reconnects = int(job.options.get("maxReconnects") or 6)
         processed_raw: set[str] = set()
+        upload_queue: asyncio.Queue[list[PendingFragment] | None] = asyncio.Queue()
+        self._upload_queues[job.job_id] = upload_queue
+
+        async def _upload_worker() -> None:
+            while True:
+                grp = await upload_queue.get()
+                try:
+                    if grp is None:
+                        return
+                    await self._build_and_upload_group(sess, grp, job)
+                except Exception as u_exc:
+                    job.log(f"[Drive Upload] Lỗi upload background: {u_exc}")
+                    await self._emit("progress", job)
+                finally:
+                    upload_queue.task_done()
+
+        upload_task = asyncio.create_task(_upload_worker())
+        self._upload_workers[job.job_id] = upload_task
 
         try:
             while not job.stop_requested:
@@ -509,6 +534,7 @@ class RecordJobManager:
                     "-rw_timeout", "15000000",
                     "-live_start_index", "-9999",
                     "-i", job.quality_url,
+                    "-threads", "1",
                     "-codec", "copy",
                     "-flush_packets", "1",
                     "-f", "segment",
@@ -565,7 +591,8 @@ class RecordJobManager:
                             if str(closed_file) in processed_raw:
                                 continue
                             processed_raw.add(str(closed_file))
-                            info = await asyncio.to_thread(probe_media_info, closed_file)
+                            async with self._concat_sem:
+                                info = await asyncio.to_thread(probe_media_info, closed_file)
                             frag = PendingFragment(
                                 path=closed_file,
                                 duration=info["duration"],
@@ -574,12 +601,10 @@ class RecordJobManager:
                             )
                             groups = coalescer.push_fragment(frag)
                             for grp in groups:
-                                await self._build_and_upload_group(sess, grp, job)
-                            job.status = "recording"
-                            job.step = "recording"
+                                upload_queue.put_nowait(grp)
 
                     now_m = time.monotonic()
-                    if now_m - last_emit >= 3.0:
+                    if now_m - last_emit >= 4.0:
                         last_emit = now_m
                         active_raw = raw_files[-1] if raw_files else None
                         if active_raw and active_raw.is_file():
@@ -610,7 +635,8 @@ class RecordJobManager:
                     if remaining.stat().st_size == 0:
                         remaining.unlink(missing_ok=True)
                         continue
-                    info = await asyncio.to_thread(probe_media_info, remaining)
+                    async with self._concat_sem:
+                        info = await asyncio.to_thread(probe_media_info, remaining)
                     frag = PendingFragment(
                         path=remaining,
                         duration=info["duration"],
@@ -619,7 +645,7 @@ class RecordJobManager:
                     )
                     groups = coalescer.push_fragment(frag)
                     for grp in groups:
-                        await self._build_and_upload_group(sess, grp, job)
+                        upload_queue.put_nowait(grp)
 
                 if job.stop_requested:
                     break
@@ -643,6 +669,10 @@ class RecordJobManager:
                         if fresh.get("headers"):
                             job.headers = dict(fresh["headers"])
 
+            # Wait for all queued background segment uploads to finish before finalizing or entering grace_period
+            upload_queue.put_nowait(None)
+            await upload_task
+
             if job.finalize_on_stop:
                 await self.finalize_session(sess.session_id, job)
             else:
@@ -659,8 +689,17 @@ class RecordJobManager:
                 await self._emit("done", job)
 
         except Exception as exc:
+            if not upload_task.done():
+                upload_queue.put_nowait(None)
+                try:
+                    await upload_task
+                except Exception:
+                    pass
             job.status = "failed"
             job.step = "error"
             job.error = str(exc)
             job.log(f"Lỗi ghi hình: {exc}")
             await self._emit("error", job)
+        finally:
+            self._upload_queues.pop(job.job_id, None)
+            self._upload_workers.pop(job.job_id, None)

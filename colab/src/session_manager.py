@@ -115,6 +115,7 @@ class SmartSessionManager:
         self.root_folder = root_folder
         self.sessions_dir.mkdir(parents=True, exist_ok=True)
         self.sessions: dict[str, StreamSession] = {}
+        self._last_touch_persisted: dict[str, float] = {}
         self._load()
 
     def _load(self) -> None:
@@ -216,8 +217,12 @@ class SmartSessionManager:
         s = self.sessions.get(session_id)
         if not s:
             return None
-        s.last_activity_at = float(now if now is not None else time.time())
-        self.save_session(s)
+        ts = float(now if now is not None else time.time())
+        s.last_activity_at = ts
+        last_saved = self._last_touch_persisted.get(session_id, 0.0)
+        if ts - last_saved >= 15.0:
+            self._last_touch_persisted[session_id] = ts
+            self.save_session(s)
         return s
 
     def allocate_part_name(
