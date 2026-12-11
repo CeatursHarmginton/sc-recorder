@@ -354,6 +354,11 @@ class StreamResolver:
                             if redir_u:
                                 canonical_username = redir_u
 
+                    if not canonical_username:
+                        redir_u = _extract_redirected_username(final_url)
+                        if redir_u and redir_u.lower() != clean_req_user.lower():
+                            canonical_username = redir_u
+
                     if not avatar_url:
                         m_av = re.search(r'"avatarUrl":"(https?:[^"]+)"', html)
                         if m_av:
