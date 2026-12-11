@@ -156,6 +156,7 @@ class RecordJobManager:
         self._upload_queues: dict[str, asyncio.Queue[list[PendingFragment] | None]] = {}
         self._upload_workers: dict[str, asyncio.Task] = {}
         self._session_locks: dict[str, asyncio.Lock] = {}
+        self._finalizing_sessions: set[str] = set()
         self._active_procs: dict[str, subprocess.Popen] = {}
         self._concat_sem = asyncio.Semaphore(2)
         self._upload_sem = asyncio.Semaphore(3)
@@ -195,10 +196,11 @@ class RecordJobManager:
             pass
 
     def active_job_count(self) -> int:
-        return sum(
-            1 for j in self.jobs.values()
-            if j.status in {"queued", "recording", "merging", "uploading", "waiting_target_account"}
-        )
+        active_Statuses = {"queued", "recording", "merging", "uploading", "waiting_target_account"}
+        active_jobs = [j for j in self.jobs.values() if j.status in active_Statuses]
+        active_sids = {j.session_id for j in active_jobs if j.session_id}
+        headless_finalizing = sum(1 for sid in self._finalizing_sessions if sid not in active_sids)
+        return len(active_jobs) + headless_finalizing
 
     def active_recording_count(self) -> int:
         return sum(
@@ -414,7 +416,7 @@ class RecordJobManager:
         if not self.draining or self._server_drained_emitted:
             return
         await asyncio.sleep(0.2)
-        if self.active_job_count() > 0 or self.pending_upload_parts_count() > 0:
+        if self._finalizing_sessions or self.active_job_count() > 0 or self.pending_upload_parts_count() > 0:
             return
         if any(not t.done() for t in self._upload_workers.values()):
             return
@@ -537,188 +539,212 @@ class RecordJobManager:
         if not sess:
             return {"ok": False, "error": "Session not found"}
 
-        async with self._session_lock(session_id):
-            if sess.status == "completed":
-                return {"ok": True, "session": sess.to_public_dict()}
-            sess.status = "finalizing"
-            self.session_manager.save_session(sess)
+        if job is None:
+            # Attach to the most recent job of this session (e.g. when triggered by 20m grace-period watchdog)
+            job = next(
+                (j for j in reversed(list(self.jobs.values())) if j.session_id == session_id and not j.job_id.startswith("merge_")),
+                None,
+            )
 
-            if job:
-                job.status = "merging"
-                job.step = "finalizing"
-                job.log(f"Đang đóng buổi stream {sess.folder_name} và hoàn tất upload các đoạn cuối...")
-                await self._emit("progress", job)
+        self._finalizing_sessions.add(session_id)
+        try:
+            async with self._session_lock(session_id):
+                if sess.status == "completed":
+                    return {"ok": True, "session": sess.to_public_dict()}
+                sess.status = "finalizing"
+                self.session_manager.save_session(sess)
 
-            # 1. Flush any remaining pending short fragments in PartCoalescer
-            coalescer = self._coalescers.get(session_id)
-            if coalescer:
-                leftover = coalescer.flush_all()
-                if leftover:
-                    await self._build_and_upload_group(sess, leftover, job)
+                if job:
+                    job.status = "merging"
+                    job.step = "finalizing"
+                    job.log(f"Đang đóng buổi stream {sess.folder_name} và tự động ghép thành video hoàn chỉnh...")
+                    await self._emit("progress", job)
 
-            # 2. Full Session Merge across ALL Drive accounts -> upload to parent folder & delete original part folder
-            opts = job.options if job else {}
-            merge_mode = str(opts.get("mergeMode") or "coalesce_and_full")
-            local_parts_dir = Path(sess.local_dir) / "parts"
-            local_by_name = {
-                p.name.lower(): p
-                for p in (local_parts_dir.iterdir() if local_parts_dir.is_dir() else [])
-                if p.is_file()
-            }
+                # 1. Flush any remaining pending short fragments in PartCoalescer
+                coalescer = self._coalescers.get(session_id)
+                if coalescer:
+                    leftover = coalescer.flush_all()
+                    if leftover:
+                        await self._build_and_upload_group(sess, leftover, job)
 
-            merged_and_cleaned = False
-            if merge_mode != "parts_only" and self.drive_pool.accounts:
-                merge_work_dir = Path(sess.local_dir) / "finalize_merge"
-                merge_work_dir.mkdir(parents=True, exist_ok=True)
-                try:
-                    discovery = await self.drive_uploader.discover_session_parts_across_accounts(
-                        self.drive_pool,
-                        drive_relative_dir=sess.drive_relative_dir,
-                        folder_name=sess.folder_name,
-                        username=sess.username,
-                        known_parts=sess.uploaded_parts,
-                        known_folders_by_account=sess.drive_folders_by_account,
-                    )
-                    all_parts = discovery["parts"]
-                    part_folders = discovery["partFolders"]
-                    parent_rel = discovery["parentRelativeDir"]
-                    primary_acc_id = discovery["primaryAccountId"] or sess.active_drive_account_id
+                # 2. Full Session Merge across ALL Drive accounts -> upload <folder_name>.mkv to parent folder & delete part folder
+                opts = job.options if job else {}
+                merge_mode = str(opts.get("mergeMode") or "coalesce_and_full")
+                local_parts_dir = Path(sess.local_dir) / "parts"
+                local_by_name = {
+                    p.name.lower(): p
+                    for p in (local_parts_dir.iterdir() if local_parts_dir.is_dir() else [])
+                    if p.is_file()
+                }
 
-                    if len(all_parts) >= 1:
-                        remote_missing_bytes = sum(
-                            int(p.get("size") or 0)
-                            for p in all_parts
-                            if str(p.get("fileName") or "").lower() not in local_by_name
+                merged_and_cleaned = False
+                if merge_mode != "parts_only" and self.drive_pool.accounts:
+                    merge_work_dir = Path(sess.local_dir) / "finalize_merge"
+                    merge_work_dir.mkdir(parents=True, exist_ok=True)
+                    try:
+                        discovery = await self.drive_uploader.discover_session_parts_across_accounts(
+                            self.drive_pool,
+                            drive_relative_dir=sess.drive_relative_dir,
+                            folder_name=sess.folder_name,
+                            username=sess.username,
+                            known_parts=sess.uploaded_parts,
+                            known_folders_by_account=sess.drive_folders_by_account,
                         )
-                        total_est_bytes = sum(
-                            local_by_name[str(p.get("fileName") or "").lower()].stat().st_size
-                            if str(p.get("fileName") or "").lower() in local_by_name
-                            else int(p.get("size") or 0)
-                            for p in all_parts
-                        )
-                        skip, reason, _ = should_skip_merge_due_to_space(
-                            Path(sess.local_dir),
-                            total_est_bytes + remote_missing_bytes,
-                            opts,
-                        )
-                        if skip:
-                            if job:
-                                job.log(f"[Merge] Bỏ qua ghép tổng do thiếu dung lượng tạm ({reason}). Giữ nguyên folder part trên Drive.")
-                        else:
-                            ordered_inputs: list[Path] = []
-                            parts_records: list[tuple[dict[str, Any], Any]] = []
-                            for idx, p_info in enumerate(all_parts, start=1):
-                                fname = str(p_info.get("fileName") or f"part{idx:03d}.mkv")
-                                local_hit = local_by_name.get(fname.lower())
-                                acc_obj = self.drive_pool.accounts.get(str(p_info.get("driveAccountId") or primary_acc_id))
-                                if local_hit and local_hit.is_file():
-                                    ordered_inputs.append(local_hit)
-                                    parts_records.append((p_info, acc_obj))
-                                else:
-                                    dl_dest = merge_work_dir / f"{idx:03d}_{safe_name(fname)}"
-                                    if job:
-                                        job.log(f"[Merge] Đang tải part #{idx}/{len(all_parts)} ({fname}) từ Drive Pool để ghép tổng...")
-                                        await self._emit("progress", job)
-                                    used_acc = await self._download_part_from_any_account(
-                                        p_info,
-                                        dl_dest,
-                                        preferred_acc_id=primary_acc_id,
-                                    )
-                                    if p_info.get("driveFolderId"):
-                                        if not any(a.id == used_acc.id and fid == p_info["driveFolderId"] for a, fid in part_folders):
-                                            part_folders.append((used_acc, str(p_info["driveFolderId"])))
-                                    ordered_inputs.append(dl_dest)
-                                    parts_records.append((p_info, used_acc))
+                        all_parts = discovery["parts"]
+                        part_folders = list(discovery["partFolders"])
+                        parent_rel = discovery["parentRelativeDir"]
+                        primary_acc_id = discovery["primaryAccountId"] or sess.active_drive_account_id
+                        primary_parent_fid = str(discovery.get("primaryParentFolderId") or "")
 
-                            q_clean = sanitize_quality_for_filename(job.quality_label if job else sess.quality_label, "")
-                            q_suffix = f"_{q_clean}" if q_clean else ""
-                            full_mp4_name = f"{sess.username}{q_suffix}_{sess.folder_name}_FULL.mp4"
-                            full_path = merge_work_dir / full_mp4_name
-                            if job:
-                                job.log(f"[Merge] Đang ghép hoàn chỉnh {len(ordered_inputs)} phần -> {full_mp4_name}...")
-                                await self._emit("progress", job)
-                            try:
-                                async with self._concat_sem:
-                                    await async_concat_to_mp4(ordered_inputs, full_path)
-                            except Exception:
-                                full_mp4_name = f"{sess.username}{q_suffix}_{sess.folder_name}_FULL.mkv"
-                                full_path = merge_work_dir / full_mp4_name
-                                async with self._concat_sem:
-                                    await async_concat_media_files(ordered_inputs, full_path)
-
-                            # Free downloaded temp part copies before uploading merged video
-                            for inp in ordered_inputs:
-                                if inp.parent == merge_work_dir:
-                                    inp.unlink(missing_ok=True)
-
-                            parent_sess = StreamSession(
-                                session_id=sess.session_id,
-                                platform=sess.platform,
-                                username=sess.username,
-                                folder_name=parent_rel.rsplit("/", 1)[-1],
-                                drive_relative_dir=parent_rel,
-                                local_dir=sess.local_dir,
-                                active_drive_account_id=primary_acc_id,
+                        if len(all_parts) >= 1:
+                            remote_missing_bytes = sum(
+                                int(p.get("size") or 0)
+                                for p in all_parts
+                                if str(p.get("fileName") or "").lower() not in local_by_name
                             )
-                            if job:
-                                job.status = "uploading"
-                                job.current_file = full_mp4_name
-                                job.log(f"[Drive] Đang upload video hoàn chỉnh {full_mp4_name} lên '{parent_rel}' (chỗ chứa folder part gốc)...")
-                                await self._emit("progress", job)
-
-                            async with self._upload_sem:
-                                up_res = await self._upload_file_with_pool(
-                                    parent_sess,
-                                    full_path,
-                                    full_mp4_name,
-                                    job,
-                                    replace_existing=True,
-                                )
-
-                            if up_res.get("fileId") and int(up_res.get("size") or 0) > 0:
-                                sess.merged_full_file = up_res
-                                sess.drive_relative_dir = parent_rel
-                                if up_res.get("driveAccountId"):
-                                    sess.active_drive_account_id = str(up_res["driveAccountId"])
-                                if up_res.get("driveAccountEmail"):
-                                    sess.active_drive_email = str(up_res["driveAccountEmail"])
-                                if up_res.get("driveFolderId") and up_res.get("driveAccountId"):
-                                    sess.drive_folders_by_account[str(up_res["driveAccountId"])] = str(up_res["driveFolderId"])
+                            total_est_bytes = sum(
+                                local_by_name[str(p.get("fileName") or "").lower()].stat().st_size
+                                if str(p.get("fileName") or "").lower() in local_by_name
+                                else int(p.get("size") or 0)
+                                for p in all_parts
+                            )
+                            skip, reason, _ = should_skip_merge_due_to_space(
+                                Path(sess.local_dir),
+                                total_est_bytes + remote_missing_bytes,
+                                opts,
+                            )
+                            if skip:
                                 if job:
-                                    job.log(f"[Drive ✓] Đã upload video hoàn chỉnh {full_mp4_name} lên {up_res.get('driveAccountEmail')} ({parent_rel}).")
-                                await self._delete_merged_part_folders_and_files(part_folders, parts_records, job)
-                                sess.uploaded_parts = []
-                                merged_and_cleaned = True
-                except Exception as m_err:
-                    if job:
-                        job.log(f"[Merge] Lỗi ghép tổng (các part gốc trên Drive vẫn được giữ an toàn): {m_err}")
-                finally:
-                    shutil.rmtree(merge_work_dir, ignore_errors=True)
+                                    job.log(f"[Merge] Bỏ qua ghép tổng do thiếu dung lượng tạm ({reason}). Giữ nguyên folder part trên Drive.")
+                            else:
+                                ordered_inputs: list[Path] = []
+                                parts_records: list[tuple[dict[str, Any], Any]] = []
+                                for idx, p_info in enumerate(all_parts, start=1):
+                                    fname = str(p_info.get("fileName") or f"part{idx:03d}.mkv")
+                                    local_hit = local_by_name.get(fname.lower())
+                                    acc_obj = self.drive_pool.accounts.get(str(p_info.get("driveAccountId") or primary_acc_id))
+                                    if local_hit and local_hit.is_file():
+                                        ordered_inputs.append(local_hit)
+                                        parts_records.append((p_info, acc_obj))
+                                    else:
+                                        dl_dest = merge_work_dir / f"{idx:03d}_{safe_name(fname)}"
+                                        if job:
+                                            job.log(f"[Merge] Đang tải part #{idx}/{len(all_parts)} ({fname}) từ Drive Pool để ghép tổng...")
+                                            await self._emit("progress", job)
+                                        used_acc = await self._download_part_from_any_account(
+                                            p_info,
+                                            dl_dest,
+                                            preferred_acc_id=primary_acc_id,
+                                        )
+                                        if p_info.get("driveFolderId"):
+                                            if not any(a.id == used_acc.id and fid == p_info["driveFolderId"] for a, fid in part_folders):
+                                                part_folders.append((used_acc, str(p_info["driveFolderId"])))
+                                        ordered_inputs.append(dl_dest)
+                                        parts_records.append((p_info, used_acc))
 
-            # 3. Only upload _session_manifest.json into part folder if part folder was NOT merged & deleted
-            if not merged_and_cleaned:
-                await self._sync_manifest_to_drive(sess, job)
+                                base_folder_name = safe_name(
+                                    sess.folder_name
+                                    or (sess.drive_relative_dir.rsplit("/", 1)[-1] if sess.drive_relative_dir else "")
+                                    or sess.session_id
+                                )
+                                want_mp4 = str(opts.get("fullContainer") or "").strip().lower() == "mp4"
+                                full_video_name = f"{base_folder_name}.mp4" if want_mp4 else f"{base_folder_name}.mkv"
+                                full_path = merge_work_dir / full_video_name
+                                if job:
+                                    job.log(f"[Merge] Đang ghép hoàn chỉnh {len(ordered_inputs)} phần -> {parent_rel}/{full_video_name}...")
+                                    await self._emit("progress", job)
 
-            # 4. Cleanup local temp parts after confirmed Drive upload / merge
-            for lf in list(local_by_name.values()):
-                if merged_and_cleaned or any(u.get("fileName") == lf.name for u in sess.uploaded_parts):
-                    lf.unlink(missing_ok=True)
+                                if want_mp4:
+                                    try:
+                                        async with self._concat_sem:
+                                            await async_concat_to_mp4(ordered_inputs, full_path)
+                                    except Exception:
+                                        full_video_name = f"{base_folder_name}.mkv"
+                                        full_path = merge_work_dir / full_video_name
+                                        async with self._concat_sem:
+                                            await async_concat_media_files(ordered_inputs, full_path)
+                                else:
+                                    async with self._concat_sem:
+                                        await async_concat_media_files(ordered_inputs, full_path)
 
-            sess.status = "completed"
-            sess.ended_at = time.time()
-            self.session_manager.save_session(sess)
-            if job:
-                job.status = "completed"
-                job.step = "completed"
-                summary_note = (
-                    f"đã upload video hoàn chỉnh lên {sess.drive_relative_dir} & xóa folder part gốc"
-                    if merged_and_cleaned
-                    else f"{len(sess.uploaded_parts)} đoạn trên Drive"
-                )
-                job.log(f"Hoàn tất buổi stream {sess.folder_name} ({summary_note}).")
-                await self._emit("done", job)
+                                # Free downloaded temp part copies before uploading merged video
+                                for inp in ordered_inputs:
+                                    if inp.parent == merge_work_dir and inp != full_path:
+                                        inp.unlink(missing_ok=True)
 
-            return {"ok": True, "session": sess.to_public_dict()}
+                                parent_sess = StreamSession(
+                                    session_id=sess.session_id,
+                                    platform=sess.platform,
+                                    username=sess.username,
+                                    folder_name=parent_rel.rsplit("/", 1)[-1],
+                                    drive_relative_dir=parent_rel,
+                                    local_dir=sess.local_dir,
+                                    active_drive_account_id=primary_acc_id,
+                                )
+                                if job:
+                                    job.status = "uploading"
+                                    job.current_file = full_video_name
+                                    job.log(f"[Drive] Đang upload video hoàn chỉnh {parent_rel}/{full_video_name}...")
+                                    await self._emit("progress", job)
+
+                                async with self._upload_sem:
+                                    up_res = await self._upload_file_with_pool(
+                                        parent_sess,
+                                        full_path,
+                                        full_video_name,
+                                        job,
+                                        replace_existing=True,
+                                        preferred_folder_id=primary_parent_fid,
+                                    )
+
+                                if up_res.get("fileId") and int(up_res.get("size") or 0) > 0:
+                                    sess.merged_full_file = up_res
+                                    sess.drive_relative_dir = parent_rel
+                                    if up_res.get("driveAccountId"):
+                                        sess.active_drive_account_id = str(up_res["driveAccountId"])
+                                    if up_res.get("driveAccountEmail"):
+                                        sess.active_drive_email = str(up_res["driveAccountEmail"])
+                                    if up_res.get("driveFolderId") and up_res.get("driveAccountId"):
+                                        sess.drive_folders_by_account[str(up_res["driveAccountId"])] = str(up_res["driveFolderId"])
+                                    if job:
+                                        job.log(f"[Drive ✓] Đã upload video hoàn chỉnh {parent_rel}/{full_video_name} lên {up_res.get('driveAccountEmail')}.")
+                                    await self._delete_merged_part_folders_and_files(part_folders, parts_records, job)
+                                    sess.uploaded_parts = []
+                                    merged_and_cleaned = True
+                    except Exception as m_err:
+                        if job:
+                            job.log(f"[Merge] Lỗi ghép tổng (các part gốc trên Drive vẫn được giữ an toàn): {m_err}")
+                    finally:
+                        shutil.rmtree(merge_work_dir, ignore_errors=True)
+
+                # 3. Only upload _session_manifest.json into part folder if part folder was NOT merged & deleted
+                if not merged_and_cleaned:
+                    await self._sync_manifest_to_drive(sess, job)
+
+                # 4. Cleanup local temp parts after confirmed Drive upload / merge
+                for lf in list(local_by_name.values()):
+                    if merged_and_cleaned or any(u.get("fileName") == lf.name for u in sess.uploaded_parts):
+                        lf.unlink(missing_ok=True)
+
+                sess.status = "completed"
+                sess.ended_at = time.time()
+                self.session_manager.save_session(sess)
+                if job:
+                    job.status = "completed"
+                    job.step = "completed"
+                    summary_note = (
+                        f"đã upload {sess.drive_relative_dir}/{sess.folder_name}.mkv & xóa hoàn toàn folder {sess.folder_name}"
+                        if merged_and_cleaned
+                        else f"{len(sess.uploaded_parts)} đoạn trên Drive"
+                    )
+                    job.log(f"Hoàn tất buổi stream {sess.folder_name} ({summary_note}).")
+                    await self._emit("done", job)
+
+                return {"ok": True, "session": sess.to_public_dict()}
+        finally:
+            self._finalizing_sessions.discard(session_id)
+            if self.draining:
+                asyncio.create_task(self._check_and_emit_server_drained())
 
     async def _upload_file_with_pool(
         self,
@@ -728,6 +754,7 @@ class RecordJobManager:
         job: RecordJobState | None = None,
         *,
         replace_existing: bool = False,
+        preferred_folder_id: str = "",
     ) -> dict[str, Any]:
         while True:
             try:
@@ -741,6 +768,7 @@ class RecordJobManager:
                     local_path,
                     sess.drive_relative_dir,
                     preferred_account_id=sess.active_drive_account_id,
+                    preferred_folder_id=preferred_folder_id,
                     remote_name=remote_name,
                     replace_existing=replace_existing,
                     on_log=job.log if job else None,
@@ -1266,6 +1294,8 @@ class RecordJobManager:
             part_folders = list(discovery["partFolders"])
             parent_rel = discovery["parentRelativeDir"]
             primary_acc_id = discovery["primaryAccountId"] or preferred_acc
+            primary_parent_fid = str(discovery.get("primaryParentFolderId") or "")
+            resolved_folder_name = str(discovery.get("folderName") or folder_name or "").strip()
 
             if not valid_parts:
                 raise RuntimeError("Không tìm thấy part nào hợp lệ trên các tài khoản Google Drive để gộp.")
@@ -1310,29 +1340,40 @@ class RecordJobManager:
                 downloaded.append(dest)
                 downloaded_records.append((part, used_acc))
 
-            q_clean = sanitize_quality_for_filename(job.quality_label, "")
-            q_suffix = f"_{q_clean}" if q_clean else ""
             ts_str = time.strftime("%Y%m%d%H%M%S", time.gmtime())
-            mp4_name = f"{safe_name(job.username)}{q_suffix}_{ts_str}_FULL.mp4"
+            base_out_name = safe_name(resolved_folder_name) if resolved_folder_name else f"{safe_name(job.username)}_{ts_str}"
+            want_mkv = str(job.options.get("outputFormat") or "").strip().lower() == "mkv"
+            mp4_name = f"{base_out_name}.mkv" if want_mkv else f"{base_out_name}.mp4"
             mp4_path = merge_dir / mp4_name
 
             job.status = "merging"
             job.step = "remux_mp4"
             job.current_file = mp4_name
-            job.log(f"[Phase 2] Đang ghép {len(downloaded)} phần -> {mp4_name} (-c copy -movflags +faststart)...")
+            job.log(f"[Phase 2] Đang ghép {len(downloaded)} phần -> {parent_rel}/{mp4_name}...")
             await self._emit("progress", job)
 
-            async with self._concat_sem:
-                await async_concat_to_mp4(downloaded, mp4_path)
+            if want_mkv:
+                async with self._concat_sem:
+                    await async_concat_media_files(downloaded, mp4_path)
+            else:
+                try:
+                    async with self._concat_sem:
+                        await async_concat_to_mp4(downloaded, mp4_path)
+                except Exception:
+                    mp4_name = f"{base_out_name}.mkv"
+                    mp4_path = merge_dir / mp4_name
+                    async with self._concat_sem:
+                        await async_concat_media_files(downloaded, mp4_path)
 
             # Remove downloaded source files immediately to free disk before upload
             for dpath in downloaded:
-                dpath.unlink(missing_ok=True)
+                if dpath != mp4_path:
+                    dpath.unlink(missing_ok=True)
 
             mp4_size = mp4_path.stat().st_size
             job.status = "uploading"
             job.step = "uploading_mp4"
-            job.log(f"[Phase 2] Đang upload {mp4_name} ({mp4_size / (1024**2):.1f} MB) lên '{parent_rel}' (chỗ chứa folder part gốc)...")
+            job.log(f"[Phase 2] Đang upload {parent_rel}/{mp4_name} ({mp4_size / (1024**2):.1f} MB)...")
             await self._emit("progress", job)
 
             temp_sess = StreamSession(
@@ -1352,6 +1393,7 @@ class RecordJobManager:
                     mp4_name,
                     job,
                     replace_existing=True,
+                    preferred_folder_id=primary_parent_fid,
                 )
 
             if not up_res.get("fileId") or int(up_res.get("size") or 0) <= 0:

@@ -86,7 +86,10 @@ def concat_media_files(input_paths: list[Path], output_path: Path) -> Path:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     if len(valid) == 1:
         if valid[0].resolve() != output_path.resolve():
-            shutil.move(str(valid[0]), str(output_path))
+            if valid[0].parent.resolve() == output_path.parent.resolve():
+                shutil.move(str(valid[0]), str(output_path))
+            else:
+                shutil.copy2(str(valid[0]), str(output_path))
         return output_path
 
     if not shutil.which("ffmpeg"):
