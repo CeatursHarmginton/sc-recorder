@@ -75,7 +75,7 @@ class CloudPresenceWatcher:
                 data = json.loads(self.config_file.read_text(encoding="utf-8"))
                 if isinstance(data, dict):
                     self.config = {
-                        "streamers": list(data.get("streamers") or []),
+                        "streamers": self._sanitize_streamer_list(data.get("streamers") or []),
                         "settings": dict(data.get("settings") or {}),
                         "meta": dict(data.get("meta") or {}),
                         "updatedAt": int(data.get("updatedAt") or 0),
@@ -127,8 +127,9 @@ class CloudPresenceWatcher:
             self.draining = bool(incoming.get("draining"))
 
         if any(k in incoming for k in ("streamers", "settings", "meta")):
+            raw_streamers = incoming.get("streamers") if "streamers" in incoming else (self.config.get("streamers") or [])
             self.config = {
-                "streamers": list(incoming.get("streamers") if "streamers" in incoming else (self.config.get("streamers") or [])),
+                "streamers": self._sanitize_streamer_list(raw_streamers),
                 "settings": dict(incoming.get("settings") if "settings" in incoming else (self.config.get("settings") or {})),
                 "meta": dict(incoming.get("meta") if "meta" in incoming else (self.config.get("meta") or {})),
                 "updatedAt": int(incoming.get("updatedAt") or time.time() * 1000),
@@ -170,6 +171,25 @@ class CloudPresenceWatcher:
         if clean_u.lower() in {"platform", "username"}:
             return None
         return {**raw_s, "platform": plat, "username": clean_u, "loved": loved}
+
+    @classmethod
+    def _sanitize_streamer_list(cls, raw_list: Any) -> list[dict[str, Any]]:
+        if not isinstance(raw_list, list):
+            return []
+        result: list[dict[str, Any]] = []
+        seen_idx: dict[str, int] = {}
+        for item in raw_list:
+            cleaned = cls._clean_valid_streamer(item)
+            if not cleaned:
+                continue
+            key = f"{cleaned['platform']}:{str(cleaned['username']).lower()}"
+            if key in seen_idx:
+                idx = seen_idx[key]
+                result[idx]["loved"] = bool(result[idx].get("loved")) or bool(cleaned.get("loved"))
+            else:
+                seen_idx[key] = len(result)
+                result.append({"platform": cleaned["platform"], "username": cleaned["username"], "loved": bool(cleaned.get("loved"))})
+        return result
 
     @staticmethod
     def _merge_prev_names_into_note(raw_note: str, prev_names: list[str]) -> str:
@@ -298,20 +318,12 @@ class CloudPresenceWatcher:
         new_idx: int | None = None
 
         for raw_s in (self.config.get("streamers") or []):
-            if not isinstance(raw_s, dict) or not raw_s.get("username"):
+            cleaned_s = self._clean_valid_streamer(raw_s)
+            if not cleaned_s:
                 continue
-            s_plat = str(raw_s.get("platform") or "stripchat").strip().lower()
-            raw_u = str(raw_s.get("username") or "").strip()
-            s_loved = bool(raw_s.get("loved"))
-            m_full = re.match(r"^(stripchat|chaturbate)\s+(\S+)(?:\s+(loved))?$", raw_u, re.IGNORECASE)
-            if m_full:
-                s_plat = m_full.group(1).lower()
-                clean_u = m_full.group(2)
-                s_loved = s_loved or bool(m_full.group(3))
-            else:
-                m_lv = re.match(r"^(\S+)\s+loved$", raw_u, re.IGNORECASE)
-                clean_u = m_lv.group(1) if m_lv else raw_u
-                s_loved = s_loved or bool(m_lv)
+            s_plat = cleaned_s["platform"]
+            clean_u = cleaned_s["username"]
+            s_loved = bool(cleaned_s["loved"])
 
             cl = clean_u.lower()
             if s_plat == plat and cl in {old_lower, new_lower}:
