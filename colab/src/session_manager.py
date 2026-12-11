@@ -18,6 +18,27 @@ def safe_name(value: str) -> str:
     return clean or "item"
 
 
+def sanitize_quality_for_filename(label: str, quality_url: str = "") -> str:
+    clean = str(label or "").strip()
+    m = re.match(r"^Auto\s*\((.*)\)$", clean, flags=re.IGNORECASE)
+    if m:
+        clean = m.group(1).strip()
+    if not clean or clean.lower() == "auto":
+        if quality_url:
+            res_m = re.search(r"_(\d+p\d*)\.m3u8", quality_url, flags=re.IGNORECASE)
+            if res_m:
+                clean = res_m.group(1)
+            elif re.search(r"/(\d+)/\1\.m3u8", quality_url):
+                clean = "source"
+    if not clean or clean.lower() == "auto":
+        return ""
+    clean = re.sub(r"\(nguồn\)|\(source\)", "_source", clean, flags=re.IGNORECASE)
+    clean = re.sub(r"\s*60\s*fps", "60", clean, flags=re.IGNORECASE)
+    clean = re.sub(r"[^A-Za-z0-9_-]+", "_", clean)
+    clean = re.sub(r"_+", "_", clean).strip("_")
+    return clean
+
+
 def platform_folder_name(platform: str) -> str:
     p = str(platform or "").strip().lower()
     if p in {"cb", "ctb", "chaturbate"}:
@@ -199,13 +220,20 @@ class SmartSessionManager:
         self.save_session(s)
         return s
 
-    def allocate_part_name(self, session_id: str, quality_label: str = "", ext: str = ".mkv") -> tuple[int, str, Path]:
+    def allocate_part_name(
+        self,
+        session_id: str,
+        quality_label: str = "",
+        ext: str = ".mkv",
+        quality_url: str = "",
+    ) -> tuple[int, str, Path]:
         s = self.sessions[session_id]
         idx = s.next_part_index
         s.next_part_index += 1
-        q_clean = safe_name(quality_label or s.quality_label or "Auto")
+        q_clean = sanitize_quality_for_filename(quality_label or s.quality_label or "", quality_url)
         suffix = f"_{q_clean}" if q_clean else ""
-        filename = f"{s.username}{suffix}_part{idx:03d}{ext}"
+        ts_str = datetime.fromtimestamp(s.started_at or time.time(), tz=timezone.utc).strftime("%Y%m%d%H%M%S")
+        filename = f"{s.username}{suffix}_{ts_str}_part{idx:03d}{ext}"
         part_path = Path(s.local_dir) / "parts" / filename
         part_path.parent.mkdir(parents=True, exist_ok=True)
         self.save_session(s)

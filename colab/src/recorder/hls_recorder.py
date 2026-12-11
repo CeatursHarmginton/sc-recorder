@@ -8,10 +8,11 @@ import subprocess
 import time
 import uuid
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
-from ..config import DEFAULT_SPLIT_MINUTES, MIN_PART_SECONDS, SESSION_GAP_MINUTES
+from ..config import DEFAULT_SPLIT_MINUTES, ENV_NAME, MIN_PART_SECONDS, SESSION_GAP_MINUTES
 from ..merger import (
     PartCoalescer,
     PendingFragment,
@@ -25,7 +26,7 @@ from ..providers.drive_uploader import (
     DriveAccountPool,
     DriveUploader,
 )
-from ..session_manager import SmartSessionManager, StreamSession
+from ..session_manager import SmartSessionManager, StreamSession, sanitize_quality_for_filename
 
 
 @dataclass
@@ -376,6 +377,7 @@ class RecordJobManager:
             sess.session_id,
             quality_label=job.quality_label if job else sess.quality_label,
             ext=ext,
+            quality_url=job.quality_url if job else "",
         )
         if job:
             job.current_file = filename
@@ -429,7 +431,7 @@ class RecordJobManager:
         local_raw = 0
         r_dir = raw_dir or (Path(sess.local_dir) / "raw")
         if r_dir.is_dir():
-            for f in r_dir.glob("run_*.mkv"):
+            for f in r_dir.glob("*.mkv"):
                 try:
                     if f.is_file():
                         local_raw += f.stat().st_size
@@ -480,8 +482,11 @@ class RecordJobManager:
                 if not job.quality_url:
                     raise RuntimeError("Không lấy được stream URL hợp lệ cho streamer.")
 
-                run_tag = time.strftime("%Y%m%d_%H%M%S")
-                raw_pattern = (raw_dir / f"run_{run_tag}_%04d.mkv").as_posix()
+                ts_str = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+                q_clean = sanitize_quality_for_filename(job.quality_label, job.quality_url)
+                q_suffix = f"_{q_clean}" if q_clean else ""
+                raw_prefix = f"{sess.username}{q_suffix}_{ts_str}_part"
+                raw_pattern = (raw_dir / f"{raw_prefix}%03d.mkv").as_posix()
                 seg_opt = ["-segment_size", str(split_size_bytes)] if split_mode == "size" else ["-segment_time", str(split_time_sec)]
                 ua = job.headers.get("User-Agent") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
                 hdr_lines = "".join(f"{k}: {v}\r\n" for k, v in job.headers.items() if k.lower() != "user-agent")
@@ -515,7 +520,8 @@ class RecordJobManager:
 
                 job.status = "recording"
                 job.step = "recording"
-                job.log(f"Đang ghi {job.username} ({job.quality_label}) trên {os.environ.get('VAULTBOX_ENV', 'Colab')}...")
+                job.current_file = f"{raw_prefix}001.mkv"
+                job.log(f"Đang ghi {job.username} ({job.quality_label}) trên {ENV_NAME}...")
                 await self._emit("progress", job)
 
                 proc = subprocess.Popen(
@@ -552,7 +558,7 @@ class RecordJobManager:
                         break
 
                     self.session_manager.touch_activity(sess.session_id)
-                    raw_files = sorted(raw_dir.glob("run_*.mkv"), key=lambda p: p.stat().st_mtime)
+                    raw_files = sorted(raw_dir.glob("*.mkv"), key=lambda p: p.stat().st_mtime)
                     # All files except the newest active one are finalized by ffmpeg segmenter
                     if len(raw_files) > 1:
                         for closed_file in raw_files[:-1]:
@@ -597,7 +603,7 @@ class RecordJobManager:
                 stderr_tail = " | ".join(stderr_recent[-5:])[-400:]
 
                 # Process any remaining closed raw files from this run
-                for remaining in sorted(raw_dir.glob("run_*.mkv"), key=lambda p: p.stat().st_mtime):
+                for remaining in sorted(raw_dir.glob("*.mkv"), key=lambda p: p.stat().st_mtime):
                     if str(remaining) in processed_raw:
                         continue
                     processed_raw.add(str(remaining))

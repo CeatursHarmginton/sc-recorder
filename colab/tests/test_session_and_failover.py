@@ -29,7 +29,8 @@ def test_smart_session_groups_interruptions_within_20_minutes(tmp_path: Path) ->
     assert not resumed1
     idx1, name1, _ = mgr.allocate_part_name(s1.session_id, "1080p")
     assert idx1 == 1
-    assert "part001" in name1
+    assert name1.startswith("Nira-baobei_1080p_")
+    assert name1.endswith("_part001.mkv")
 
     # Simulate disconnect & reconnect 10 minutes later (<= 20 min) -> SAME session & folder
     s2, resumed2 = mgr.resolve_or_create_session("stripchat", "Nira-baobei", stream_id="12345", gap_minutes=20, now=t0 + 10 * 60)
