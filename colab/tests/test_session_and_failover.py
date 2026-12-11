@@ -744,3 +744,93 @@ def test_convert_drive_video_downloads_remuxes_uploads_and_deletes_old_mkv(tmp_p
     assert downloaded == [("acc1", "old_mkv_id")]
     assert uploaded == [("acc1", "Eimi_Fukadaa_2026-12-11_05-15_Stripchat_84430f_FULL.mp4", "fld_eimi", True)]
     assert deleted == [("acc1", "old_mkv_id")]
+
+
+def test_force_upload_single_and_all_cuts_segment_without_stopping_and_never_deadlocks_sem(tmp_path: Path, monkeypatch) -> None:
+    from src.recorder import hls_recorder as hr
+
+    sm = SmartSessionManager(base_sessions_dir=tmp_path / "sessions")
+    mgr = hr.RecordJobManager(session_manager=sm)
+    mgr._upload_sem = asyncio.Semaphore(1)
+
+    sess1, _ = sm.resolve_or_create_session("stripchat", "Eimi_Fukadaa", quality_label="480p")
+    sess2, _ = sm.resolve_or_create_session("stripchat", "SpiderIily", quality_label="720p")
+
+    job1 = hr.RecordJobState(
+        job_id="rec_1",
+        session_id=sess1.session_id,
+        username="Eimi_Fukadaa",
+        platform="stripchat",
+        quality_label="480p",
+        quality_url="https://example.com/1.m3u8",
+        status="recording",
+    )
+    job2 = hr.RecordJobState(
+        job_id="rec_2",
+        session_id=sess2.session_id,
+        username="SpiderIily",
+        platform="stripchat",
+        quality_label="720p",
+        quality_url="https://example.com/2.m3u8",
+        status="recording",
+    )
+    mgr.jobs = {"rec_1": job1, "rec_2": job2}
+
+    terminated = []
+
+    class FakeProc:
+        def poll(self):
+            return None
+
+        def terminate(self):
+            terminated.append(True)
+
+    mgr._active_procs["rec_1"] = FakeProc()
+    coal2 = mgr._get_coalescer(sess2.session_id, {"minPartSeconds": 120, "splitTime": 6})
+    frag2 = Path(sess2.local_dir) / "raw" / "short_frag.mkv"
+    frag2.parent.mkdir(parents=True, exist_ok=True)
+    frag2.write_bytes(b"short-video")
+    coal2.push_fragment(PendingFragment(path=frag2, duration=35.0, size=11, signature="h264:1280x720"))
+    q2: asyncio.Queue = asyncio.Queue()
+    mgr._upload_queues["rec_2"] = q2
+
+    # 1. Single streamer force upload terminates active FFmpeg WITHOUT setting stop_requested
+    res_single = mgr.force_upload_record("Eimi_Fukadaa", all_active=False)
+    assert res_single["ok"] is True
+    assert res_single["count"] == 1
+    assert res_single["usernames"] == ["Eimi_Fukadaa"]
+    assert job1.force_upload_requested is True
+    assert job1.stop_requested is False
+    assert len(terminated) == 1
+
+    # 2. Force upload all flushes buffered <120s coalescer fragments immediately into upload_queue
+    res_all = mgr.force_upload_record("", all_active=True)
+    assert res_all["ok"] is True
+    assert res_all["count"] == 2
+    assert q2.qsize() == 1
+    flushed_grp = q2.get_nowait()
+    assert len(flushed_grp) == 1 and flushed_grp[0].path == frag2
+
+    # 3. Regression: waiting on retry_event when Drive pool is exhausted MUST release _upload_sem AND wake up even if job.status == "recording"
+    async def check_no_sem_deadlock():
+        attempts = 0
+
+        async def fake_failover(*args, **kwargs):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise hr.AllDriveAccountsExhaustedError("Token expired")
+            return {"fileId": "fid_recovered", "size": 11, "driveAccountId": "acc1", "driveAccountEmail": "acc1@gmail.com"}
+
+        monkeypatch.setattr(mgr.drive_uploader, "upload_with_failover", fake_failover)
+        upload_task = asyncio.create_task(mgr._upload_file_with_pool(sess1, frag2, "part001.mkv", job1))
+        await asyncio.sleep(0.05)
+        # Semaphore(1) MUST be free while job1 waits on retry_event!
+        assert not mgr._upload_sem.locked(), "_upload_sem must NOT be held during retry_event.wait()"
+        # Simulate FFmpeg reconnect overwriting job1.status back to "recording", then sync_drive_pool arriving
+        job1.status = "recording"
+        mgr.sync_drive_pool({"accounts": [{"id": "acc1", "email": "acc1@gmail.com", "accessToken": "fresh_tok", "authState": "OK"}]})
+        out = await asyncio.wait_for(upload_task, timeout=2.0)
+        assert out["fileId"] == "fid_recovered"
+
+    asyncio.run(check_no_sem_deadlock())
