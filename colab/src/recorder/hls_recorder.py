@@ -475,7 +475,7 @@ class RecordJobManager:
         split_size_bytes = max(50 * 1024 * 1024, int(job.options.get("splitSize") or 1024) * 1024 * 1024)
 
         reconnect_attempts = 0
-        max_reconnects = int(job.options.get("maxReconnects") or 6)
+        max_reconnects = int(job.options.get("maxReconnects") or 10)
         processed_raw: set[str] = set()
         upload_queue: asyncio.Queue[list[PendingFragment] | None] = asyncio.Queue()
         self._upload_queues[job.job_id] = upload_queue
@@ -534,8 +534,10 @@ class RecordJobManager:
                     "-reconnect_on_http_error", "4xx,5xx",
                     "-reconnect_streamed", "1",
                     "-reconnect_delay_max", "5",
-                    "-rw_timeout", "15000000",
-                    "-live_start_index", "-9999",
+                    "-http_persistent", "0",
+                    "-rw_timeout", "25000000",
+                    "-live_start_index", "-2",
+                    "-fflags", "+discardcorrupt",
                     "-i", job.quality_url,
                     "-threads", "1",
                     "-codec", "copy",
@@ -578,9 +580,11 @@ class RecordJobManager:
 
                 stderr_task = asyncio.create_task(asyncio.to_thread(_drain_stderr))
 
+                proc_started_at = time.monotonic()
                 last_emit = 0.0
+                last_log_count = len(job.logs)
                 prev_bytes = job.bytes_done
-                prev_ts = time.monotonic()
+                prev_ts = proc_started_at
                 while proc.poll() is None:
                     if job.stop_requested:
                         proc.terminate()
@@ -607,8 +611,10 @@ class RecordJobManager:
                                 upload_queue.put_nowait(grp)
 
                     now_m = time.monotonic()
-                    if now_m - last_emit >= 4.0:
+                    logs_changed = len(job.logs) != last_log_count
+                    if logs_changed or (now_m - last_emit >= 1.5):
                         last_emit = now_m
+                        last_log_count = len(job.logs)
                         active_raw = raw_files[-1] if raw_files else None
                         if active_raw and active_raw.is_file():
                             job.current_file = active_raw.name
@@ -620,7 +626,7 @@ class RecordJobManager:
                         prev_ts = now_m
                         job.bytes_done = total_bytes
                         await self._emit("progress", job)
-                    await asyncio.sleep(2.0)
+                    await asyncio.sleep(1.0)
 
                 rc = proc.wait()
                 self._active_procs.pop(job.job_id, None)
@@ -653,15 +659,19 @@ class RecordJobManager:
                 if job.stop_requested:
                     break
 
-                # Unexpected exit -> try refreshing URL and reconnecting within same session
+                # Unexpected exit -> reset consecutive retry budget if stream ran cleanly >= 25s
+                run_duration = time.monotonic() - proc_started_at
+                if run_duration >= 25.0:
+                    reconnect_attempts = 0
                 reconnect_attempts += 1
                 if reconnect_attempts > max_reconnects:
                     job.log(f"Luồng {job.username} kết thúc hoặc offline ({stderr_tail or f'code {rc}'}). Chuyển phiên sang grace_period ({SESSION_GAP_MINUTES}p).")
                     break
 
-                job.log(f"FFmpeg ngắt kết nối (code {rc}). Thử lấy lại URL mới & reconnect ({reconnect_attempts}/{max_reconnects})...")
+                err_hint = f", {stderr_tail}" if stderr_tail else ""
+                job.log(f"FFmpeg ngắt kết nối (code {rc}, {int(run_duration)}s{err_hint}). Lấy URL mới & reconnect ({reconnect_attempts}/{max_reconnects})...")
                 await self._emit("progress", job)
-                await asyncio.sleep(min(5 * reconnect_attempts, 20))
+                await asyncio.sleep(1.5 if run_duration >= 25.0 else min(5 * reconnect_attempts, 20))
                 if self.request_fresh_url_cb:
                     fresh = await self.request_fresh_url_cb(job.job_id, job.username, job.platform, job.quality_label)
                     if fresh and fresh.get("online") is False:
