@@ -20,6 +20,7 @@ IMPORTANT_PRESENCE_KEYS = (
     "ticketRate",
     "privateRate",
     "maxQuality",
+    "statusChangedAt",
     "avatarUrl",
     "coverUrl",
 )
@@ -252,6 +253,11 @@ class CloudPresenceWatcher:
                     item["avatarUrl"] = prev["avatarUrl"]
                 if not item.get("coverUrl") and prev.get("coverUrl"):
                     item["coverUrl"] = prev["coverUrl"]
+                if item.get("statusChangedAt") is None and not item.get("isOnline"):
+                    if prev.get("isOnline"):
+                        item["statusChangedAt"] = int(time.time() * 1000)
+                    elif prev.get("statusChangedAt"):
+                        item["statusChangedAt"] = prev["statusChangedAt"]
             if not prev:
                 self.last_presence[uname] = item
                 changes[uname] = item

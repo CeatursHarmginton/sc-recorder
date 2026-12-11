@@ -4,6 +4,7 @@ import asyncio
 import json
 import re
 import time
+from datetime import datetime
 from typing import Any
 from urllib.parse import quote, urljoin, urlsplit
 
@@ -24,6 +25,22 @@ try:
     from curl_cffi.requests import AsyncSession as _CurlAsyncSession  # type: ignore
 except Exception:
     _CurlAsyncSession = None
+
+
+def _parse_iso_ms(val: Any) -> int | None:
+    if isinstance(val, (int, float)) and val > 0:
+        return int(val * 1000) if val < 1_000_000_000_000 else int(val)
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return None
+        try:
+            dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+            ms = int(dt.timestamp() * 1000)
+            return ms if ms > 0 else None
+        except Exception:
+            return None
+    return None
 
 
 def _normalize_quality_label(label: str) -> str:
@@ -198,6 +215,7 @@ class StreamResolver:
                             "isLive": bool(data.get("isLive")),
                             "roomStatus": str(data.get("status") or "off"),
                             "avatarUrl": data.get("avatarUrl") or None,
+                            "statusChangedAt": _parse_iso_ms(data.get("statusChangedAt")),
                         }
             except Exception:
                 continue
@@ -278,6 +296,7 @@ class StreamResolver:
                     viewers_count = 0
                     ticket_rate = 0
                     private_rate = 0
+                    status_changed_at: int | None = None
                     broadcast_settings: dict[str, Any] = {}
 
                     if state and (state.get("viewCam") or state.get("viewCamBase")):
@@ -335,6 +354,12 @@ class StreamResolver:
                         viewers_count = int(vc.get("viewersCount") or vcb.get("viewersCount") or 0)
                         ticket_rate = int(vc_model.get("ticketRate") or vc_model.get("groupRate") or 0)
                         private_rate = int(vc_model.get("privateRate") or 0)
+                        status_changed_at = _parse_iso_ms(
+                            vcb_model.get("statusChangedAt")
+                            or vc_model.get("statusChangedAt")
+                            or vc_model.get("wentIdleAt")
+                            or vcb_model.get("wentIdleAt")
+                        )
                         broadcast_settings = {
                             "fps": int(bs.get("fps") or 0),
                             "width": int(bs.get("width") or 0),
@@ -349,6 +374,9 @@ class StreamResolver:
                         m_sn = re.search(r'"streamName":"([^"]+)"', html)
                         if m_sn:
                             stream_name = m_sn.group(1)
+                        m_sc = re.search(r'"statusChangedAt":"([^"]+)"', html)
+                        if m_sc:
+                            status_changed_at = _parse_iso_ms(m_sc.group(1))
                         if stream_name:
                             redir_u = _extract_redirected_username(final_url)
                             if redir_u:
@@ -391,6 +419,7 @@ class StreamResolver:
                         "viewersCount": viewers_count,
                         "ticketRate": ticket_rate,
                         "privateRate": private_rate,
+                        "statusChangedAt": status_changed_at,
                         "broadcastSettings": broadcast_settings,
                         "maxQuality": max_quality,
                     }
@@ -699,6 +728,7 @@ class StreamResolver:
             "privateRate": int(info.get("privateRate") or 0),
             "maxQuality": info.get("maxQuality"),
             "viewerCount": int(info.get("viewersCount") or 0),
+            "statusChangedAt": info.get("statusChangedAt"),
             "avatarUrl": info.get("avatarUrl") or None,
             "coverUrl": info.get("coverUrl") or None,
             "checkedAt": int(time.time() * 1000),
