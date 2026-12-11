@@ -651,3 +651,213 @@ class DriveUploader:
                 if on_failover:
                     await on_failover(acc.id, next_acc.id if next_acc else "", "RELOGIN_REQUIRED")
                 current_pref = next_acc.id if next_acc else ""
+
+    async def list_manifest_files(self, acc: DriveAccount, *, page_size: int = 100) -> list[dict[str, Any]]:
+        if acc.authMode == "web_session":
+            key = self._web_key(acc)
+            q = "title='_session_manifest.json' and trashed = false"
+            resp = await self._client.get(
+                f"{DRIVE_WEB_FILES_API}/files",
+                params={"supportsTeamDrives": "true", "includeTeamDriveItems": "true", "q": q, "fields": "items(id,title,parents,modifiedDate,fileSize)", "key": key},
+                headers=self._web_headers(acc),
+            )
+            if resp.status_code >= 400:
+                return []
+            body = json.loads(resp.text.lstrip(")]}'\n") or "{}")
+            return [
+                {
+                    "id": str(it.get("id") or ""),
+                    "name": str(it.get("title") or "_session_manifest.json"),
+                    "parents": [str(p.get("id") or "") for p in (it.get("parents") or []) if p.get("id")],
+                    "modifiedTime": it.get("modifiedDate") or "",
+                }
+                for it in (body.get("items") or [])
+                if it.get("id")
+            ]
+
+        resp = await self._oauth_request(
+            acc,
+            "GET",
+            f"{DRIVE_API}/files",
+            params={
+                "q": "name='_session_manifest.json' and trashed=false",
+                "fields": "files(id,name,parents,modifiedTime,size)",
+                "orderBy": "modifiedTime desc",
+                "pageSize": str(page_size),
+                "supportsAllDrives": "true",
+                "includeItemsFromAllDrives": "true",
+            },
+        )
+        return list(resp.json().get("files") or [])
+
+    async def read_json_file(self, acc: DriveAccount, file_id: str) -> dict[str, Any]:
+        if acc.authMode == "web_session":
+            key = self._web_key(acc)
+            resp = await self._client.get(
+                f"{DRIVE_WEB_FILES_API}/files/{file_id}",
+                params={"alt": "media", "supportsTeamDrives": "true", "key": key},
+                headers=self._web_headers(acc),
+            )
+            resp.raise_for_status()
+            return json.loads(resp.text)
+
+        resp = await self._oauth_request(
+            acc,
+            "GET",
+            f"{DRIVE_API}/files/{file_id}",
+            params={"alt": "media", "supportsAllDrives": "true"},
+        )
+        return resp.json()
+
+    async def download_file(
+        self,
+        acc: DriveAccount,
+        file_id: str,
+        dest_path: Path,
+        *,
+        progress_cb: Callable[[int, int], Awaitable[None]] | None = None,
+    ) -> Path:
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = dest_path.with_suffix(dest_path.suffix + ".part")
+        url = (
+            f"{DRIVE_WEB_FILES_API}/files/{file_id}"
+            if acc.authMode == "web_session"
+            else f"{DRIVE_API}/files/{file_id}"
+        )
+        params = (
+            {"alt": "media", "supportsTeamDrives": "true", "key": self._web_key(acc)}
+            if acc.authMode == "web_session"
+            else {"alt": "media", "supportsAllDrives": "true"}
+        )
+
+        for attempt in range(4):
+            headers = (
+                self._web_headers(acc)
+                if acc.authMode == "web_session"
+                else {"Authorization": f"Bearer {await self._ensure_valid_token(acc, force=(attempt > 0))}"}
+            )
+            try:
+                async with self._client.stream("GET", url, params=params, headers=headers) as resp:
+                    if resp.status_code == 401 and acc.authMode != "web_session" and attempt == 0:
+                        continue
+                    if resp.status_code in (429, 500, 502, 503, 504) and attempt < 3:
+                        await asyncio.sleep(min(2 ** attempt, 8))
+                        continue
+                    if resp.status_code >= 400:
+                        body = (await resp.aread()).decode("utf-8", errors="ignore")
+                        raise RuntimeError(f"Drive download HTTP {resp.status_code}: {body[:250]}")
+
+                    total = int(resp.headers.get("content-length") or 0)
+                    done = 0
+                    with tmp_path.open("wb") as fh:
+                        async for chunk in resp.aiter_bytes(chunk_size=1024 * 1024):
+                            if not chunk:
+                                continue
+                            fh.write(chunk)
+                            done += len(chunk)
+                            if progress_cb:
+                                await progress_cb(done, total)
+                    tmp_path.replace(dest_path)
+                    return dest_path
+            except Exception:
+                tmp_path.unlink(missing_ok=True)
+                if attempt >= 3:
+                    raise
+                await asyncio.sleep(min(2 ** attempt, 8))
+        raise RuntimeError(f"Không thể tải file {file_id} từ Drive")
+
+    async def delete_file(self, acc: DriveAccount, file_id: str) -> bool:
+        if not file_id:
+            return False
+        try:
+            if acc.authMode == "web_session":
+                resp = await self._client.delete(
+                    f"{DRIVE_WEB_FILES_API}/files/{file_id}",
+                    params={"supportsTeamDrives": "true", "key": self._web_key(acc)},
+                    headers=self._web_headers(acc),
+                )
+                return resp.status_code < 400
+            resp = await self._oauth_request(
+                acc,
+                "DELETE",
+                f"{DRIVE_API}/files/{file_id}",
+                params={"supportsAllDrives": "true"},
+            )
+            return resp.status_code < 400
+        except Exception:
+            return False
+
+    async def scan_sessions(self, pool: DriveAccountPool) -> list[dict[str, Any]]:
+        sessions_by_id: dict[str, dict[str, Any]] = {}
+        for acc in list(pool.accounts.values()):
+            if acc.status == "RELOGIN_REQUIRED":
+                continue
+            try:
+                files = await self.list_manifest_files(acc)
+            except Exception:
+                continue
+            for mf in files:
+                fid = str(mf.get("id") or "")
+                if not fid:
+                    continue
+                try:
+                    data = await self.read_json_file(acc, fid)
+                except Exception:
+                    continue
+                sid = str(data.get("session_id") or data.get("sessionId") or "")
+                if not sid:
+                    continue
+                uploaded = list(data.get("uploaded_parts") or data.get("uploadedParts") or [])
+                parts_meta = list(data.get("parts") or [])
+                size_by_name = {str(p.get("fileName") or ""): int(p.get("size") or 0) for p in parts_meta}
+                norm_parts: list[dict[str, Any]] = []
+                for up in uploaded:
+                    fname = str(up.get("fileName") or up.get("name") or "")
+                    norm_parts.append({
+                        "index": int(up.get("index") or 0),
+                        "fileName": fname,
+                        "fileId": str(up.get("fileId") or ""),
+                        "size": int(up.get("size") or size_by_name.get(fname, 0)),
+                        "driveFolderId": str(up.get("driveFolderId") or ""),
+                        "driveAccountId": str(up.get("driveAccountId") or acc.id),
+                        "driveAccountEmail": str(up.get("driveAccountEmail") or acc.email),
+                    })
+                norm_parts.sort(key=lambda x: (x["index"], x["fileName"]))
+                merged_full = data.get("merged_full_file") or data.get("mergedFullFile")
+                active_fid = (
+                    (data.get("drive_folders_by_account") or {}).get(data.get("active_drive_account_id") or "")
+                    or (norm_parts[-1]["driveFolderId"] if norm_parts else "")
+                )
+                candidate = {
+                    "sessionId": sid,
+                    "username": str(data.get("username") or ""),
+                    "platform": str(data.get("platform") or "stripchat"),
+                    "folderName": str(data.get("folder_name") or data.get("folderName") or ""),
+                    "driveRelativeDir": str(data.get("drive_relative_dir") or data.get("driveRelativeDir") or ""),
+                    "qualityLabel": str(data.get("quality_label") or data.get("qualityLabel") or "Auto"),
+                    "status": str(data.get("status") or ""),
+                    "startedAt": float(data.get("started_at") or data.get("startedAt") or 0),
+                    "lastActivityAt": float(data.get("last_activity_at") or data.get("lastActivityAt") or 0),
+                    "parts": norm_parts,
+                    "partCount": len(norm_parts),
+                    "totalSizeBytes": sum(p["size"] for p in norm_parts),
+                    "mergedFullFile": merged_full,
+                    "driveAccountId": str(data.get("active_drive_account_id") or acc.id),
+                    "driveAccountEmail": str(data.get("active_drive_email") or acc.email),
+                    "driveFolderUrl": f"https://drive.google.com/drive/folders/{active_fid}" if active_fid else "",
+                    "manifestFileId": fid,
+                }
+                prev = sessions_by_id.get(sid)
+                if not prev or (
+                    candidate["partCount"],
+                    1 if candidate["mergedFullFile"] else 0,
+                    candidate["lastActivityAt"],
+                ) > (
+                    prev["partCount"],
+                    1 if prev["mergedFullFile"] else 0,
+                    prev["lastActivityAt"],
+                ):
+                    sessions_by_id[sid] = candidate
+        out = list(sessions_by_id.values())
+        out.sort(key=lambda s: (s.get("username", "").lower(), -(s.get("lastActivityAt") or 0)))
+        return out

@@ -129,6 +129,80 @@ async def async_concat_media_files(input_paths: list[Path], output_path: Path) -
     return await asyncio.to_thread(concat_media_files, input_paths, output_path)
 
 
+def concat_to_mp4(input_paths: list[Path], output_path: Path) -> Path:
+    """Losslessly concatenate and remux MKV/TS parts into a faststart MP4 file."""
+    valid = [p for p in input_paths if p.is_file() and p.stat().st_size > 0]
+    if not valid:
+        raise RuntimeError("Không có file hợp lệ để ghép MP4.")
+    if not shutil.which("ffmpeg"):
+        raise RuntimeError("Không tìm thấy ffmpeg trên hệ thống.")
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    concat_list = output_path.parent / f".concat_{output_path.stem}.txt"
+    lines = []
+    for p in valid:
+        escaped = p.resolve().as_posix().replace("'", "'\\''")
+        lines.append(f"file '{escaped}'")
+    concat_list.write_text("\n".join(lines), encoding="utf-8")
+
+    try:
+        base_cmd = [
+            "ffmpeg",
+            "-y",
+            "-loglevel",
+            "error",
+            "-threads",
+            "1",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            str(concat_list),
+            "-c",
+            "copy",
+            "-movflags",
+            "+faststart",
+            str(output_path),
+        ]
+        try:
+            subprocess.check_call(base_cmd)
+        except subprocess.CalledProcessError:
+            retry_cmd = [
+                "ffmpeg",
+                "-y",
+                "-loglevel",
+                "error",
+                "-threads",
+                "1",
+                "-fflags",
+                "+genpts",
+                "-f",
+                "concat",
+                "-safe",
+                "0",
+                "-i",
+                str(concat_list),
+                "-avoid_negative_ts",
+                "make_zero",
+                "-c",
+                "copy",
+                "-movflags",
+                "+faststart",
+                str(output_path),
+            ]
+            subprocess.check_call(retry_cmd)
+        if not output_path.is_file() or output_path.stat().st_size == 0:
+            raise RuntimeError("FFmpeg tạo ra file MP4 rỗng.")
+        return output_path
+    finally:
+        concat_list.unlink(missing_ok=True)
+
+
+async def async_concat_to_mp4(input_paths: list[Path], output_path: Path) -> Path:
+    return await asyncio.to_thread(concat_to_mp4, input_paths, output_path)
+
+
 @dataclass
 class PendingFragment:
     path: Path

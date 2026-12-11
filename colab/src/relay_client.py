@@ -172,6 +172,26 @@ async def _relay_loop(manager: RecordJobManager) -> None:
                         sid = str(msg.get("sessionId") or "")
                         if sid:
                             asyncio.create_task(manager.finalize_session(sid))
+                    elif typ == "merge_drive_session":
+                        payload = dict(msg.get("payload") or msg)
+                        payload["jobId"] = msg.get("jobId") or payload.get("jobId")
+                        job = manager.start_drive_merge(payload)
+                        sess = manager.session_manager.get(job.session_id)
+                        await ws.send(json.dumps({
+                            "type": "snapshot",
+                            "jobId": job.job_id,
+                            "job": job.view(sess),
+                            "environment": ENV_NAME,
+                        }))
+                    elif typ == "scan_drive_sessions":
+                        if msg.get("drivePool"):
+                            manager.sync_drive_pool(msg["drivePool"])
+                        sessions = await manager.scan_drive_sessions()
+                        await ws.send(json.dumps({
+                            "type": "drive_sessions_result",
+                            "requestId": req_id,
+                            "sessions": sessions,
+                        }))
                     elif typ == "sync_drive_credentials":
                         manager.sync_drive_pool(msg.get("drivePool") or msg)
                     elif typ == "sync_drive_token":

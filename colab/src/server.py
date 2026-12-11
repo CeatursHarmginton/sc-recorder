@@ -51,6 +51,21 @@ class StopRecordBody(BaseModel):
     finalize: bool = False
 
 
+class DriveMergeBody(BaseModel):
+    jobId: str | None = None
+    sessionId: str = ""
+    username: str = ""
+    platform: str = "stripchat"
+    folderName: str = ""
+    driveRelativeDir: str = ""
+    qualityLabel: str = "Auto"
+    preferredAccountId: str = ""
+    deleteSourceParts: bool = True
+    parts: list[dict[str, Any]] = []
+    drivePool: dict[str, Any] | None = None
+    options: dict[str, Any] = {}
+
+
 async def _keep_alive_heartbeat() -> None:
     count = 0
     while True:
@@ -147,3 +162,14 @@ async def api_stop_record(body: StopRecordBody) -> dict[str, Any]:
 @app.post("/sessions/{session_id}/finalize", dependencies=[Depends(require_token)])
 async def api_finalize_session(session_id: str) -> dict[str, Any]:
     return await manager.finalize_session(session_id)
+
+
+@app.get("/drive/sessions", dependencies=[Depends(require_token)])
+async def api_list_drive_sessions() -> dict[str, Any]:
+    return {"sessions": await manager.scan_drive_sessions()}
+
+
+@app.post("/drive/merge", dependencies=[Depends(require_token)])
+async def api_merge_drive_session(body: DriveMergeBody) -> dict[str, Any]:
+    job = manager.start_drive_merge(body.model_dump())
+    return {"ok": True, "job": job.view(manager.session_manager.get(job.session_id))}

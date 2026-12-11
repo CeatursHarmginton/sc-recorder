@@ -27,6 +27,7 @@ def test_smart_session_groups_interruptions_within_20_minutes(tmp_path: Path) ->
 
     s1, resumed1 = mgr.resolve_or_create_session("stripchat", "Nira-baobei", stream_id="12345", gap_minutes=20, now=t0)
     assert not resumed1
+    assert s1.drive_relative_dir.startswith("CtbCap_Recordings/Nira-baobei/")
     idx1, name1, _ = mgr.allocate_part_name(s1.session_id, "1080p")
     assert idx1 == 1
     assert name1.startswith("Nira-baobei_1080p_")
@@ -165,3 +166,75 @@ def test_calc_total_bytes_tracks_live_raw_without_double_counting_uploaded_parts
 
     total = RecordJobManager._calc_total_bytes(sess, job, raw_dir=raw_dir)
     assert total == 500 + 300 + 250
+
+
+def test_phase2_drive_merge_downloads_remuxes_mp4_uploads_and_deletes_sources(tmp_path: Path, monkeypatch) -> None:
+    from src.recorder import hls_recorder as hr
+
+    mgr = hr.RecordJobManager()
+    mgr.drive_pool.sync_accounts([
+        {"id": "acc1", "email": "full@gmail.com", "priority": 1, "authState": "QUOTA_FULL", "quotaTotal": 15 * 1024**3, "quotaFree": 100, "accessToken": "t1"},
+        {"id": "acc2", "email": "free@gmail.com", "priority": 2, "authState": "OK", "quotaTotal": 15 * 1024**3, "quotaFree": 10 * 1024**3, "accessToken": "t2"},
+    ])
+
+    downloaded_calls = []
+    deleted_calls = []
+    uploaded_calls = []
+
+    async def fake_download(acc, fid, dest, *, progress_cb=None):
+        downloaded_calls.append((acc.id, fid))
+        dest.write_bytes(b"fake-mkv-part")
+        if progress_cb:
+            await progress_cb(13, 13)
+        return dest
+
+    async def fake_concat_mp4(inputs, out_path):
+        assert len(inputs) == 2
+        out_path.write_bytes(b"fake-full-mp4-data")
+        return out_path
+
+    async def fake_upload(acc, local_path, rel_dir, *, remote_name=None, replace_existing=False, progress_cb=None):
+        name = remote_name or local_path.name
+        uploaded_calls.append((acc.id, rel_dir, name))
+        return {
+            "fileId": f"drv-{name}",
+            "name": name,
+            "size": local_path.stat().st_size,
+            "driveFolderId": "fld-sess",
+            "webViewLink": "https://drive.google.com/drive/folders/fld-sess",
+            "driveAccountId": acc.id,
+            "driveAccountEmail": acc.email,
+        }
+
+    async def fake_delete(acc, fid):
+        deleted_calls.append((acc.id, fid))
+        return True
+
+    monkeypatch.setattr(mgr.drive_uploader, "download_file", fake_download)
+    monkeypatch.setattr(hr, "async_concat_to_mp4", fake_concat_mp4)
+    monkeypatch.setattr(mgr.drive_uploader, "upload_file", fake_upload)
+    monkeypatch.setattr(mgr.drive_uploader, "delete_file", fake_delete)
+
+    async def run_test():
+        job = mgr.start_drive_merge({
+            "sessionId": "Eimi_sess_1",
+            "username": "Eimi_Fukadaa",
+            "platform": "stripchat",
+            "folderName": "2026-12-11_10-50_Stripchat_abc123",
+            "driveRelativeDir": "CtbCap_Recordings/Eimi_Fukadaa/2026-12-11_10-50_Stripchat_abc123",
+            "qualityLabel": "1080p",
+            "deleteSourceParts": True,
+            "parts": [
+                {"index": 1, "fileName": "Eimi_1080p_part001.mkv", "fileId": "fid-1", "size": 1000, "driveAccountId": "acc1"},
+                {"index": 2, "fileName": "Eimi_1080p_part002.mkv", "fileId": "fid-2", "size": 1000, "driveAccountId": "acc1"},
+            ],
+        })
+        await mgr._tasks[job.job_id]
+        return job
+
+    job = asyncio.run(run_test())
+    assert job.status == "completed"
+    assert downloaded_calls == [("acc1", "fid-1"), ("acc1", "fid-2")]
+    assert any(c[0] == "acc2" and c[2].endswith("_FULL.mp4") for c in uploaded_calls)
+    assert deleted_calls == [("acc1", "fid-1"), ("acc1", "fid-2")]
+    assert job.extra_view["mergedFullFile"]["name"].endswith("_FULL.mp4")

@@ -190,10 +190,10 @@ class SmartSessionManager:
         dt_str = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d_%H-%M")
         short_id = secrets.token_hex(3)
         session_id = f"{norm_user}_{dt_str}_{short_id}"
-        folder_name = f"{dt_str}_session_{short_id}"
         plat_dir = platform_folder_name(norm_plat)
-        drive_rel = f"{self.root_folder}/{plat_dir}/{norm_user}/{folder_name}"
-        local_dir = self.sessions_dir / plat_dir / norm_user / folder_name
+        folder_name = f"{dt_str}_{plat_dir}_{short_id}"
+        drive_rel = f"{self.root_folder}/{norm_user}/{folder_name}"
+        local_dir = self.sessions_dir / norm_user / folder_name
         (local_dir / "raw").mkdir(parents=True, exist_ok=True)
         (local_dir / "parts").mkdir(parents=True, exist_ok=True)
 
