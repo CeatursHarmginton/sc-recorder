@@ -55,7 +55,7 @@ COLAB_RELAY_TOKEN = os.environ.get("CTBCAP_RELAY_TOKEN", "") or os.environ.get("
 
 SESSION_GAP_MINUTES = int(os.environ.get("CTBCAP_SESSION_GAP_MINUTES", "20"))
 MIN_PART_SECONDS = int(os.environ.get("CTBCAP_MIN_PART_SECONDS", "120"))
-DEFAULT_SPLIT_MINUTES = int(os.environ.get("CTBCAP_DEFAULT_SPLIT_MINUTES", "30"))
+DEFAULT_SPLIT_MINUTES = int(os.environ.get("CTBCAP_DEFAULT_SPLIT_MINUTES", "6"))
 RESERVE_DRIVE_BYTES = int(os.environ.get("CTBCAP_RESERVE_DRIVE_BYTES", str(300 * 1024 * 1024)))
 SAFETY_DISK_FREE_BYTES = int(os.environ.get("CTBCAP_SAFETY_DISK_FREE_BYTES", str(2 * 1024 * 1024 * 1024)))
 DRIVE_ROOT_FOLDER = os.environ.get("CTBCAP_DRIVE_ROOT_FOLDER", "CtbCap_Recordings")

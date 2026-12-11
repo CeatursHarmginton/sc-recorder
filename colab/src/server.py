@@ -14,7 +14,9 @@ from .config import AUTO_STOP_ENABLED, AUTO_STOP_IDLE_MINUTES, BASE_DIR, ENV_NAM
 from .merger import get_disk_free
 from .recorder.hls_recorder import RecordJobManager
 from .relay_client import start_colab_relay
+from .resolver import StreamResolver
 from .security import require_token
+from .watcher import CloudPresenceWatcher
 
 app = FastAPI(title="CtbCap Colab Cloud Recorder", version="2.2.0")
 app.add_middleware(
@@ -26,7 +28,11 @@ app.add_middleware(
 )
 
 manager = RecordJobManager()
+resolver = StreamResolver()
+manager.local_resolve_fn = resolver.resolve_stream_url
+watcher = CloudPresenceWatcher(manager, resolver)
 relay_task: asyncio.Task | None = None
+watcher_task: asyncio.Task | None = None
 heartbeat_task: asyncio.Task | None = None
 grace_task: asyncio.Task | None = None
 autostop_task: asyncio.Task | None = None
@@ -104,8 +110,9 @@ async def _autostop_watchdog() -> None:
 
 @app.on_event("startup")
 async def startup() -> None:
-    global relay_task, heartbeat_task, grace_task, autostop_task
-    relay_task = start_colab_relay(manager)
+    global relay_task, watcher_task, heartbeat_task, grace_task, autostop_task
+    relay_task = start_colab_relay(manager, watcher)
+    watcher_task = asyncio.create_task(watcher.run_forever())
     heartbeat_task = asyncio.create_task(_keep_alive_heartbeat())
     grace_task = asyncio.create_task(_grace_session_watchdog())
     if AUTO_STOP_ENABLED:
@@ -114,9 +121,10 @@ async def startup() -> None:
 
 @app.on_event("shutdown")
 async def shutdown() -> None:
-    for task in (relay_task, heartbeat_task, grace_task, autostop_task):
+    for task in (relay_task, watcher_task, heartbeat_task, grace_task, autostop_task):
         if task and not task.done():
             task.cancel()
+    await resolver.close()
     await manager.drive_uploader.close()
 
 
@@ -167,6 +175,11 @@ async def api_finalize_session(session_id: str) -> dict[str, Any]:
 @app.get("/drive/sessions", dependencies=[Depends(require_token)])
 async def api_list_drive_sessions() -> dict[str, Any]:
     return {"sessions": await manager.scan_drive_sessions()}
+
+
+@app.delete("/jobs/{job_id}", dependencies=[Depends(require_token)])
+async def api_delete_job(job_id: str) -> dict[str, Any]:
+    return {"ok": manager.delete_job(job_id)}
 
 
 @app.post("/drive/merge", dependencies=[Depends(require_token)])

@@ -54,14 +54,52 @@ class RecordJobState:
     finalize_on_stop: bool = False
     retry_event: asyncio.Event = field(default_factory=asyncio.Event)
     extra_view: dict[str, Any] = field(default_factory=dict)
+    _emitted_log_count: int = 0
+    _trimmed_log_offset: int = 0
 
     def log(self, message: str) -> None:
         ts = time.strftime("%H:%M:%S")
         line = f"[{ts}] {message}"
         self.logs.append(line)
         if len(self.logs) > 1000:
+            drop = len(self.logs) - 1000
             self.logs = self.logs[-1000:]
+            self._emitted_log_count = max(0, self._emitted_log_count - drop)
         self.updated_at = time.time()
+
+    def consume_delta(self, session: StreamSession | None = None) -> dict[str, Any]:
+        sess_pub = session.to_public_dict() if session else {}
+        new_logs = self.logs[self._emitted_log_count:]
+        self._emitted_log_count = len(self.logs)
+        return {
+            "jobId": self.job_id,
+            "id": self.job_id,
+            "sessionId": self.session_id,
+            "username": self.username,
+            "platform": self.platform,
+            "qualityLabel": self.quality_label,
+            "status": self.status,
+            "step": self.step,
+            "currentFile": self.current_file,
+            "bytesDone": self.bytes_done,
+            "uploadedBytes": self.uploaded_bytes,
+            "speed": self.speed,
+            "error": self.error,
+            "logsDelta": new_logs,
+            "updatedAt": self.updated_at,
+            "parts": sess_pub.get("parts", []),
+            "uploadedParts": sess_pub.get("uploadedParts", []),
+            "driveRelativeDir": sess_pub.get("driveRelativeDir") or self.extra_view.get("driveRelativeDir", ""),
+            "driveAccountEmail": sess_pub.get("activeDriveEmail") or self.extra_view.get("driveAccountEmail", ""),
+            "driveFolderUrl": (
+                f"https://drive.google.com/drive/folders/{sess_pub['driveFoldersByAccount'][sess_pub['activeDriveAccountId']]}"
+                if sess_pub.get("activeDriveAccountId")
+                and sess_pub.get("driveFoldersByAccount", {}).get(sess_pub["activeDriveAccountId"])
+                else self.extra_view.get("driveFolderUrl", "")
+            ),
+            "mergedFullFile": sess_pub.get("mergedFullFile") or self.extra_view.get("mergedFullFile"),
+            "reconnectCount": sess_pub.get("reconnectCount", 0),
+        }
 
     def view(self, session: StreamSession | None = None) -> dict[str, Any]:
         sess_pub = session.to_public_dict() if session else {}
@@ -117,7 +155,34 @@ class RecordJobManager:
         self._concat_sem = asyncio.Semaphore(2)
         self._upload_sem = asyncio.Semaphore(3)
         self.request_fresh_url_cb: Callable[[str, str, str, str], Awaitable[dict[str, Any] | None]] | None = None
+        self.local_resolve_fn: Callable[[str, str, str], Awaitable[dict[str, Any] | None]] | None = None
         self.notify_cb: Callable[[str, dict[str, Any]], Awaitable[None]] | None = None
+        self.has_active_viewers: bool = True
+        self._drive_pool_file: Path = BASE_DIR / "drive_pool.json"
+        self._load_cached_drive_pool()
+
+    def _load_cached_drive_pool(self) -> None:
+        if not self._drive_pool_file.is_file():
+            return
+        try:
+            payload = json.loads(self._drive_pool_file.read_text(encoding="utf-8"))
+            accounts = payload.get("accounts") or []
+            settings = payload.get("poolSettings") or {}
+            if accounts:
+                self.drive_pool.sync_accounts(accounts, safety_buffer_bytes=settings.get("safetyBufferBytes"))
+        except Exception:
+            pass
+
+    def _save_cached_drive_pool(self, payload: dict[str, Any]) -> None:
+        try:
+            self._drive_pool_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._drive_pool_file.with_suffix(".tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(self._drive_pool_file)
+            if os.name != "nt":
+                os.chmod(self._drive_pool_file, 0o600)
+        except Exception:
+            pass
 
     def active_job_count(self) -> int:
         return sum(
@@ -130,6 +195,8 @@ class RecordJobManager:
         settings = payload.get("poolSettings") or {}
         buf = settings.get("safetyBufferBytes")
         self.drive_pool.sync_accounts(accounts, safety_buffer_bytes=buf)
+        if accounts:
+            self._save_cached_drive_pool(payload)
         for job in self.jobs.values():
             if job.status == "waiting_target_account":
                 job.retry_event.set()
@@ -158,9 +225,29 @@ class RecordJobManager:
         if self.notify_cb:
             sess = self.session_manager.get(job.session_id)
             try:
-                await self.notify_cb(event_type, {"jobId": job.job_id, "job": job.view(sess)})
+                if event_type == "progress":
+                    delta = job.consume_delta(sess)
+                    await self.notify_cb("job_delta", {"jobId": job.job_id, "delta": delta})
+                else:
+                    job._emitted_log_count = len(job.logs)
+                    await self.notify_cb(event_type, {"jobId": job.job_id, "job": job.view(sess)})
             except Exception:
                 pass
+
+    async def _resolve_fresh_stream(self, job: RecordJobState) -> dict[str, Any] | None:
+        if self.local_resolve_fn:
+            try:
+                res = await self.local_resolve_fn(job.username, job.platform, job.quality_label)
+                if res and (res.get("qualityUrl") or res.get("online") is False):
+                    return res
+            except Exception:
+                pass
+        if self.request_fresh_url_cb:
+            try:
+                return await self.request_fresh_url_cb(job.job_id, job.username, job.platform, job.quality_label)
+            except Exception:
+                pass
+        return None
 
     def start_record(self, payload: dict[str, Any]) -> RecordJobState:
         if payload.get("drivePool"):
@@ -234,6 +321,18 @@ class RecordJobManager:
                 proc.terminate()
             except Exception:
                 pass
+        return True
+
+    def delete_job(self, job_id: str) -> bool:
+        target = self.jobs.get(job_id)
+        if not target:
+            return False
+        if target.status in {"queued", "recording", "merging", "uploading", "waiting_target_account"}:
+            self.stop_record(job_id, finalize=False)
+        self.jobs.pop(job_id, None)
+        task = self._tasks.pop(job_id, None)
+        if task and not task.done():
+            task.cancel()
         return True
 
     async def finalize_session(self, session_id: str, job: RecordJobState | None = None) -> dict[str, Any]:
@@ -498,8 +597,8 @@ class RecordJobManager:
 
         try:
             while not job.stop_requested:
-                if not job.quality_url and self.request_fresh_url_cb:
-                    fresh = await self.request_fresh_url_cb(job.job_id, job.username, job.platform, job.quality_label)
+                if not job.quality_url:
+                    fresh = await self._resolve_fresh_stream(job)
                     if fresh and fresh.get("qualityUrl"):
                         job.quality_url = str(fresh["qualityUrl"])
                         if fresh.get("qualityLabel"):
@@ -612,7 +711,8 @@ class RecordJobManager:
 
                     now_m = time.monotonic()
                     logs_changed = len(job.logs) != last_log_count
-                    if logs_changed or (now_m - last_emit >= 1.5):
+                    emit_interval = 2.5 if self.has_active_viewers else 15.0
+                    if (logs_changed and self.has_active_viewers) or (now_m - last_emit >= emit_interval):
                         last_emit = now_m
                         last_log_count = len(job.logs)
                         active_raw = raw_files[-1] if raw_files else None
@@ -672,15 +772,14 @@ class RecordJobManager:
                 job.log(f"FFmpeg ngắt kết nối (code {rc}, {int(run_duration)}s{err_hint}). Lấy URL mới & reconnect ({reconnect_attempts}/{max_reconnects})...")
                 await self._emit("progress", job)
                 await asyncio.sleep(1.5 if run_duration >= 25.0 else min(5 * reconnect_attempts, 20))
-                if self.request_fresh_url_cb:
-                    fresh = await self.request_fresh_url_cb(job.job_id, job.username, job.platform, job.quality_label)
-                    if fresh and fresh.get("online") is False:
-                        job.log(f"{job.username} đã offline. Giữ phiên ở chế độ chờ nối lại trong {SESSION_GAP_MINUTES} phút.")
-                        break
-                    if fresh and fresh.get("qualityUrl"):
-                        job.quality_url = str(fresh["qualityUrl"])
-                        if fresh.get("headers"):
-                            job.headers = dict(fresh["headers"])
+                fresh = await self._resolve_fresh_stream(job)
+                if fresh and fresh.get("online") is False:
+                    job.log(f"{job.username} đã offline. Giữ phiên ở chế độ chờ nối lại trong {SESSION_GAP_MINUTES} phút.")
+                    break
+                if fresh and fresh.get("qualityUrl"):
+                    job.quality_url = str(fresh["qualityUrl"])
+                    if fresh.get("headers"):
+                        job.headers = dict(fresh["headers"])
 
             # Wait for all queued background segment uploads to finish before finalizing or entering grace_period
             upload_queue.put_nowait(None)

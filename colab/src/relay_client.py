@@ -42,13 +42,13 @@ def get_server_metrics() -> dict[str, Any]:
     }
 
 
-def start_colab_relay(manager: RecordJobManager) -> asyncio.Task | None:
+def start_colab_relay(manager: RecordJobManager, watcher: Any = None) -> asyncio.Task | None:
     if not (_ws_url() and COLAB_RELAY_ROOM_ID and COLAB_RELAY_TOKEN):
         return None
-    return asyncio.create_task(_relay_loop(manager))
+    return asyncio.create_task(_relay_loop(manager, watcher))
 
 
-async def _relay_loop(manager: RecordJobManager) -> None:
+async def _relay_loop(manager: RecordJobManager, watcher: Any = None) -> None:
     import websockets
 
     backoff = 2.0
@@ -105,6 +105,8 @@ async def _relay_loop(manager: RecordJobManager) -> None:
                 manager.request_fresh_url_cb = fresh_url_cb
                 manager.drive_uploader.token_refresh_cb = token_refresh_cb
                 manager.drive_uploader.next_account_cb = next_account_cb
+                if watcher is not None:
+                    watcher.emit_cb = notify_cb
 
                 metrics = get_server_metrics()
                 await ws.send(json.dumps({
@@ -127,9 +129,15 @@ async def _relay_loop(manager: RecordJobManager) -> None:
                         "environment": ENV_NAME,
                     }))
 
+                if watcher is not None and getattr(watcher, "last_presence", None):
+                    await ws.send(json.dumps({
+                        "type": "presence_snapshot",
+                        "items": watcher.last_presence,
+                    }))
+
                 async def heartbeat_loop() -> None:
                     while True:
-                        await asyncio.sleep(5)
+                        await asyncio.sleep(15)
                         await ws.send(json.dumps({
                             "type": "heartbeat",
                             "role": "colab",
@@ -206,6 +214,16 @@ async def _relay_loop(manager: RecordJobManager) -> None:
                         for j in manager.jobs.values():
                             if j.status == "waiting_target_account":
                                 j.retry_event.set()
+                    elif typ == "viewer_presence":
+                        manager.has_active_viewers = bool(msg.get("hasActiveViewers", True))
+                    elif typ == "config_sync" and watcher is not None:
+                        watcher.update_config(msg.get("config") or {})
+                    elif typ == "force_presence_refresh" and watcher is not None:
+                        asyncio.create_task(watcher.tick_once(force_all=True))
+                    elif typ == "delete_job":
+                        target = str(msg.get("jobId") or "")
+                        if target:
+                            manager.delete_job(target)
                     elif typ == "cancel":
                         target = str(msg.get("jobId") or "")
                         manager.stop_record(target, finalize=False)
