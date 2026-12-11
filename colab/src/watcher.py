@@ -186,6 +186,11 @@ class CloudPresenceWatcher:
 
         for uname, item in fresh_map.items():
             prev = self.last_presence.get(uname)
+            if prev:
+                if not item.get("avatarUrl") and prev.get("avatarUrl"):
+                    item["avatarUrl"] = prev["avatarUrl"]
+                if not item.get("coverUrl") and prev.get("coverUrl"):
+                    item["coverUrl"] = prev["coverUrl"]
             if not prev:
                 self.last_presence[uname] = item
                 changes[uname] = item

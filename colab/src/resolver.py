@@ -190,8 +190,13 @@ class StreamResolver:
                         )
                         raw_sname = vcb_model.get("streamName") or vcb_model.get("id")
                         stream_name = str(raw_sname) if raw_sname else None
-                        avatar_url = vc_model.get("avatarUrl")
-                        cover_url = vc_model.get("previewUrl") or vc_model.get("previewUrlThumbBig")
+                        avatar_url = vc_model.get("avatarUrl") or vcb_model.get("avatarUrl")
+                        cover_url = (
+                            vc_model.get("previewUrl")
+                            or vc_model.get("previewUrlThumbBig")
+                            or vcb_model.get("previewUrl")
+                            or vcb_model.get("previewUrlThumbBig")
+                        )
                         viewers_count = int(vc.get("viewersCount") or vcb.get("viewersCount") or 0)
                         ticket_rate = int(vc_model.get("ticketRate") or vc_model.get("groupRate") or 0)
                         private_rate = int(vc_model.get("privateRate") or 0)
@@ -209,6 +214,17 @@ class StreamResolver:
                         m_sn = re.search(r'"streamName":"([^"]+)"', html)
                         if m_sn:
                             stream_name = m_sn.group(1)
+
+                    if not avatar_url:
+                        m_av = re.search(r'"avatarUrl":"(https?:[^"]+)"', html)
+                        if m_av:
+                            avatar_url = m_av.group(1).replace("\\/", "/")
+                    if not cover_url:
+                        m_og = re.search(r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\'](https?:[^"\']+)["\']', html, re.IGNORECASE)
+                        if m_og:
+                            cover_url = m_og.group(1)
+                    if not avatar_url and cover_url:
+                        avatar_url = cover_url
 
                     clean_presets = [p for p in broadcast_settings.get("presets", []) if "blurred" not in str(p)]
                     max_quality = clean_presets[0] if clean_presets else (
@@ -431,6 +447,7 @@ class StreamResolver:
                 room_status = str(data.get("room_status") or "offline")
                 hls_source = str(data.get("hls_source") or "")
                 is_online = room_status == "public" or ("edge" in hls_source and ".m3u8" in hls_source)
+                enc_u = quote(str(username).strip(), safe='')
                 return {
                     "ok": True,
                     "rateLimited": False,
@@ -441,6 +458,8 @@ class StreamResolver:
                     "roomStatus": room_status,
                     "viewersCount": int(data.get("num_users") or 0),
                     "hlsSource": hls_source,
+                    "avatarUrl": f"https://cbjpeg.stream.highwebmedia.com/stream?room={enc_u}",
+                    "coverUrl": f"https://roomimg.stream.highwebmedia.com/ri/{enc_u}.jpg",
                 }
         except Exception:
             pass
