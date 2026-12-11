@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import random
+import re
 import time
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -140,7 +141,19 @@ class CloudPresenceWatcher:
         self._wake_event.set()
 
     def assigned_count(self) -> int:
-        all_streamers = [s for s in (self.config.get("streamers") or []) if isinstance(s, dict) and s.get("username")]
+        all_streamers = []
+        for raw_s in (self.config.get("streamers") or []):
+            if not isinstance(raw_s, dict) or not raw_s.get("username"):
+                continue
+            raw_u = str(raw_s.get("username") or "").strip()
+            raw_p = str(raw_s.get("platform") or "stripchat").strip().lower()
+            m_full = re.match(r"^(stripchat|chaturbate)\s+(\S+)(?:\s+loved)?$", raw_u, re.IGNORECASE)
+            if m_full:
+                all_streamers.append({**raw_s, "platform": m_full.group(1).lower(), "username": m_full.group(2)})
+            else:
+                m_loved = re.match(r"^(\S+)\s+loved$", raw_u, re.IGNORECASE)
+                clean_u = m_loved.group(1) if m_loved else raw_u
+                all_streamers.append({**raw_s, "platform": raw_p, "username": clean_u})
         if self.assigned_streamers is None:
             return len(all_streamers)
         return sum(1 for s in all_streamers if str(s["username"]).strip().lower() in self.assigned_streamers)
@@ -223,8 +236,15 @@ class CloudPresenceWatcher:
         return changes
 
     async def _check_one(self, streamer: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
-        uname = str(streamer.get("username") or "").strip()
+        raw_uname = str(streamer.get("username") or "").strip()
         plat = str(streamer.get("platform") or "stripchat").strip().lower()
+        m_full = re.match(r"^(stripchat|chaturbate)\s+(\S+)(?:\s+loved)?$", raw_uname, re.IGNORECASE)
+        if m_full:
+            plat = m_full.group(1).lower()
+            uname = m_full.group(2)
+        else:
+            m_loved = re.match(r"^(\S+)\s+loved$", raw_uname, re.IGNORECASE)
+            uname = m_loved.group(1) if m_loved else raw_uname
         if not uname:
             return "", None
         async with self._sem:
@@ -316,7 +336,19 @@ class CloudPresenceWatcher:
     async def tick_once(self, *, force_all: bool = False) -> dict[str, Any]:
         if self.draining or getattr(self.manager, "draining", False):
             return {}
-        all_streamers = [s for s in (self.config.get("streamers") or []) if isinstance(s, dict) and s.get("username")]
+        all_streamers = []
+        for raw_s in (self.config.get("streamers") or []):
+            if not isinstance(raw_s, dict) or not raw_s.get("username"):
+                continue
+            raw_u = str(raw_s.get("username") or "").strip()
+            raw_p = str(raw_s.get("platform") or "stripchat").strip().lower()
+            m_full = re.match(r"^(stripchat|chaturbate)\s+(\S+)(?:\s+loved)?$", raw_u, re.IGNORECASE)
+            if m_full:
+                all_streamers.append({**raw_s, "platform": m_full.group(1).lower(), "username": m_full.group(2)})
+            else:
+                m_loved = re.match(r"^(\S+)\s+loved$", raw_u, re.IGNORECASE)
+                clean_u = m_loved.group(1) if m_loved else raw_u
+                all_streamers.append({**raw_s, "platform": raw_p, "username": clean_u})
         if self.assigned_streamers is not None:
             streamers = [
                 s for s in all_streamers
