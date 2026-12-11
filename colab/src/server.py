@@ -72,6 +72,12 @@ class DriveMergeBody(BaseModel):
     options: dict[str, Any] = {}
 
 
+class DrainServerBody(BaseModel):
+    reason: str = "rotation_8h"
+    replacementRoomId: str = ""
+    maxWaitSec: float = 42 * 60.0
+
+
 async def _keep_alive_heartbeat() -> None:
     count = 0
     while True:
@@ -186,3 +192,13 @@ async def api_delete_job(job_id: str) -> dict[str, Any]:
 async def api_merge_drive_session(body: DriveMergeBody) -> dict[str, Any]:
     job = manager.start_drive_merge(body.model_dump())
     return {"ok": True, "job": job.view(manager.session_manager.get(job.session_id))}
+
+
+@app.post("/drain", dependencies=[Depends(require_token)])
+async def api_begin_drain(body: DrainServerBody) -> dict[str, Any]:
+    watcher.set_draining(True)
+    return manager.begin_drain(
+        reason=body.reason,
+        replacement_room_id=body.replacementRoomId,
+        max_wait_sec=body.maxWaitSec,
+    )

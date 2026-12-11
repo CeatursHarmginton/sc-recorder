@@ -56,7 +56,7 @@ class StreamSession:
     folder_name: str
     drive_relative_dir: str
     local_dir: str
-    status: str = "active"  # active | grace_period | finalizing | completed | failed
+    status: str = "active"  # active | grace_period | handed_off | finalizing | completed | failed
     started_at: float = 0.0
     last_activity_at: float = 0.0
     ended_at: float | None = None
@@ -169,7 +169,7 @@ class SmartSessionManager:
             s for s in self.sessions.values()
             if s.platform == norm_plat
             and s.username.lower() == norm_user.lower()
-            and s.status not in {"completed", "finalizing"}
+            and s.status not in {"completed", "finalizing", "handed_off"}
         ]
         candidates.sort(key=lambda s: s.last_activity_at, reverse=True)
 
@@ -212,6 +212,107 @@ class SmartSessionManager:
         )
         self.save_session(session)
         return session, False
+
+    def import_or_resume_session(
+        self,
+        session_data: dict[str, Any],
+        *,
+        now: float | None = None,
+    ) -> StreamSession:
+        """
+        Hydrate or merge a StreamSession handed off from another Colab server
+        so recording continues seamlessly on next_part_index in the exact same Drive folder.
+        """
+        ts = float(now if now is not None else time.time())
+        sid = str(session_data.get("session_id") or session_data.get("sessionId") or "").strip()
+        norm_plat = str(session_data.get("platform") or "stripchat").strip().lower()
+        norm_user = safe_name(str(session_data.get("username") or "streamer"))
+        if not sid:
+            sess, _ = self.resolve_or_create_session(norm_plat, norm_user, now=ts)
+            return sess
+
+        folder_name = str(session_data.get("folder_name") or session_data.get("folderName") or "").strip()
+        if not folder_name:
+            dt_str = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d_%H-%M")
+            folder_name = f"{dt_str}_{platform_folder_name(norm_plat)}_{sid[-6:]}"
+
+        drive_rel = str(
+            session_data.get("drive_relative_dir")
+            or session_data.get("driveRelativeDir")
+            or f"{self.root_folder}/{norm_user}/{folder_name}"
+        ).strip()
+
+        local_dir = self.sessions_dir / norm_user / folder_name
+        (local_dir / "raw").mkdir(parents=True, exist_ok=True)
+        (local_dir / "parts").mkdir(parents=True, exist_ok=True)
+
+        incoming_parts = list(session_data.get("parts") or [])
+        incoming_uploaded = list(session_data.get("uploaded_parts") or session_data.get("uploadedParts") or [])
+        max_existing_idx = max(
+            [int(p.get("index") or 0) for p in incoming_parts + incoming_uploaded] or [0]
+        )
+        raw_next_idx = int(
+            session_data.get("next_part_index")
+            or session_data.get("nextPartIndex")
+            or (max_existing_idx + 1)
+        )
+        next_idx = max(raw_next_idx, max_existing_idx + 1, 1)
+
+        existing = self.sessions.get(sid)
+        if existing:
+            next_idx = max(next_idx, existing.next_part_index)
+            seen_part_names = {p.get("fileName") for p in incoming_parts if isinstance(p, dict)}
+            for ep in existing.parts:
+                if ep.get("fileName") not in seen_part_names:
+                    incoming_parts.append(ep)
+            seen_up_names = {u.get("fileName") for u in incoming_uploaded if isinstance(u, dict)}
+            for eu in existing.uploaded_parts:
+                if eu.get("fileName") not in seen_up_names:
+                    incoming_uploaded.append(eu)
+
+        folders_map = dict(
+            session_data.get("drive_folders_by_account")
+            or session_data.get("driveFoldersByAccount")
+            or (existing.drive_folders_by_account if existing else {})
+        )
+        started_at = float(
+            session_data.get("started_at")
+            or session_data.get("startedAt")
+            or (existing.started_at if existing else ts)
+            or ts
+        )
+
+        session = StreamSession(
+            session_id=sid,
+            platform=norm_plat,
+            username=norm_user,
+            folder_name=folder_name,
+            drive_relative_dir=drive_rel,
+            local_dir=str(local_dir),
+            status="active",
+            started_at=started_at,
+            last_activity_at=ts,
+            stream_id=str(session_data.get("stream_id") or session_data.get("streamId") or (existing.stream_id if existing else "")),
+            quality_label=str(session_data.get("quality_label") or session_data.get("qualityLabel") or "Auto"),
+            reconnect_count=int(session_data.get("reconnect_count") or session_data.get("reconnectCount") or 0),
+            next_part_index=next_idx,
+            parts=incoming_parts,
+            uploaded_parts=incoming_uploaded,
+            merged_full_file=session_data.get("merged_full_file") or session_data.get("mergedFullFile") or (existing.merged_full_file if existing else None),
+            drive_folders_by_account={str(k): str(v) for k, v in folders_map.items() if k and v},
+            active_drive_account_id=str(
+                session_data.get("active_drive_account_id")
+                or session_data.get("activeDriveAccountId")
+                or (existing.active_drive_account_id if existing else "")
+            ),
+            active_drive_email=str(
+                session_data.get("active_drive_email")
+                or session_data.get("activeDriveEmail")
+                or (existing.active_drive_email if existing else "")
+            ),
+        )
+        self.save_session(session)
+        return session
 
     def touch_activity(self, session_id: str, now: float | None = None) -> StreamSession | None:
         s = self.sessions.get(session_id)

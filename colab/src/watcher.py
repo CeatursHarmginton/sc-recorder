@@ -62,6 +62,10 @@ class CloudPresenceWatcher:
         self._sem = asyncio.Semaphore(6)
         self._wake_event = asyncio.Event()
         self.emit_cb: Callable[[str, dict[str, Any]], Awaitable[None]] | None = None
+        self.draining: bool = False
+        self.assigned_streamers: set[str] | None = None
+        self.globally_recording_streamers: set[str] = set()
+        self._last_capacity_alert_at: float = 0.0
         self._load_local()
 
     def _load_local(self) -> None:
@@ -108,14 +112,47 @@ class CloudPresenceWatcher:
     def update_config(self, incoming: dict[str, Any]) -> None:
         if not isinstance(incoming, dict):
             return
-        self.config = {
-            "streamers": list(incoming.get("streamers") or []),
-            "settings": dict(incoming.get("settings") or {}),
-            "meta": dict(incoming.get("meta") or {}),
-            "updatedAt": int(incoming.get("updatedAt") or time.time() * 1000),
-        }
-        self._save_local()
+        if "assignedStreamers" in incoming:
+            raw_assigned = incoming.get("assignedStreamers")
+            if isinstance(raw_assigned, list):
+                self.assigned_streamers = {str(u).strip().lower() for u in raw_assigned if str(u).strip()}
+            elif raw_assigned is None:
+                self.assigned_streamers = None
+        if "globallyRecordingStreamers" in incoming:
+            raw_global = incoming.get("globallyRecordingStreamers")
+            if isinstance(raw_global, list):
+                self.globally_recording_streamers = {str(u).strip().lower() for u in raw_global if str(u).strip()}
+        if "draining" in incoming and incoming.get("draining") is not None:
+            self.draining = bool(incoming.get("draining"))
+
+        if any(k in incoming for k in ("streamers", "settings", "meta")):
+            self.config = {
+                "streamers": list(incoming.get("streamers") if "streamers" in incoming else (self.config.get("streamers") or [])),
+                "settings": dict(incoming.get("settings") if "settings" in incoming else (self.config.get("settings") or {})),
+                "meta": dict(incoming.get("meta") if "meta" in incoming else (self.config.get("meta") or {})),
+                "updatedAt": int(incoming.get("updatedAt") or time.time() * 1000),
+            }
+            self._save_local()
         self._wake_event.set()
+
+    def set_draining(self, draining: bool = True) -> None:
+        self.draining = bool(draining)
+        self._wake_event.set()
+
+    def assigned_count(self) -> int:
+        all_streamers = [s for s in (self.config.get("streamers") or []) if isinstance(s, dict) and s.get("username")]
+        if self.assigned_streamers is None:
+            return len(all_streamers)
+        return sum(1 for s in all_streamers if str(s["username"]).strip().lower() in self.assigned_streamers)
+
+    def online_assigned_count(self) -> int:
+        count = 0
+        for uname, pres in self.last_presence.items():
+            if self.assigned_streamers is not None and uname.lower() not in self.assigned_streamers:
+                continue
+            if isinstance(pres, dict) and pres.get("isOnline"):
+                count += 1
+        return count
 
     def _is_recording(self, username: str) -> bool:
         ul = username.lower()
@@ -193,19 +230,39 @@ class CloudPresenceWatcher:
             return uname, res
 
     async def _maybe_auto_record(self, streamer: dict[str, Any], presence: dict[str, Any]) -> None:
+        if self.draining or getattr(self.manager, "draining", False):
+            return
         settings = self.config.get("settings") or {}
         if not settings.get("autoDownloadEnabled"):
             return
         if not presence.get("isOnline"):
             return
         uname = str(streamer.get("username") or "").strip()
+        ul = uname.lower()
+        if self.assigned_streamers is not None and ul not in self.assigned_streamers:
+            return
+        if ul in self.globally_recording_streamers:
+            return
         plat = str(streamer.get("platform") or "stripchat").strip().lower()
-        auto_list = set(settings.get("autoDownloadStreamers") or [])
-        if uname not in auto_list:
+        auto_list = {str(x).strip().lower() for x in (settings.get("autoDownloadStreamers") or []) if str(x).strip()}
+        if ul not in auto_list:
             return
         if self._is_recording(uname):
             return
         if not self.manager.drive_pool.accounts:
+            return
+
+        max_per_srv = int(settings.get("maxRecordingsPerServer") or 0)
+        if max_per_srv > 0 and self.manager.active_job_count() >= max_per_srv:
+            now_cap = time.monotonic()
+            if self.emit_cb and (now_cap - self._last_capacity_alert_at >= 20.0):
+                self._last_capacity_alert_at = now_cap
+                await self.emit_cb("server_capacity_reached", {
+                    "pendingUsername": uname,
+                    "platform": plat,
+                    "activeJobs": self.manager.active_job_count(),
+                    "maxRecordingsPerServer": max_per_srv,
+                })
             return
 
         targets = settings.get("streamerTargets") or {}
@@ -250,7 +307,17 @@ class CloudPresenceWatcher:
             await self.emit_cb("snapshot", {"jobId": job.job_id, "job": job.view(sess)})
 
     async def tick_once(self, *, force_all: bool = False) -> dict[str, Any]:
-        streamers = [s for s in (self.config.get("streamers") or []) if isinstance(s, dict) and s.get("username")]
+        if self.draining or getattr(self.manager, "draining", False):
+            return {}
+        all_streamers = [s for s in (self.config.get("streamers") or []) if isinstance(s, dict) and s.get("username")]
+        if self.assigned_streamers is not None:
+            streamers = [
+                s for s in all_streamers
+                if str(s["username"]).strip().lower() in self.assigned_streamers
+                or self._is_recording(str(s["username"]))
+            ]
+        else:
+            streamers = all_streamers
         active_usernames = {str(s["username"]) for s in streamers}
         if not streamers:
             if self.last_presence:

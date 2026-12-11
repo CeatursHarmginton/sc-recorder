@@ -126,3 +126,189 @@ async def test_cloud_presence_watcher_delta_diff_and_auto_record(tmp_path: Path)
     assert diff2 == {}
     # Still only 1 auto-record started
     assert len(started_payloads) == 1
+
+
+def test_smart_session_import_or_resume_for_cross_server_handoff(tmp_path: Path) -> None:
+    mgr_a = SmartSessionManager(base_sessions_dir=tmp_path / "srv_a")
+    s_a, _ = mgr_a.resolve_or_create_session("stripchat", "Nira-baobei", stream_id="st_777", quality_label="1080p")
+    idx1, fname1, _ = mgr_a.allocate_part_name(s_a.session_id, "1080p")
+    assert idx1 == 1
+    mgr_a.record_part_created(s_a.session_id, {"index": 1, "fileName": fname1, "size": 5000})
+    mgr_a.record_part_uploaded(
+        s_a.session_id,
+        {"index": 1, "fileName": fname1, "fileId": "drv_1", "driveAccountId": "acc_main", "driveAccountEmail": "a@gmail.com", "driveFolderId": "fld_shared"},
+    )
+    idx2, fname2, _ = mgr_a.allocate_part_name(s_a.session_id, "1080p")
+    assert idx2 == 2
+    mgr_a.record_part_created(s_a.session_id, {"index": 2, "fileName": fname2, "size": 6000})
+    mgr_a.record_part_uploaded(
+        s_a.session_id,
+        {"index": 2, "fileName": fname2, "fileId": "drv_2", "driveAccountId": "acc_main", "driveAccountEmail": "a@gmail.com", "driveFolderId": "fld_shared"},
+    )
+
+    # Server B imports handed-off session and must allocate part003 into the exact same Drive folder
+    mgr_b = SmartSessionManager(base_sessions_dir=tmp_path / "srv_b")
+    s_b = mgr_b.import_or_resume_session(s_a.to_dict())
+    assert s_b.session_id == s_a.session_id
+    assert s_b.drive_relative_dir == s_a.drive_relative_dir
+    assert s_b.drive_folders_by_account == {"acc_main": "fld_shared"}
+    assert s_b.next_part_index == 3
+
+    idx3, fname3, _ = mgr_b.allocate_part_name(s_b.session_id, "1080p")
+    assert idx3 == 3
+    assert fname3.endswith("_part003.mkv")
+
+
+@pytest.mark.asyncio
+async def test_part_boundary_drain_waits_for_part_upload_then_emits_handoff_and_drained(tmp_path: Path, monkeypatch) -> None:
+    from src.recorder import hls_recorder as hr
+
+    pool = DriveAccountPool()
+    pool.accounts["acc1"] = DriveAccount(id="acc1", email="drive@gmail.com", accessToken="tok", quotaTotal=10**11, quotaFree=10**11)
+    sess_mgr = SmartSessionManager(base_sessions_dir=tmp_path / "sessions")
+    mgr = RecordJobManager(session_manager=sess_mgr, drive_pool=pool)
+
+    events: list[tuple[str, dict]] = []
+
+    async def fake_notify(ev_type: str, data: dict) -> None:
+        events.append((ev_type, data))
+
+    mgr.notify_cb = fake_notify
+
+    async def fake_concat(inputs, out_path):
+        out_path.write_bytes(b"merged-part-bytes" * 50)
+        return out_path
+
+    async def fake_upload(acc, local_path, rel_dir, **kwargs):
+        return {
+            "fileId": "fid_part_1",
+            "size": local_path.stat().st_size,
+            "driveAccountId": acc.id,
+            "driveAccountEmail": acc.email,
+            "driveFolderId": "folder_xyz",
+        }
+
+    monkeypatch.setattr(hr, "async_concat_media_files", fake_concat)
+    monkeypatch.setattr(hr, "probe_media_info", lambda p: {"duration": 360.0, "size": p.stat().st_size, "signature": "h264:1920x1080"})
+    monkeypatch.setattr(mgr.drive_uploader, "upload_file", fake_upload)
+
+    # Fake Popen simulating mid-part recording at 8h00, then segment rollover completing part001!
+    class FakePopen:
+        def __init__(self, cmd, **kwargs):
+            self.raw_pattern = Path(cmd[-1])
+            self.raw_dir = self.raw_pattern.parent
+            self.prefix = self.raw_pattern.name.replace("%03d.mkv", "")
+            self.stderr = None
+            self.terminated = False
+            self.polls = 0
+            # Start writing part 001 (halfway done when drain is called)
+            (self.raw_dir / f"{self.prefix}001.mkv").write_bytes(b"x" * 4096)
+
+        def poll(self):
+            if self.terminated:
+                return 0
+            self.polls += 1
+            if self.polls == 2:
+                # Simulate FFmpeg finishing segment 001 and rolling over to 002 stub!
+                (self.raw_dir / f"{self.prefix}002.mkv").write_bytes(b"s" * 128)
+            return None
+
+        def terminate(self):
+            self.terminated = True
+
+        def wait(self):
+            self.terminated = True
+            return 0
+
+    monkeypatch.setattr(hr.subprocess, "Popen", FakePopen)
+
+    job = mgr.start_record({
+        "username": "MaiLiiil",
+        "platform": "stripchat",
+        "qualityUrl": "https://cdn.example/live.m3u8",
+        "qualityLabel": "1080p",
+        "options": {"splitMode": "time", "splitTime": 6, "minPartSeconds": 120},
+    })
+
+    # Wait briefly for job to enter recording state (mid-part!)
+    await asyncio.sleep(0.15)
+    assert job.status == "recording"
+
+    # Trigger 8h rotation drain while part 001 is still only halfway done
+    drain_ack = mgr.begin_drain(reason="scheduled_rotation", replacement_room_id="ctb-auto-2-new")
+    assert drain_ack["draining"] is True
+    assert job.job_id in drain_ack["drainingJobs"]
+    assert job.drain_after_current_part is True
+
+    # Wait for FakePopen to hit segment boundary, upload part 001, emit streamer_handoff, and emit server_drained
+    await asyncio.wait_for(mgr._tasks[job.job_id], timeout=5.0)
+    await asyncio.sleep(0.3)
+
+    assert job.status == "completed"
+    assert job.step == "handed_off"
+
+    handoff_ev = next((d for t, d in events if t == "streamer_handoff"), None)
+    assert handoff_ev is not None
+    assert handoff_ev["username"] == "MaiLiiil"
+    assert handoff_ev["replacementRoomId"] == "ctb-auto-2-new"
+    assert handoff_ev["streamOnline"] is True
+    assert handoff_ev["session"]["next_part_index"] == 2
+    assert len(handoff_ev["session"]["uploaded_parts"]) == 1
+
+    drained_ev = next((d for t, d in events if t == "server_drained"), None)
+    assert drained_ev is not None
+
+
+@pytest.mark.asyncio
+async def test_watcher_respects_sharded_assigned_streamers_and_capacity_alert(tmp_path: Path) -> None:
+    pool = DriveAccountPool()
+    pool.accounts["acc1"] = DriveAccount(id="acc1", email="t@gmail.com", accessToken="tok", quotaTotal=10**10, quotaFree=10**10)
+    mgr = RecordJobManager(session_manager=SmartSessionManager(base_sessions_dir=tmp_path / "s"), drive_pool=pool)
+    # Simulate 1 active recording already running on this server (matching maxRecordingsPerServer=1)
+    mgr.jobs["rec_1"] = RecordJobState(
+        job_id="rec_1",
+        session_id="s1",
+        username="BusyModel",
+        platform="stripchat",
+        quality_label="1080p",
+        quality_url="https://cdn/1.m3u8",
+        status="recording",
+    )
+
+    watcher = CloudPresenceWatcher(mgr, config_file=tmp_path / "cfg.json")
+    watcher.update_config({
+        "streamers": [
+            {"platform": "stripchat", "username": "AssignedModel"},
+            {"platform": "stripchat", "username": "OtherServerModel"},
+        ],
+        "assignedStreamers": ["AssignedModel"],
+        "globallyRecordingStreamers": ["OtherServerModel"],
+        "settings": {
+            "autoDownloadEnabled": True,
+            "autoDownloadStreamers": ["AssignedModel", "OtherServerModel"],
+            "maxRecordingsPerServer": 1,
+        },
+    })
+
+    checked_users: list[str] = []
+
+    async def fake_presence(uname: str, plat: str) -> dict:
+        checked_users.append(uname)
+        return {"ok": True, "username": uname, "platform": plat, "isOnline": True, "isLive": True}
+
+    watcher.resolver.fetch_presence = fake_presence  # type: ignore[method-assign]
+    emitted: list[tuple[str, dict]] = []
+
+    async def fake_emit(ev: str, data: dict) -> None:
+        emitted.append((ev, data))
+
+    watcher.emit_cb = fake_emit
+    await watcher.tick_once(force_all=True)
+
+    # Watcher MUST ONLY check its assigned shard ("AssignedModel"), not "OtherServerModel"
+    assert checked_users == ["AssignedModel"]
+    # Because maxRecordingsPerServer=1 is already full, watcher emits server_capacity_reached to trigger auto-scaling!
+    cap_ev = next((d for t, d in emitted if t == "server_capacity_reached"), None)
+    assert cap_ev is not None
+    assert cap_ev["pendingUsername"] == "AssignedModel"
+

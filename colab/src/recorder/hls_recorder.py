@@ -52,6 +52,11 @@ class RecordJobState:
     updated_at: float = field(default_factory=time.time)
     stop_requested: bool = False
     finalize_on_stop: bool = False
+    drain_after_current_part: bool = False
+    drain_requested_at: float = 0.0
+    drain_max_wait_sec: float = 42 * 60.0
+    handed_off: bool = False
+    replacement_room_id: str = ""
     retry_event: asyncio.Event = field(default_factory=asyncio.Event)
     extra_view: dict[str, Any] = field(default_factory=dict)
     _emitted_log_count: int = 0
@@ -158,6 +163,11 @@ class RecordJobManager:
         self.local_resolve_fn: Callable[[str, str, str], Awaitable[dict[str, Any] | None]] | None = None
         self.notify_cb: Callable[[str, dict[str, Any]], Awaitable[None]] | None = None
         self.has_active_viewers: bool = True
+        self.draining: bool = False
+        self.draining_reason: str = ""
+        self.replacement_room_id: str = ""
+        self._server_drained_emitted: bool = False
+        self.exit_on_drain: bool = os.environ.get("CTBCAP_EXIT_ON_DRAIN", "").lower() in {"1", "true", "yes"}
         self._drive_pool_file: Path = BASE_DIR / "drive_pool.json"
         self._load_cached_drive_pool()
 
@@ -188,6 +198,21 @@ class RecordJobManager:
         return sum(
             1 for j in self.jobs.values()
             if j.status in {"queued", "recording", "merging", "uploading", "waiting_target_account"}
+        )
+
+    def active_recording_count(self) -> int:
+        return sum(
+            1 for j in self.jobs.values()
+            if j.status in {"queued", "recording"} and not j.job_id.startswith("merge_")
+        )
+
+    def pending_upload_parts_count(self) -> int:
+        return sum(q.qsize() for q in self._upload_queues.values())
+
+    def total_speed_bps(self) -> float:
+        return round(
+            sum(float(j.speed or 0.0) for j in self.jobs.values() if j.status in {"recording", "uploading"}),
+            1,
         )
 
     def sync_drive_pool(self, payload: dict[str, Any]) -> None:
@@ -270,13 +295,20 @@ class RecordJobManager:
             ):
                 return existing
 
-        session, resumed = self.session_manager.resolve_or_create_session(
-            platform,
-            username,
-            stream_id=stream_id,
-            quality_label=quality_label,
-            gap_minutes=gap_minutes,
-        )
+        resume_session_data = payload.get("resumeSession")
+        if isinstance(resume_session_data, dict) and (resume_session_data.get("session_id") or resume_session_data.get("sessionId")):
+            session = self.session_manager.import_or_resume_session(resume_session_data)
+            resumed = True
+            handed_in = True
+        else:
+            handed_in = False
+            session, resumed = self.session_manager.resolve_or_create_session(
+                platform,
+                username,
+                stream_id=stream_id,
+                quality_label=quality_label,
+                gap_minutes=gap_minutes,
+            )
 
         job_id = str(payload.get("jobId") or f"rec_{uuid.uuid4().hex[:10]}")
         job = RecordJobState(
@@ -291,10 +323,17 @@ class RecordJobManager:
             status="queued",
             step="initializing",
         )
-        if resumed:
+        if handed_in:
+            job.log(f"[Zero-Downtime Handoff] Tiếp nhận luồng từ server cũ -> ghi nối tiếp vào folder {session.folder_name} (part #{session.next_part_index})")
+        elif resumed:
             job.log(f"Phát hiện buổi stream gần nhất (< {gap_minutes}p). Tiếp tục ghi vào folder: {session.folder_name} (part #{session.next_part_index})")
         else:
             job.log(f"Bắt đầu buổi stream mới: {session.folder_name}")
+
+        if self.draining:
+            job.drain_after_current_part = True
+            job.drain_requested_at = time.monotonic()
+            job.replacement_room_id = self.replacement_room_id
 
         self.jobs[job_id] = job
         self._tasks[job_id] = asyncio.create_task(self._run_record_job(job))
@@ -322,6 +361,72 @@ class RecordJobManager:
             except Exception:
                 pass
         return True
+
+    def begin_drain(
+        self,
+        *,
+        reason: str = "rotation_8h",
+        replacement_room_id: str = "",
+        max_wait_sec: float = 42 * 60.0,
+    ) -> dict[str, Any]:
+        """
+        Graceful 8h rotation drain:
+        Do NOT interrupt in-progress parts! Let each active job finish downloading
+        its current segment, upload that completed part to Drive, and immediately
+        hand off the streamer + session state to the replacement server.
+        """
+        self.draining = True
+        self.draining_reason = str(reason or "rotation_8h")
+        if replacement_room_id:
+            self.replacement_room_id = str(replacement_room_id)
+        now_m = time.monotonic()
+        draining_jobs: list[str] = []
+        for j in self.jobs.values():
+            if j.status in {"queued", "recording", "waiting_target_account"} and not j.job_id.startswith("merge_"):
+                if not j.drain_after_current_part:
+                    j.drain_after_current_part = True
+                    j.drain_requested_at = now_m
+                    j.drain_max_wait_sec = max(60.0, float(max_wait_sec or 42 * 60.0))
+                    j.replacement_room_id = self.replacement_room_id
+                    j.log(
+                        f"[Xoay vòng 8h] Server mới ({self.replacement_room_id or 'ready'}) đã sẵn sàng. "
+                        f"Đang tải nốt & upload xong part hiện tại rồi bàn giao ngay không gián đoạn..."
+                    )
+                    asyncio.create_task(self._emit("progress", j))
+                draining_jobs.append(j.job_id)
+
+        asyncio.create_task(self._check_and_emit_server_drained())
+        return {
+            "ok": True,
+            "draining": True,
+            "reason": self.draining_reason,
+            "replacementRoomId": self.replacement_room_id,
+            "drainingJobs": draining_jobs,
+            "activeJobs": self.active_job_count(),
+        }
+
+    async def _check_and_emit_server_drained(self) -> None:
+        if not self.draining or self._server_drained_emitted:
+            return
+        await asyncio.sleep(0.2)
+        if self.active_job_count() > 0 or self.pending_upload_parts_count() > 0:
+            return
+        if any(not t.done() for t in self._upload_workers.values()):
+            return
+        self._server_drained_emitted = True
+        print(f"[✓] Server drained cleanly (reason={self.draining_reason}). Ready to release VM.", flush=True)
+        if self.notify_cb:
+            try:
+                await self.notify_cb("server_drained", {
+                    "reason": self.draining_reason,
+                    "replacementRoomId": self.replacement_room_id,
+                    "activeJobs": 0,
+                })
+            except Exception:
+                pass
+        if self.exit_on_drain:
+            await asyncio.sleep(3.0)
+            os._exit(0)
 
     def delete_job(self, job_id: str) -> bool:
         target = self.jobs.get(job_id)
@@ -594,6 +699,7 @@ class RecordJobManager:
 
         upload_task = asyncio.create_task(_upload_worker())
         self._upload_workers[job.job_id] = upload_task
+        stream_went_offline = False
 
         try:
             while not job.stop_requested:
@@ -709,6 +815,37 @@ class RecordJobManager:
                             for grp in groups:
                                 upload_queue.put_nowait(grp)
 
+                        if job.drain_after_current_part:
+                            # Exact part boundary reached! Flush coalescer so this completed part uploads immediately,
+                            # discard any <2s newly opened segment stub, and hand off streamer right after upload.
+                            flushed = coalescer.flush_all()
+                            if flushed:
+                                upload_queue.put_nowait(flushed)
+                            newest_stub = raw_files[-1]
+                            job.handed_off = True
+                            job.stop_requested = True
+                            proc.terminate()
+                            try:
+                                if newest_stub.is_file() and newest_stub.stat().st_size < 1536 * 1024:
+                                    processed_raw.add(str(newest_stub))
+                                    newest_stub.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                            job.log("[Xoay vòng 8h] Đã tải xong trọn vẹn part hiện tại. Đang hoàn tất upload lên Drive trước khi chuyển sang server mới...")
+                            await self._emit("progress", job)
+                            break
+
+                    if (
+                        job.drain_after_current_part
+                        and job.drain_requested_at > 0
+                        and (time.monotonic() - job.drain_requested_at) >= job.drain_max_wait_sec
+                    ):
+                        job.handed_off = True
+                        job.stop_requested = True
+                        job.log("[Xoay vòng 8h] Đạt ngưỡng an toàn trước mốc 9h -> đóng & upload part hiện tại để chuyển sang server mới.")
+                        proc.terminate()
+                        break
+
                     now_m = time.monotonic()
                     logs_changed = len(job.logs) != last_log_count
                     emit_interval = 2.5 if self.has_active_viewers else 15.0
@@ -774,7 +911,12 @@ class RecordJobManager:
                 await asyncio.sleep(1.5 if run_duration >= 25.0 else min(5 * reconnect_attempts, 20))
                 fresh = await self._resolve_fresh_stream(job)
                 if fresh and fresh.get("online") is False:
+                    stream_went_offline = True
                     job.log(f"{job.username} đã offline. Giữ phiên ở chế độ chờ nối lại trong {SESSION_GAP_MINUTES} phút.")
+                    break
+                if job.drain_after_current_part:
+                    # FFmpeg exited during drain while streamer is still online -> upload completed fragments & hand off now!
+                    job.handed_off = True
                     break
                 if fresh and fresh.get("qualityUrl"):
                     job.quality_url = str(fresh["qualityUrl"])
@@ -785,7 +927,37 @@ class RecordJobManager:
             upload_queue.put_nowait(None)
             await upload_task
 
-            if job.finalize_on_stop:
+            if job.handed_off or (self.draining and not job.finalize_on_stop):
+                leftover = coalescer.flush_all()
+                if leftover:
+                    await self._build_and_upload_group(sess, leftover, job)
+                sess.status = "handed_off"
+                self.session_manager.save_session(sess)
+                job.status = "completed"
+                job.step = "handed_off"
+                done_part_num = max(0, sess.next_part_index - 1)
+                job.log(
+                    f"[Handoff ✓] Đã tải & upload xong part #{done_part_num} lên Drive. "
+                    f"Chuyển ngay {job.username} sang server mới ghi tiếp part #{sess.next_part_index}!"
+                )
+                await self._emit("done", job)
+                if self.notify_cb:
+                    try:
+                        await self.notify_cb("streamer_handoff", {
+                            "jobId": job.job_id,
+                            "username": job.username,
+                            "platform": job.platform,
+                            "qualityLabel": job.quality_label,
+                            "qualityUrl": job.quality_url,
+                            "headers": job.headers,
+                            "options": job.options,
+                            "replacementRoomId": job.replacement_room_id or self.replacement_room_id,
+                            "streamOnline": not stream_went_offline,
+                            "session": sess.to_dict(),
+                        })
+                    except Exception:
+                        pass
+            elif job.finalize_on_stop:
                 await self.finalize_session(sess.session_id, job)
             else:
                 # Flush buffered short fragments into a safe part on Drive so nothing is lost,
@@ -815,6 +987,8 @@ class RecordJobManager:
         finally:
             self._upload_queues.pop(job.job_id, None)
             self._upload_workers.pop(job.job_id, None)
+            if self.draining:
+                asyncio.create_task(self._check_and_emit_server_drained())
 
     async def scan_drive_sessions(self) -> list[dict[str, Any]]:
         return await self.drive_uploader.scan_sessions(self.drive_pool)

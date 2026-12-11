@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+from pathlib import Path
 import random
 import shutil
 import time
@@ -13,6 +15,50 @@ from .merger import get_disk_free
 from .recorder.hls_recorder import RecordJobManager
 
 STABLE_CONNECTION_SECONDS = 15.0
+PROCESS_STARTED_AT = time.time()
+
+
+def _read_system_load() -> dict[str, Any]:
+    cpu_pct = 0.0
+    if hasattr(os, "getloadavg"):
+        try:
+            cores = max(1, os.cpu_count() or 1)
+            cpu_pct = round(min(100.0, (os.getloadavg()[0] / cores) * 100.0), 1)
+        except Exception:
+            cpu_pct = 0.0
+
+    ram_total = 0
+    ram_free = 0
+    ram_pct = 0.0
+    meminfo = Path("/proc/meminfo")
+    if meminfo.is_file():
+        try:
+            vals: dict[str, int] = {}
+            for line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+                parts = line.split()
+                if len(parts) >= 2 and parts[0].endswith(":"):
+                    vals[parts[0][:-1]] = int(parts[1]) * 1024
+            ram_total = vals.get("MemTotal", 0)
+            ram_free = vals.get("MemAvailable", vals.get("MemFree", 0))
+            if ram_total > 0:
+                ram_pct = round(max(0.0, min(100.0, ((ram_total - ram_free) / ram_total) * 100.0)), 1)
+        except Exception:
+            pass
+
+    disk_total = 0
+    try:
+        du = shutil.disk_usage(BASE_DIR)
+        disk_total = int(du.total)
+    except Exception:
+        pass
+
+    return {
+        "cpuLoadPct": cpu_pct,
+        "ramTotalBytes": ram_total,
+        "ramFreeBytes": ram_free,
+        "ramUsedPct": ram_pct,
+        "diskTotalBytes": disk_total,
+    }
 
 
 def _ws_url() -> str:
@@ -34,11 +80,32 @@ def _ws_url() -> str:
     )
 
 
-def get_server_metrics() -> dict[str, Any]:
+def get_server_metrics(manager: RecordJobManager | None = None, watcher: Any = None) -> dict[str, Any]:
+    sys_load = _read_system_load()
+    active_jobs = manager.active_job_count() if manager else 0
+    active_rec = manager.active_recording_count() if manager and hasattr(manager, "active_recording_count") else active_jobs
+    pending_up = manager.pending_upload_parts_count() if manager and hasattr(manager, "pending_upload_parts_count") else 0
+    speed_bps = manager.total_speed_bps() if manager and hasattr(manager, "total_speed_bps") else 0.0
+    draining = bool(getattr(manager, "draining", False)) if manager else False
+    assigned_cnt = watcher.assigned_count() if watcher and hasattr(watcher, "assigned_count") else 0
+    online_cnt = watcher.online_assigned_count() if watcher and hasattr(watcher, "online_assigned_count") else 0
+    has_drive = bool(manager and manager.drive_pool and manager.drive_pool.accounts)
     return {
         "diskFreeBytes": get_disk_free(BASE_DIR),
+        **sys_load,
         "ffmpegAvailable": bool(shutil.which("ffmpeg")),
         "environment": ENV_NAME,
+        "activeJobs": active_jobs,
+        "activeRecordings": active_rec,
+        "pendingUploadParts": pending_up,
+        "totalSpeedBps": speed_bps,
+        "draining": draining,
+        "assignedCount": assigned_cnt,
+        "onlineAssignedCount": online_cnt,
+        "hasDriveCredentials": has_drive,
+        "uptimeSeconds": int(max(0.0, time.time() - PROCESS_STARTED_AT)),
+        "orchestratorJobId": os.environ.get("CTBCAP_ORCHESTRATOR_JOB_ID", ""),
+        "serverRole": os.environ.get("CTBCAP_SERVER_ROLE", "manual"),
     }
 
 
@@ -108,14 +175,22 @@ async def _relay_loop(manager: RecordJobManager, watcher: Any = None) -> None:
                 if watcher is not None:
                     watcher.emit_cb = notify_cb
 
-                metrics = get_server_metrics()
+                metrics = get_server_metrics(manager, watcher)
+                server_name = os.environ.get("CTBCAP_SERVER_NAME") or f"CtbCap {ENV_NAME} Worker"
                 await ws.send(json.dumps({
                     "type": "hello",
                     "role": "colab",
                     "environment": ENV_NAME,
-                    "serverName": f"CtbCap {ENV_NAME} Worker",
+                    "serverName": server_name,
                     "publicUrl": PUBLIC_URL,
-                    "features": {"ffmpeg": metrics["ffmpegAvailable"], "smartSession": True, "multiDrive": True},
+                    "features": {
+                        "ffmpeg": metrics["ffmpegAvailable"],
+                        "smartSession": True,
+                        "multiDrive": True,
+                        "partBoundaryDrain": True,
+                        "streamerSharding": True,
+                        "fleetManaged": os.environ.get("CTBCAP_FLEET_MANAGED") == "1",
+                    },
                     "metrics": metrics,
                 }))
                 print(f"[✓] Connected to Cloudflare Relay room '{COLAB_RELAY_ROOM_ID}' ({ENV_NAME})", flush=True)
@@ -142,9 +217,9 @@ async def _relay_loop(manager: RecordJobManager, watcher: Any = None) -> None:
                             "type": "heartbeat",
                             "role": "colab",
                             "environment": ENV_NAME,
-                            "serverName": f"CtbCap {ENV_NAME} Worker",
+                            "serverName": server_name,
                             "activeJobs": manager.active_job_count(),
-                            "metrics": get_server_metrics(),
+                            "metrics": get_server_metrics(manager, watcher),
                             "timestamp": time.time(),
                         }))
 
@@ -218,6 +293,23 @@ async def _relay_loop(manager: RecordJobManager, watcher: Any = None) -> None:
                         manager.has_active_viewers = bool(msg.get("hasActiveViewers", True))
                     elif typ == "config_sync" and watcher is not None:
                         watcher.update_config(msg.get("config") or {})
+                    elif typ == "begin_drain":
+                        if watcher is not None and hasattr(watcher, "set_draining"):
+                            watcher.set_draining(True)
+                        drain_res = manager.begin_drain(
+                            reason=str(msg.get("reason") or "rotation_8h"),
+                            replacement_room_id=str(msg.get("replacementRoomId") or ""),
+                            max_wait_sec=float(msg.get("maxWaitSec") or (42 * 60.0)),
+                        )
+                        await ws.send(json.dumps({
+                            "type": "drain_ack",
+                            **drain_res,
+                            "metrics": get_server_metrics(manager, watcher),
+                        }))
+                    elif typ == "import_session":
+                        sess_data = msg.get("session")
+                        if isinstance(sess_data, dict):
+                            manager.session_manager.import_or_resume_session(sess_data)
                     elif typ == "force_presence_refresh" and watcher is not None:
                         asyncio.create_task(watcher.tick_once(force_all=True))
                     elif typ == "delete_job":
