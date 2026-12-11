@@ -469,3 +469,72 @@ def test_finalize_session_uploads_exact_folder_name_mkv_to_parent_and_deletes_fo
     assert sess.merged_full_file["name"] == "2026-12-11_05-15_Stripchat_84430f.mp4"
     assert not local_p1.exists()
     assert any("2026-12-11_05-15_Stripchat_84430f.mp4" in lg for lg in rec_job.logs)
+
+
+def test_convert_drive_video_downloads_remuxes_uploads_and_deletes_old_mkv(tmp_path: Path, monkeypatch) -> None:
+    from src.recorder import hls_recorder as hr
+
+    sm = SmartSessionManager(base_sessions_dir=tmp_path / "sessions")
+    mgr = hr.RecordJobManager(session_manager=sm)
+    mgr.drive_pool.sync_accounts([
+        {"id": "acc1", "email": "acc1@gmail.com", "priority": 1, "authState": "OK", "quotaTotal": 15 * 1024**3, "quotaFree": 10 * 1024**3, "accessToken": "t1"},
+    ])
+
+    downloaded = []
+    uploaded = []
+    deleted = []
+
+    async def fake_download(acc, file_id, dest, progress_cb=None):
+        downloaded.append((acc.id, file_id))
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(b"raw-mkv-bytes")
+
+    async def fake_concat_mp4(inputs, out_path):
+        assert len(inputs) == 1
+        out_path.write_bytes(b"converted-mp4-bytes")
+        return out_path
+
+    async def fake_upload(acc, local_path, rel_dir, *, remote_name=None, replace_existing=False, target_folder_id="", progress_cb=None):
+        name = remote_name or local_path.name
+        uploaded.append((acc.id, name, target_folder_id, replace_existing))
+        return {
+            "fileId": "drv_new_mp4",
+            "name": name,
+            "size": local_path.stat().st_size,
+            "driveFolderId": target_folder_id or "fld_eimi",
+            "webViewLink": "https://drive.google.com/file/d/drv_new_mp4/view",
+            "driveAccountId": acc.id,
+            "driveAccountEmail": acc.email,
+        }
+
+    async def fake_delete(acc, fid):
+        deleted.append((acc.id, fid))
+        return True
+
+    monkeypatch.setattr(mgr.drive_uploader, "download_file", fake_download)
+    monkeypatch.setattr(hr, "async_concat_to_mp4", fake_concat_mp4)
+    monkeypatch.setattr(mgr.drive_uploader, "upload_file", fake_upload)
+    monkeypatch.setattr(mgr.drive_uploader, "delete_file", fake_delete)
+    monkeypatch.setattr(hr, "get_disk_free", lambda *a, **kw: 50 * 1024**3)
+
+    async def run_conv():
+        job = mgr.start_drive_merge({
+            "mode": "convert_video",
+            "username": "Eimi_Fukadaa",
+            "sourceFile": {
+                "fileId": "old_mkv_id",
+                "fileName": "Eimi_Fukadaa_2026-12-11_05-15_Stripchat_84430f_FULL.mkv",
+                "size": 1000,
+                "folderId": "fld_eimi",
+                "folderName": "Eimi_Fukadaa",
+                "driveAccountId": "acc1",
+            },
+        })
+        await mgr._tasks[job.job_id]
+        return job
+
+    job = asyncio.run(run_conv())
+    assert job.status == "completed"
+    assert downloaded == [("acc1", "old_mkv_id")]
+    assert uploaded == [("acc1", "Eimi_Fukadaa_2026-12-11_05-15_Stripchat_84430f_FULL.mp4", "fld_eimi", True)]
+    assert deleted == [("acc1", "old_mkv_id")]

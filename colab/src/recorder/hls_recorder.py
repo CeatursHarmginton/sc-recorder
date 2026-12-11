@@ -1229,11 +1229,14 @@ class RecordJobManager:
         if payload.get("drivePool"):
             self.sync_drive_pool(payload["drivePool"])
 
+        mode = str(payload.get("mode") or "").strip().lower()
+        is_convert = mode == "convert_video" or bool(payload.get("sourceFile"))
+        source_file = dict(payload.get("sourceFile") or {}) if is_convert else {}
         session_id = str(payload.get("sessionId") or "").strip()
-        username = str(payload.get("username") or "").strip() or "session"
+        username = str(payload.get("username") or source_file.get("username") or "").strip() or "session"
         platform = str(payload.get("platform") or "stripchat").strip().lower()
         quality_label = str(payload.get("qualityLabel") or "Auto").strip()
-        job_id = str(payload.get("jobId") or f"merge_{uuid.uuid4().hex[:10]}")
+        job_id = str(payload.get("jobId") or f"{'conv' if is_convert else 'merge'}_{uuid.uuid4().hex[:10]}")
 
         job = RecordJobState(
             job_id=job_id,
@@ -1246,10 +1249,174 @@ class RecordJobManager:
             status="merging",
             step="phase2_queued",
         )
-        job.log(f"[Phase 2] Khởi tạo tác vụ gộp MP4 cho buổi stream {session_id or username}")
-        self.jobs[job_id] = job
-        self._tasks[job_id] = asyncio.create_task(self._run_drive_merge_job(job, payload))
+        if is_convert:
+            job.log(f"[Convert MP4] Khởi tạo chuyển sang MP4 cho {source_file.get('fileName') or source_file.get('name') or username}")
+            self.jobs[job_id] = job
+            self._tasks[job_id] = asyncio.create_task(self._run_drive_convert_job(job, payload))
+        else:
+            job.log(f"[Phase 2] Khởi tạo tác vụ gộp MP4 cho buổi stream {session_id or username}")
+            self.jobs[job_id] = job
+            self._tasks[job_id] = asyncio.create_task(self._run_drive_merge_job(job, payload))
         return job
+
+    async def _run_drive_convert_job(self, job: RecordJobState, payload: dict[str, Any]) -> None:
+        conv_dir = BASE_DIR / "phase2_convert" / job.job_id
+        conv_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            src = dict(payload.get("sourceFile") or {})
+            file_id = str(src.get("fileId") or "").strip()
+            src_name = str(src.get("fileName") or src.get("name") or "").strip()
+            src_size = int(src.get("size") or 0)
+            folder_id = str(src.get("folderId") or src.get("driveFolderId") or "").strip()
+            preferred_acc = str(src.get("driveAccountId") or payload.get("preferredAccountId") or "").strip()
+            if not file_id and not src_name:
+                raise RuntimeError("Thiếu thông tin file Drive để convert MP4.")
+
+            free_bytes = get_disk_free(conv_dir)
+            needed_bytes = int(src_size * 2.15) + 256 * 1024 * 1024
+            if src_size > 0 and free_bytes < needed_bytes:
+                raise RuntimeError(
+                    f"Đĩa Colab trống {free_bytes / (1024**3):.2f} GB, cần khoảng {needed_bytes / (1024**3):.2f} GB để convert MP4."
+                )
+
+            local_src = conv_dir / (safe_name(src_name) or "input.mkv")
+            part_obj = {
+                "fileId": file_id,
+                "fileName": src_name or local_src.name,
+                "driveAccountId": preferred_acc,
+                "driveAccountEmail": str(src.get("driveAccountEmail") or ""),
+                "driveFolderId": folder_id,
+            }
+            job.step = "downloading_parts"
+            job.current_file = f"Downloading: {part_obj['fileName']}"
+            job.log(f"[Convert MP4] Đang tải {part_obj['fileName']} từ Drive...")
+            await self._emit("progress", job)
+
+            async def on_dl_prog(done_b: int, _tot: int) -> None:
+                job.bytes_done = done_b
+
+            used_acc = await self._download_part_from_any_account(
+                part_obj,
+                local_src,
+                preferred_acc_id=preferred_acc,
+                progress_cb=on_dl_prog,
+            )
+            dl_bytes = local_src.stat().st_size if local_src.is_file() else src_size
+            job.bytes_done = dl_bytes
+
+            stem = Path(src_name or local_src.name).stem or f"{safe_name(job.username)}_video"
+            mp4_name = f"{stem}.mp4"
+            mp4_path = conv_dir / mp4_name
+
+            job.status = "merging"
+            job.step = "remux_mp4"
+            job.current_file = mp4_name
+            job.log(f"[Convert MP4] Đang chuyển {part_obj['fileName']} -> {mp4_name}...")
+            await self._emit("progress", job)
+
+            try:
+                async with self._concat_sem:
+                    await async_concat_to_mp4([local_src], mp4_path)
+            except Exception:
+                async with self._concat_sem:
+                    await asyncio.to_thread(
+                        subprocess.check_call,
+                        [
+                            "ffmpeg",
+                            "-y",
+                            "-loglevel",
+                            "error",
+                            "-i",
+                            str(local_src),
+                            "-c:v",
+                            "libx264",
+                            "-preset",
+                            "veryfast",
+                            "-crf",
+                            "20",
+                            "-c:a",
+                            "aac",
+                            "-b:a",
+                            "160k",
+                            "-movflags",
+                            "+faststart",
+                            str(mp4_path),
+                        ],
+                    )
+
+            local_src.unlink(missing_ok=True)
+            if not mp4_path.is_file() or mp4_path.stat().st_size == 0:
+                raise RuntimeError("File MP4 sau khi convert bị rỗng.")
+
+            mp4_size = mp4_path.stat().st_size
+            job.status = "uploading"
+            job.step = "uploading_mp4"
+            job.log(f"[Convert MP4] Đang upload {mp4_name} ({mp4_size / (1024**2):.1f} MB) thay thế file cũ...")
+            await self._emit("progress", job)
+
+            safe_user = safe_name(job.username)
+            rel_dir = f"{self.session_manager.root_folder}/{safe_user}"
+            temp_sess = StreamSession(
+                session_id=job.session_id,
+                platform=job.platform,
+                username=safe_user,
+                folder_name=str(src.get("folderName") or safe_user),
+                drive_relative_dir=rel_dir,
+                local_dir=str(conv_dir),
+                active_drive_account_id=used_acc.id or preferred_acc,
+            )
+
+            async with self._upload_sem:
+                up_res = await self._upload_file_with_pool(
+                    temp_sess,
+                    mp4_path,
+                    mp4_name,
+                    job,
+                    replace_existing=True,
+                    preferred_folder_id=part_obj.get("driveFolderId") or folder_id,
+                )
+
+            if not up_res.get("fileId") or int(up_res.get("size") or 0) <= 0:
+                raise RuntimeError("Upload MP4 thất bại, giữ nguyên file gốc trên Drive.")
+
+            old_fid = str(part_obj.get("fileId") or file_id).strip()
+            if old_fid and old_fid != str(up_res.get("fileId")):
+                job.step = "cleaning_source_parts"
+                job.log(f"[Convert MP4] Đang xóa file gốc {part_obj['fileName']} trên Drive...")
+                await self._emit("progress", job)
+                deleted = False
+                try:
+                    deleted = await self.drive_uploader.delete_file(used_acc, old_fid)
+                except Exception:
+                    deleted = False
+                if not deleted:
+                    try:
+                        await self.drive_uploader.trash_file(used_acc, old_fid)
+                    except Exception:
+                        pass
+
+            job.bytes_done = mp4_size
+            job.current_file = mp4_name
+            job.extra_view = {
+                "driveAccountEmail": up_res.get("driveAccountEmail") or "",
+                "driveFolderUrl": (
+                    f"https://drive.google.com/drive/folders/{up_res.get('driveFolderId')}"
+                    if up_res.get("driveFolderId") else ""
+                ),
+                "mergedFullFile": up_res,
+            }
+            job.status = "completed"
+            job.step = "completed"
+            job.log(f"[Convert MP4] ✓ Hoàn tất thay thế thành {mp4_name}!")
+            await self._emit("done", job)
+        except Exception as exc:
+            job.status = "failed"
+            job.step = "error"
+            job.error = str(exc)
+            job.log(f"[Convert MP4] Lỗi: {exc}")
+            await self._emit("error", job)
+        finally:
+            shutil.rmtree(conv_dir, ignore_errors=True)
 
     async def _run_drive_merge_job(self, job: RecordJobState, payload: dict[str, Any]) -> None:
         session_id = str(payload.get("sessionId") or "").strip()
