@@ -578,6 +578,7 @@ class RecordJobManager:
                 }
 
                 merged_and_cleaned = False
+                merged_output_name = f"{sess.folder_name}.mp4"
                 if merge_mode != "parts_only" and self.drive_pool.accounts:
                     merge_work_dir = Path(sess.local_dir) / "finalize_merge"
                     merge_work_dir.mkdir(parents=True, exist_ok=True)
@@ -647,11 +648,11 @@ class RecordJobManager:
                                     or (sess.drive_relative_dir.rsplit("/", 1)[-1] if sess.drive_relative_dir else "")
                                     or sess.session_id
                                 )
-                                want_mp4 = str(opts.get("fullContainer") or "").strip().lower() == "mp4"
+                                want_mp4 = str(opts.get("fullContainer") or "mp4").strip().lower() != "mkv"
                                 full_video_name = f"{base_folder_name}.mp4" if want_mp4 else f"{base_folder_name}.mkv"
                                 full_path = merge_work_dir / full_video_name
                                 if job:
-                                    job.log(f"[Merge] Đang ghép hoàn chỉnh {len(ordered_inputs)} phần -> {parent_rel}/{full_video_name}...")
+                                    job.log(f"[Phase 2 Auto-MP4] Đang ghép & chuyển sang MP4 ({len(ordered_inputs)} phần) -> {parent_rel}/{full_video_name}...")
                                     await self._emit("progress", job)
 
                                 if want_mp4:
@@ -666,6 +667,7 @@ class RecordJobManager:
                                 else:
                                     async with self._concat_sem:
                                         await async_concat_media_files(ordered_inputs, full_path)
+                                merged_output_name = full_video_name
 
                                 # Free downloaded temp part copies before uploading merged video
                                 for inp in ordered_inputs:
@@ -733,7 +735,7 @@ class RecordJobManager:
                     job.status = "completed"
                     job.step = "completed"
                     summary_note = (
-                        f"đã upload {sess.drive_relative_dir}/{sess.folder_name}.mkv & xóa hoàn toàn folder {sess.folder_name}"
+                        f"đã ghép & convert MP4 lên {sess.drive_relative_dir}/{merged_output_name} & xóa hoàn toàn folder {sess.folder_name}"
                         if merged_and_cleaned
                         else f"{len(sess.uploaded_parts)} đoạn trên Drive"
                     )

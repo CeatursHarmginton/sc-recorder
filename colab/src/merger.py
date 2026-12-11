@@ -179,7 +179,7 @@ def concat_to_mp4(input_paths: list[Path], output_path: Path) -> Path:
                 "-threads",
                 "1",
                 "-fflags",
-                "+genpts",
+                "+genpts+igndts",
                 "-f",
                 "concat",
                 "-safe",
@@ -190,11 +190,44 @@ def concat_to_mp4(input_paths: list[Path], output_path: Path) -> Path:
                 "make_zero",
                 "-c",
                 "copy",
+                "-bsf:a",
+                "aac_adtstoasc",
                 "-movflags",
                 "+faststart",
                 str(output_path),
             ]
-            subprocess.check_call(retry_cmd)
+            try:
+                subprocess.check_call(retry_cmd)
+            except subprocess.CalledProcessError:
+                # Tier 3: keep 100% lossless video (-c:v copy) and convert audio to AAC if audio codec blocked MP4 muxing
+                audio_compat_cmd = [
+                    "ffmpeg",
+                    "-y",
+                    "-loglevel",
+                    "error",
+                    "-threads",
+                    "2",
+                    "-fflags",
+                    "+genpts",
+                    "-f",
+                    "concat",
+                    "-safe",
+                    "0",
+                    "-i",
+                    str(concat_list),
+                    "-avoid_negative_ts",
+                    "make_zero",
+                    "-c:v",
+                    "copy",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "160k",
+                    "-movflags",
+                    "+faststart",
+                    str(output_path),
+                ]
+                subprocess.check_call(audio_compat_cmd)
         if not output_path.is_file() or output_path.stat().st_size == 0:
             raise RuntimeError("FFmpeg tạo ra file MP4 rỗng.")
         return output_path

@@ -421,17 +421,17 @@ def test_finalize_session_uploads_exact_folder_name_mkv_to_parent_and_deletes_fo
         dest.write_bytes(b"remote-part")
         return dest
 
-    async def fake_concat_mkv(inputs, out_path):
+    async def fake_concat_mp4(inputs, out_path):
         assert len(inputs) == 3
-        assert out_path.name == "2026-12-11_05-15_Stripchat_84430f.mkv"
-        out_path.write_bytes(b"full-merged-mkv")
+        assert out_path.name == "2026-12-11_05-15_Stripchat_84430f.mp4"
+        out_path.write_bytes(b"full-merged-mp4")
         return out_path
 
     async def fake_upload(acc, local_path, rel_dir, *, remote_name=None, replace_existing=False, target_folder_id="", progress_cb=None):
         name = remote_name or local_path.name
         uploaded.append((acc.id, rel_dir, name, target_folder_id))
         return {
-            "fileId": "fid_full_mkv",
+            "fileId": "fid_full_mp4",
             "name": name,
             "size": local_path.stat().st_size,
             "driveFolderId": target_folder_id or "fld_eimi_parent",
@@ -448,7 +448,7 @@ def test_finalize_session_uploads_exact_folder_name_mkv_to_parent_and_deletes_fo
     monkeypatch.setattr(mgr.drive_uploader, "get_file_parents", fake_get_parents)
     monkeypatch.setattr(mgr.drive_uploader, "list_files_in_folder", fake_list_in_folder)
     monkeypatch.setattr(mgr.drive_uploader, "download_file", fake_download)
-    monkeypatch.setattr(hr, "async_concat_media_files", fake_concat_mkv)
+    monkeypatch.setattr(hr, "async_concat_to_mp4", fake_concat_mp4)
     monkeypatch.setattr(mgr.drive_uploader, "upload_file", fake_upload)
     monkeypatch.setattr(mgr.drive_uploader, "delete_file", fake_delete)
     monkeypatch.setattr(hr, "should_skip_merge_due_to_space", lambda *a, **kw: (False, "", 50 * 1024**3))
@@ -458,14 +458,14 @@ def test_finalize_session_uploads_exact_folder_name_mkv_to_parent_and_deletes_fo
     assert res["ok"] is True
     # Used local part 1 + downloaded remote parts 2 (acc1) and 3 (acc2)
     assert downloaded == [("acc1", "p2"), ("acc2", "p3")]
-    # Uploaded ONLY 2026-12-11_05-15_Stripchat_84430f.mkv directly into parent folder (NO _session_manifest.json!)
-    assert uploaded == [("acc1", "CtbCap_Recordings/Eimi_Fukadaa", "2026-12-11_05-15_Stripchat_84430f.mkv", "fld_eimi_parent")]
+    # Uploaded ONLY 2026-12-11_05-15_Stripchat_84430f.mp4 directly into parent folder (NO _session_manifest.json!)
+    assert uploaded == [("acc1", "CtbCap_Recordings/Eimi_Fukadaa", "2026-12-11_05-15_Stripchat_84430f.mp4", "fld_eimi_parent")]
     # Completely deleted both part folders
     assert ("acc1", "fld_84430f_acc1") in deleted
     assert ("acc2", "fld_84430f_acc2") in deleted
     # Session & attached job updated cleanly
     assert sess.status == "completed"
     assert sess.drive_relative_dir == "CtbCap_Recordings/Eimi_Fukadaa"
-    assert sess.merged_full_file["name"] == "2026-12-11_05-15_Stripchat_84430f.mkv"
+    assert sess.merged_full_file["name"] == "2026-12-11_05-15_Stripchat_84430f.mp4"
     assert not local_p1.exists()
-    assert any("2026-12-11_05-15_Stripchat_84430f.mkv" in lg for lg in rec_job.logs)
+    assert any("2026-12-11_05-15_Stripchat_84430f.mp4" in lg for lg in rec_job.logs)
