@@ -57,6 +57,12 @@ class StopRecordBody(BaseModel):
     finalize: bool = False
 
 
+class ForceUploadBody(BaseModel):
+    jobId: str | None = None
+    username: str | None = None
+    all: bool = False
+
+
 class DriveMergeBody(BaseModel):
     jobId: str | None = None
     sessionId: str = ""
@@ -171,6 +177,14 @@ async def api_start_record(body: StartRecordBody) -> dict[str, Any]:
 async def api_stop_record(body: StopRecordBody) -> dict[str, Any]:
     ok = manager.stop_record(body.jobId or body.username or "", finalize=body.finalize)
     return {"ok": ok}
+
+
+@app.post("/record/force-upload", dependencies=[Depends(require_token)])
+async def api_force_upload_record(body: ForceUploadBody) -> dict[str, Any]:
+    return manager.force_upload_record(
+        body.jobId or body.username or "",
+        all_active=bool(body.all),
+    )
 
 
 @app.post("/sessions/{session_id}/finalize", dependencies=[Depends(require_token)])

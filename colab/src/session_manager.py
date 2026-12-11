@@ -5,11 +5,13 @@ import re
 import secrets
 import time
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 from .config import DRIVE_ROOT_FOLDER, SESSION_GAP_MINUTES, SESSIONS_DIR, SESSIONS_INDEX_FILE
+
+VN_TZ = timezone(timedelta(hours=7))
 
 
 def safe_name(value: str) -> str:
@@ -187,7 +189,7 @@ class SmartSessionManager:
                 self.save_session(cand)
                 return cand, True
 
-        dt_str = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d_%H-%M")
+        dt_str = datetime.fromtimestamp(ts, tz=VN_TZ).strftime("%Y-%m-%d_%H-%M")
         short_id = secrets.token_hex(3)
         session_id = f"{norm_user}_{dt_str}_{short_id}"
         plat_dir = platform_folder_name(norm_plat)
@@ -233,7 +235,7 @@ class SmartSessionManager:
 
         folder_name = str(session_data.get("folder_name") or session_data.get("folderName") or "").strip()
         if not folder_name:
-            dt_str = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d_%H-%M")
+            dt_str = datetime.fromtimestamp(ts, tz=VN_TZ).strftime("%Y-%m-%d_%H-%M")
             folder_name = f"{dt_str}_{platform_folder_name(norm_plat)}_{sid[-6:]}"
 
         drive_rel = str(
@@ -338,7 +340,7 @@ class SmartSessionManager:
         s.next_part_index += 1
         q_clean = sanitize_quality_for_filename(quality_label or s.quality_label or "", quality_url)
         suffix = f"_{q_clean}" if q_clean else ""
-        ts_str = datetime.fromtimestamp(s.started_at or time.time(), tz=timezone.utc).strftime("%Y%m%d%H%M%S")
+        ts_str = datetime.fromtimestamp(s.started_at or time.time(), tz=VN_TZ).strftime("%Y%m%d%H%M%S")
         filename = f"{s.username}{suffix}_{ts_str}_part{idx:03d}{ext}"
         part_path = Path(s.local_dir) / "parts" / filename
         part_path.parent.mkdir(parents=True, exist_ok=True)

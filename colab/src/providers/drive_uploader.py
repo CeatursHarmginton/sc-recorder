@@ -368,11 +368,19 @@ class DriveUploader:
         self._folder_cache: dict[tuple[str, str, str], str] = {}
         self._folder_locks: dict[tuple[str, str, str], asyncio.Lock] = {}
         self._refresh_locks: dict[str, asyncio.Lock] = {}
-        self._client = httpx.AsyncClient(
-            timeout=httpx.Timeout(connect=20.0, read=180.0, write=180.0, pool=60.0),
-            limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
-            follow_redirects=True,
-        )
+        transport: httpx.AsyncBaseTransport | None = None
+        try:
+            transport = httpx.AsyncHTTPTransport(local_address="0.0.0.0", retries=2)
+        except Exception:
+            transport = None
+        client_kwargs: dict[str, Any] = {
+            "timeout": httpx.Timeout(connect=15.0, read=45.0, write=45.0, pool=30.0),
+            "limits": httpx.Limits(max_connections=40, max_keepalive_connections=16, keepalive_expiry=20.0),
+            "follow_redirects": True,
+        }
+        if transport is not None:
+            client_kwargs["transport"] = transport
+        self._client = httpx.AsyncClient(**client_kwargs)
 
     async def close(self) -> None:
         await self._client.aclose()
@@ -395,7 +403,7 @@ class DriveUploader:
                 }
                 if acc.clientSecret:
                     data["client_secret"] = acc.clientSecret
-                resp = await self._client.post(TOKEN_URL, data=data)
+                resp = await asyncio.wait_for(self._client.post(TOKEN_URL, data=data), timeout=20.0)
                 if resp.status_code < 400:
                     payload = resp.json()
                     acc.accessToken = str(payload.get("access_token") or "")
@@ -632,15 +640,31 @@ class DriveUploader:
                 end = offset + len(data) - 1
                 for attempt in range(5):
                     token = await self._ensure_valid_token(acc)
-                    resp = await self._client.put(
-                        session_uri,
-                        headers={
-                            "Authorization": f"Bearer {token}",
-                            "Content-Length": str(len(data)),
-                            "Content-Range": f"bytes {offset}-{end}/{size}",
-                        },
-                        content=data,
-                    )
+                    try:
+                        resp = await asyncio.wait_for(
+                            self._client.put(
+                                session_uri,
+                                headers={
+                                    "Authorization": f"Bearer {token}",
+                                    "Content-Length": str(len(data)),
+                                    "Content-Range": f"bytes {offset}-{end}/{size}",
+                                },
+                                content=data,
+                            ),
+                            timeout=55.0,
+                        )
+                    except (asyncio.TimeoutError, httpx.TransportError) as net_err:
+                        probed = await self._probe_resumable_offset(acc, session_uri, size)
+                        if probed is not None and probed > offset:
+                            offset = probed
+                            if progress_cb:
+                                await progress_cb(min(offset, size), size)
+                            break
+                        if attempt < 4:
+                            await asyncio.sleep(min(2 ** attempt, 4))
+                            continue
+                        raise RuntimeError(f"Drive chunk upload timeout/network error after retries: {net_err}") from net_err
+
                     if resp.status_code in (200, 201):
                         if progress_cb:
                             await progress_cb(size, size)
@@ -657,6 +681,11 @@ class DriveUploader:
                     if resp.status_code == 308:
                         rng = resp.headers.get("Range") or resp.headers.get("range") or ""
                         next_offset = int(rng.rsplit("-", 1)[1]) + 1 if "-" in rng else end + 1
+                        if next_offset <= offset:
+                            if attempt < 4:
+                                await asyncio.sleep(1.0)
+                                continue
+                            raise RuntimeError(f"Drive resumable upload offset stalled at {offset}/{size}")
                         offset = next_offset
                         if progress_cb:
                             await progress_cb(offset, size)
@@ -684,6 +713,29 @@ class DriveUploader:
                         continue
                     raise RuntimeError(f"Drive chunk upload error HTTP {resp.status_code}: {resp.text[:300]}")
         raise RuntimeError("Drive resumable upload ended unexpectedly")
+
+    async def _probe_resumable_offset(self, acc: DriveAccount, session_uri: str, total_size: int) -> int | None:
+        try:
+            token = await self._ensure_valid_token(acc)
+            resp = await asyncio.wait_for(
+                self._client.put(
+                    session_uri,
+                    headers={
+                        "Authorization": f"Bearer {token}",
+                        "Content-Length": "0",
+                        "Content-Range": f"bytes */{total_size}",
+                    },
+                ),
+                timeout=15.0,
+            )
+            if resp.status_code in (200, 201):
+                return total_size
+            if resp.status_code == 308:
+                rng = resp.headers.get("Range") or resp.headers.get("range") or ""
+                return int(rng.rsplit("-", 1)[1]) + 1 if "-" in rng else 0
+        except Exception:
+            return None
+        return None
 
     async def _web_upload_file(
         self,

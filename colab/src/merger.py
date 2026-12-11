@@ -49,8 +49,9 @@ def probe_media_info(file_path: Path) -> dict[str, Any]:
     if not file_path.is_file():
         return {"duration": 0.0, "signature": "unknown", "size": 0}
     size = file_path.stat().st_size
+    fallback_dur = round(max(1.0, size / (250 * 1024)), 2) if size > 0 else 0.0
     if not shutil.which("ffprobe"):
-        return {"duration": 0.0, "signature": "default", "size": size}
+        return {"duration": fallback_dur, "signature": "default", "size": size}
     try:
         cmd = [
             "ffprobe",
@@ -65,6 +66,8 @@ def probe_media_info(file_path: Path) -> dict[str, Any]:
         out = subprocess.check_output(cmd, text=True, timeout=15)
         data = json.loads(out or "{}")
         duration = float((data.get("format") or {}).get("duration") or 0.0)
+        if duration <= 0.0 and size > 0:
+            duration = fallback_dur
         streams = data.get("streams") or []
         sig_parts = []
         for st in streams:
@@ -75,7 +78,7 @@ def probe_media_info(file_path: Path) -> dict[str, Any]:
         signature = "|".join(sig_parts) or "default"
         return {"duration": duration, "signature": signature, "size": size}
     except Exception:
-        return {"duration": 0.0, "signature": "default", "size": size}
+        return {"duration": fallback_dur, "signature": "default", "size": size}
 
 
 def concat_media_files(input_paths: list[Path], output_path: Path) -> Path:

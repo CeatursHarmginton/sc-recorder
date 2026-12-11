@@ -8,7 +8,7 @@ import subprocess
 import time
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
@@ -27,7 +27,7 @@ from ..providers.drive_uploader import (
     DriveAccountPool,
     DriveUploader,
 )
-from ..session_manager import SmartSessionManager, StreamSession, safe_name, sanitize_quality_for_filename
+from ..session_manager import VN_TZ, SmartSessionManager, StreamSession, safe_name, sanitize_quality_for_filename
 
 
 _FFMPEG_HLS_CAPS_CACHE: list[str] | None = None
@@ -90,6 +90,7 @@ class RecordJobState:
     updated_at: float = field(default_factory=time.time)
     stop_requested: bool = False
     finalize_on_stop: bool = False
+    force_upload_requested: bool = False
     drain_after_current_part: bool = False
     drain_requested_at: float = 0.0
     drain_max_wait_sec: float = 42 * 60.0
@@ -101,7 +102,7 @@ class RecordJobState:
     _trimmed_log_offset: int = 0
 
     def log(self, message: str) -> None:
-        ts = time.strftime("%H:%M:%S")
+        ts = datetime.now(VN_TZ).strftime("%H:%M:%S")
         line = f"[{ts}] {message}"
         self.logs.append(line)
         if len(self.logs) > 1000:
@@ -197,7 +198,7 @@ class RecordJobManager:
         self._finalizing_sessions: set[str] = set()
         self._active_procs: dict[str, subprocess.Popen] = {}
         self._concat_sem = asyncio.Semaphore(2)
-        self._upload_sem = asyncio.Semaphore(3)
+        self._upload_sem = asyncio.Semaphore(5)
         self.request_fresh_url_cb: Callable[[str, str, str, str], Awaitable[dict[str, Any] | None]] | None = None
         self.local_resolve_fn: Callable[[str, str, str], Awaitable[dict[str, Any] | None]] | None = None
         self.notify_cb: Callable[[str, dict[str, Any]], Awaitable[None]] | None = None
@@ -263,14 +264,12 @@ class RecordJobManager:
         if accounts:
             self._save_cached_drive_pool(payload)
         for job in self.jobs.values():
-            if job.status == "waiting_target_account":
-                job.retry_event.set()
+            job.retry_event.set()
 
     def update_drive_token(self, account_id: str, access_token: str, expires_at: float) -> None:
         self.drive_pool.update_token(account_id, access_token, expires_at)
         for job in self.jobs.values():
-            if job.status == "waiting_target_account":
-                job.retry_event.set()
+            job.retry_event.set()
 
     def _get_coalescer(self, session_id: str, options: dict[str, Any]) -> PartCoalescer:
         if session_id not in self._coalescers:
@@ -409,6 +408,63 @@ class RecordJobManager:
             except Exception:
                 pass
         return True
+
+    def force_upload_record(self, job_id_or_username: str = "", *, all_active: bool = False) -> dict[str, Any]:
+        """
+        Immediately cut & flush the in-progress recording part(s) to Google Drive
+        without stopping the recording session.
+        """
+        needle = str(job_id_or_username or "").strip()
+        needle_low = needle.lower()
+        targets: list[RecordJobState] = []
+        active_statuses = {"queued", "recording", "waiting_target_account"}
+
+        for j in self.jobs.values():
+            if j.job_id.startswith(("merge_", "conv_")) or j.stop_requested:
+                continue
+            if j.status not in active_statuses:
+                continue
+            if all_active:
+                targets.append(j)
+            elif needle and (j.job_id == needle or j.username.lower() == needle_low):
+                targets.append(j)
+
+        triggered_ids: list[str] = []
+        triggered_users: list[str] = []
+        for j in targets:
+            j.force_upload_requested = True
+            j.retry_event.set()
+            triggered_ids.append(j.job_id)
+            triggered_users.append(j.username)
+            proc = self._active_procs.get(j.job_id)
+            if proc and proc.poll() is None:
+                j.log("[Force Upload] Đã nhận lệnh ép cắt & upload ngay part hiện tại lên Google Drive...")
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+            else:
+                coalescer = self._coalescers.get(j.session_id)
+                up_q = self._upload_queues.get(j.job_id)
+                flushed = coalescer.flush_all() if coalescer else []
+                if flushed and up_q is not None:
+                    up_q.put_nowait(flushed)
+                    j.force_upload_requested = False
+                    j.log(f"[Force Upload ✓] Đã đẩy ngay {len(flushed)} mảnh đang chờ lên hàng đợi Google Drive.")
+                else:
+                    j.log("[Force Upload] Đã kích hoạt ưu tiên đẩy part hiện tại lên Google Drive...")
+            try:
+                loop = asyncio.get_running_loop()
+                loop.create_task(self._emit("progress", j))
+            except RuntimeError:
+                pass
+
+        return {
+            "ok": len(triggered_ids) > 0 or all_active,
+            "count": len(triggered_ids),
+            "triggeredJobs": triggered_ids,
+            "usernames": triggered_users,
+        }
 
     def begin_drain(
         self,
@@ -734,15 +790,14 @@ class RecordJobManager:
                                     job.log(f"[Drive] Đang upload video hoàn chỉnh {parent_rel}/{full_video_name}...")
                                     await self._emit("progress", job)
 
-                                async with self._upload_sem:
-                                    up_res = await self._upload_file_with_pool(
-                                        parent_sess,
-                                        full_path,
-                                        full_video_name,
-                                        job,
-                                        replace_existing=True,
-                                        preferred_folder_id=primary_parent_fid,
-                                    )
+                                up_res = await self._upload_file_with_pool(
+                                    parent_sess,
+                                    full_path,
+                                    full_video_name,
+                                    job,
+                                    replace_existing=True,
+                                    preferred_folder_id=primary_parent_fid,
+                                )
 
                                 if up_res.get("fileId") and int(up_res.get("size") or 0) > 0:
                                     sess.merged_full_file = up_res
@@ -832,17 +887,18 @@ class RecordJobManager:
                         except Exception:
                             pass
 
-                return await self.drive_uploader.upload_with_failover(
-                    self.drive_pool,
-                    local_path,
-                    sess.drive_relative_dir,
-                    preferred_account_id=sess.active_drive_account_id,
-                    preferred_folder_id=preferred_folder_id,
-                    remote_name=remote_name,
-                    replace_existing=replace_existing,
-                    on_log=job.log if job else None,
-                    on_failover=on_failover,
-                )
+                async with self._upload_sem:
+                    return await self.drive_uploader.upload_with_failover(
+                        self.drive_pool,
+                        local_path,
+                        sess.drive_relative_dir,
+                        preferred_account_id=sess.active_drive_account_id,
+                        preferred_folder_id=preferred_folder_id,
+                        remote_name=remote_name,
+                        replace_existing=replace_existing,
+                        on_log=job.log if job else None,
+                        on_failover=on_failover,
+                    )
             except AllDriveAccountsExhaustedError as exc:
                 if not job:
                     raise
@@ -923,8 +979,7 @@ class RecordJobManager:
             job.log(f"[Drive Upload] Đang tải lên {filename} ({size / (1024*1024):.1f} MB)...")
             await self._emit("progress", job)
 
-        async with self._upload_sem:
-            up_res = await self._upload_file_with_pool(sess, part_path, filename, job)
+        up_res = await self._upload_file_with_pool(sess, part_path, filename, job)
         part_record = {**up_res, "fileName": filename, "index": idx, "size": int(up_res.get("size") or size)}
         self.session_manager.record_part_uploaded(sess.session_id, part_record)
 
@@ -1046,7 +1101,7 @@ class RecordJobManager:
                 if not job.quality_url:
                     raise RuntimeError("Không lấy được stream URL hợp lệ cho streamer.")
 
-                ts_str = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+                ts_str = datetime.now(VN_TZ).strftime("%Y%m%d%H%M%S")
                 q_clean = sanitize_quality_for_filename(job.quality_label, job.quality_url)
                 q_suffix = f"_{q_clean}" if q_clean else ""
                 raw_prefix = f"{sess.username}{q_suffix}_{ts_str}_part"
@@ -1124,7 +1179,7 @@ class RecordJobManager:
                 prev_bytes = job.bytes_done
                 prev_ts = proc_started_at
                 while proc.poll() is None:
-                    if job.stop_requested:
+                    if job.stop_requested or job.force_upload_requested:
                         proc.terminate()
                         break
 
@@ -1230,6 +1285,21 @@ class RecordJobManager:
                     groups = coalescer.push_fragment(frag)
                     for grp in groups:
                         upload_queue.put_nowait(grp)
+
+                if job.force_upload_requested:
+                    job.force_upload_requested = False
+                    flushed = coalescer.flush_all()
+                    if flushed:
+                        upload_queue.put_nowait(flushed)
+                    job.log(
+                        f"[Force Upload ✓] Đã đóng part hiện tại và đưa vào hàng đợi upload Google Drive "
+                        f"({upload_queue.qsize()} part chờ). Ghi tiếp luồng không gián đoạn..."
+                    )
+                    await self._emit("progress", job)
+                    if job.stop_requested:
+                        break
+                    await asyncio.sleep(0.15)
+                    continue
 
                 if job.stop_requested:
                     break
@@ -1474,15 +1544,14 @@ class RecordJobManager:
                 active_drive_account_id=used_acc.id or preferred_acc,
             )
 
-            async with self._upload_sem:
-                up_res = await self._upload_file_with_pool(
-                    temp_sess,
-                    mp4_path,
-                    mp4_name,
-                    job,
-                    replace_existing=True,
-                    preferred_folder_id=part_obj.get("driveFolderId") or folder_id,
-                )
+            up_res = await self._upload_file_with_pool(
+                temp_sess,
+                mp4_path,
+                mp4_name,
+                job,
+                replace_existing=True,
+                preferred_folder_id=part_obj.get("driveFolderId") or folder_id,
+            )
 
             if not up_res.get("fileId") or int(up_res.get("size") or 0) <= 0:
                 raise RuntimeError("Upload MP4 thất bại, giữ nguyên file gốc trên Drive.")
@@ -1617,7 +1686,7 @@ class RecordJobManager:
                 downloaded.append(dest)
                 downloaded_records.append((part, used_acc))
 
-            ts_str = time.strftime("%Y%m%d%H%M%S", time.gmtime())
+            ts_str = datetime.now(VN_TZ).strftime("%Y%m%d%H%M%S")
             base_out_name = safe_name(resolved_folder_name) if resolved_folder_name else f"{safe_name(job.username)}_{ts_str}"
             want_mkv = str(job.options.get("outputFormat") or "").strip().lower() == "mkv"
             mp4_name = f"{base_out_name}.mkv" if want_mkv else f"{base_out_name}.mp4"
@@ -1663,15 +1732,14 @@ class RecordJobManager:
                 active_drive_account_id=primary_acc_id,
             )
 
-            async with self._upload_sem:
-                up_res = await self._upload_file_with_pool(
-                    temp_sess,
-                    mp4_path,
-                    mp4_name,
-                    job,
-                    replace_existing=True,
-                    preferred_folder_id=primary_parent_fid,
-                )
+            up_res = await self._upload_file_with_pool(
+                temp_sess,
+                mp4_path,
+                mp4_name,
+                job,
+                replace_existing=True,
+                preferred_folder_id=primary_parent_fid,
+            )
 
             if not up_res.get("fileId") or int(up_res.get("size") or 0) <= 0:
                 raise RuntimeError("Upload MP4 lên Drive không trả về fileId hợp lệ, hủy xóa folder part gốc.")

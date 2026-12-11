@@ -189,6 +189,7 @@ async def _relay_loop(manager: RecordJobManager, watcher: Any = None) -> None:
                         "multiDrive": True,
                         "partBoundaryDrain": True,
                         "streamerSharding": True,
+                        "forceUpload": True,
                         "fleetManaged": os.environ.get("CTBCAP_FLEET_MANAGED") == "1",
                     },
                     "metrics": metrics,
@@ -251,6 +252,16 @@ async def _relay_loop(manager: RecordJobManager, watcher: Any = None) -> None:
                         target = str(msg.get("jobId") or msg.get("username") or "")
                         finalize = bool(msg.get("finalize"))
                         manager.stop_record(target, finalize=finalize)
+                    elif typ == "force_upload":
+                        target = str(msg.get("jobId") or msg.get("username") or "")
+                        all_flag = bool(msg.get("all"))
+                        res = manager.force_upload_record(target, all_active=all_flag)
+                        if req_id:
+                            await ws.send(json.dumps({
+                                "type": "force_upload_ack",
+                                "requestId": req_id,
+                                **res,
+                            }))
                     elif typ == "finalize_session":
                         sid = str(msg.get("sessionId") or "")
                         if sid:
@@ -287,8 +298,7 @@ async def _relay_loop(manager: RecordJobManager, watcher: Any = None) -> None:
                         if msg.get("drivePool"):
                             manager.sync_drive_pool(msg["drivePool"])
                         for j in manager.jobs.values():
-                            if j.status == "waiting_target_account":
-                                j.retry_event.set()
+                            j.retry_event.set()
                     elif typ == "viewer_presence":
                         manager.has_active_viewers = bool(msg.get("hasActiveViewers", True))
                     elif typ == "config_sync" and watcher is not None:
