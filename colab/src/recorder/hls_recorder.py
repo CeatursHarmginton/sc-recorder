@@ -948,13 +948,26 @@ class RecordJobManager:
             job.current_file = filename
             if len(group) > 1:
                 job.log(f"[Smart Merge] Đang ghép {len(group)} mảnh nhỏ -> {filename}...")
-        tmp_part_path = part_path.with_name(f".tmp_{filename}")
-        try:
-            async with self._concat_sem:
-                await async_concat_media_files([g.path for g in group], tmp_part_path)
-            tmp_part_path.replace(part_path)
-        finally:
-            tmp_part_path.unlink(missing_ok=True)
+        if len(group) == 1 and group[0].path.is_file():
+            try:
+                part_path.parent.mkdir(parents=True, exist_ok=True)
+                group[0].path.replace(part_path)
+            except OSError:
+                tmp_part_path = part_path.with_name(f".tmp_{filename}")
+                try:
+                    async with self._concat_sem:
+                        await async_concat_media_files([g.path for g in group], tmp_part_path)
+                    tmp_part_path.replace(part_path)
+                finally:
+                    tmp_part_path.unlink(missing_ok=True)
+        else:
+            tmp_part_path = part_path.with_name(f".tmp_{filename}")
+            try:
+                async with self._concat_sem:
+                    await async_concat_media_files([g.path for g in group], tmp_part_path)
+                tmp_part_path.replace(part_path)
+            finally:
+                tmp_part_path.unlink(missing_ok=True)
 
         # Clean raw files immediately after atomic move to part_path so _calc_total_bytes never double-counts or drops to 0
         for g in group:
