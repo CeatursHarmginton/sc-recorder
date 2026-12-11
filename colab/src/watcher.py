@@ -235,6 +235,162 @@ class CloudPresenceWatcher:
 
         return changes
 
+    def _find_meta_ci(self, username: str) -> dict[str, Any]:
+        meta_map = self.config.get("meta") or {}
+        if username in meta_map and isinstance(meta_map[username], dict):
+            return meta_map[username]
+        ul = username.lower()
+        for k, v in meta_map.items():
+            if str(k).lower() == ul and isinstance(v, dict):
+                return v
+        return {}
+
+    def _apply_local_rename_and_dedupe(
+        self,
+        platform: str,
+        old_username: str,
+        new_username: str,
+        *,
+        model_id: str = "",
+    ) -> bool:
+        old_u = str(old_username or "").strip()
+        new_u = str(new_username or "").strip()
+        plat = str(platform or "stripchat").strip().lower()
+        if not old_u or not new_u or old_u.lower() == new_u.lower():
+            return False
+
+        old_lower = old_u.lower()
+        new_lower = new_u.lower()
+        changed = False
+
+        # 1. Deduplicate & rename in config.streamers
+        next_streamers: list[dict[str, Any]] = []
+        merged_loved = False
+        old_found = False
+        new_idx: int | None = None
+
+        for raw_s in (self.config.get("streamers") or []):
+            if not isinstance(raw_s, dict) or not raw_s.get("username"):
+                continue
+            s_plat = str(raw_s.get("platform") or "stripchat").strip().lower()
+            raw_u = str(raw_s.get("username") or "").strip()
+            s_loved = bool(raw_s.get("loved"))
+            m_full = re.match(r"^(stripchat|chaturbate)\s+(\S+)(?:\s+(loved))?$", raw_u, re.IGNORECASE)
+            if m_full:
+                s_plat = m_full.group(1).lower()
+                clean_u = m_full.group(2)
+                s_loved = s_loved or bool(m_full.group(3))
+            else:
+                m_lv = re.match(r"^(\S+)\s+loved$", raw_u, re.IGNORECASE)
+                clean_u = m_lv.group(1) if m_lv else raw_u
+                s_loved = s_loved or bool(m_lv)
+
+            cl = clean_u.lower()
+            if s_plat == plat and cl in {old_lower, new_lower}:
+                if cl == old_lower:
+                    old_found = True
+                    changed = True
+                merged_loved = merged_loved or s_loved
+                if new_idx is None:
+                    new_idx = len(next_streamers)
+                    next_streamers.append({"platform": plat, "username": new_u, "loved": merged_loved})
+                else:
+                    next_streamers[new_idx]["username"] = new_u
+                    next_streamers[new_idx]["loved"] = merged_loved
+                    changed = True
+            else:
+                next_streamers.append({"platform": s_plat, "username": clean_u, "loved": s_loved})
+
+        if not old_found:
+            return False
+        self.config["streamers"] = next_streamers
+
+        # 2. Migrate settings: autoDownloadStreamers, streamerTargets, autoDownloadQualitySettings
+        settings = dict(self.config.get("settings") or {})
+        raw_auto = list(settings.get("autoDownloadStreamers") or [])
+        next_auto: list[str] = []
+        seen_auto: set[str] = set()
+        for item in raw_auto:
+            s_item = str(item or "").strip()
+            if not s_item:
+                continue
+            mapped = new_u if s_item.lower() == old_lower else (new_u if s_item.lower() == new_lower else s_item)
+            ml = mapped.lower()
+            if ml not in seen_auto:
+                seen_auto.add(ml)
+                next_auto.append(mapped)
+        settings["autoDownloadStreamers"] = next_auto
+
+        for dict_key in ("streamerTargets", "autoDownloadQualitySettings"):
+            d_obj = dict(settings.get(dict_key) or {})
+            migrated_val = None
+            for k in list(d_obj.keys()):
+                if str(k).lower() == old_lower:
+                    migrated_val = d_obj.pop(k)
+            if migrated_val is not None and not any(str(k).lower() == new_lower for k in d_obj.keys()):
+                d_obj[new_u] = migrated_val
+            settings[dict_key] = d_obj
+        self.config["settings"] = settings
+
+        # 3. Merge metadata (rating, note, aliases, modelId, thumbnails)
+        meta_map = dict(self.config.get("meta") or {})
+        old_meta: dict[str, Any] = {}
+        new_meta: dict[str, Any] = {}
+        for k in list(meta_map.keys()):
+            kl = str(k).lower()
+            if kl == old_lower:
+                if isinstance(meta_map[k], dict):
+                    old_meta = dict(meta_map[k])
+                meta_map.pop(k, None)
+            elif kl == new_lower:
+                if isinstance(meta_map[k], dict):
+                    new_meta = dict(meta_map[k])
+                if k != new_u:
+                    meta_map.pop(k, None)
+
+        prev_names: list[str] = []
+        for candidate in [*(old_meta.get("previousUsernames") or []), *(new_meta.get("previousUsernames") or []), old_meta.get("renamedFrom"), old_u]:
+            cs = str(candidate or "").strip()
+            if cs and cs.lower() != new_lower and not any(p.lower() == cs.lower() for p in prev_names):
+                prev_names.append(cs)
+
+        old_note = str(old_meta.get("note") or "").strip()
+        new_note = str(new_meta.get("note") or "").strip()
+        combined_note = new_note if (not old_note or old_note == new_note) else (f"{new_note} | {old_note}" if new_note else old_note)
+
+        meta_map[new_u] = {
+            **old_meta,
+            **new_meta,
+            "rating": max(int(old_meta.get("rating") or 0), int(new_meta.get("rating") or 0)),
+            "note": combined_note[:1000],
+            "renamedFrom": old_u,
+            "renamedAt": int(time.time() * 1000),
+            "previousUsernames": prev_names[-10:],
+            **(
+                {"modelId": str(model_id or new_meta.get("modelId") or old_meta.get("modelId"))}
+                if (model_id or new_meta.get("modelId") or old_meta.get("modelId"))
+                else {}
+            ),
+        }
+        self.config["meta"] = meta_map
+        self.config["updatedAt"] = int(time.time() * 1000)
+        self._save_local()
+
+        # 4. Update in-memory watcher state so same-tick Auto-Record works seamlessly
+        if self.assigned_streamers is not None and old_lower in self.assigned_streamers:
+            self.assigned_streamers.discard(old_lower)
+            self.assigned_streamers.add(new_lower)
+        if old_u in self._last_checked_at:
+            self._last_checked_at[new_u] = self._last_checked_at.pop(old_u)
+        if old_u in self._last_viewer_sent_at:
+            self._last_viewer_sent_at[new_u] = self._last_viewer_sent_at.pop(old_u)
+        if old_u in self._last_qualities:
+            q_val = self._last_qualities.pop(old_u)
+            if new_u not in self._last_qualities:
+                self._save_last_quality(new_u, q_val)
+
+        return changed
+
     async def _check_one(self, streamer: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
         raw_uname = str(streamer.get("username") or "").strip()
         plat = str(streamer.get("platform") or "stripchat").strip().lower()
@@ -247,9 +403,10 @@ class CloudPresenceWatcher:
             uname = m_loved.group(1) if m_loved else raw_uname
         if not uname:
             return "", None
+        known_mid = str(self._find_meta_ci(uname).get("modelId") or "").strip()
         async with self._sem:
             await asyncio.sleep(random.uniform(0.02, 0.18))
-            res = await self.resolver.fetch_presence(uname, plat)
+            res = await self.resolver.fetch_presence(uname, plat, known_model_id=known_mid)
             if not res.get("ok"):
                 return uname, None
             return uname, res
@@ -384,12 +541,85 @@ class CloudPresenceWatcher:
         results = await asyncio.gather(*(self._check_one(s) for s in due), return_exceptions=True)
         fresh_map: dict[str, dict[str, Any]] = {}
         streamer_by_name = {str(s["username"]): s for s in due}
+        rename_events: list[dict[str, str]] = []
+        meta_dirty = False
+
         for res in results:
             if not isinstance(res, tuple):
                 continue
             uname, presence = res
-            if uname and presence:
-                fresh_map[uname] = presence
+            if not uname or not presence:
+                continue
+            s_obj = streamer_by_name.get(uname) or {"username": uname, "platform": presence.get("platform") or "stripchat"}
+            plat = str(s_obj.get("platform") or presence.get("platform") or "stripchat").strip().lower()
+            canonical_u = str(presence.get("canonicalUsername") or uname).strip() or uname
+            model_id = str(presence.get("modelId") or "").strip()
+            prev_u = str(presence.get("previousUsername") or "").strip()
+
+            # 1. Direct rename detected on checked streamer (e.g. HaLa_Madrid20 -> Hala_ferrari)
+            if canonical_u.lower() != uname.lower():
+                if self._apply_local_rename_and_dedupe(plat, uname, canonical_u, model_id=model_id):
+                    rename_events.append({
+                        "platform": plat,
+                        "oldUsername": uname,
+                        "newUsername": canonical_u,
+                        "modelId": model_id,
+                    })
+                active_usernames.discard(uname)
+                active_usernames.add(canonical_u)
+                updated_s = {**s_obj, "username": canonical_u}
+                streamer_by_name[canonical_u] = updated_s
+                uname = canonical_u
+
+            # 2. Deduplicate any stale old entry still in config.streamers matching previousUsername or same modelId
+            if prev_u or model_id:
+                stale_candidates: list[str] = []
+                for existing_s in list(self.config.get("streamers") or []):
+                    if not isinstance(existing_s, dict) or not existing_s.get("username"):
+                        continue
+                    ex_plat = str(existing_s.get("platform") or "stripchat").strip().lower()
+                    ex_u = str(existing_s.get("username") or "").strip()
+                    if ex_plat != plat or not ex_u or ex_u.lower() == canonical_u.lower():
+                        continue
+                    ex_mid = str(self._find_meta_ci(ex_u).get("modelId") or "").strip()
+                    if (prev_u and ex_u.lower() == prev_u.lower()) or (model_id and ex_mid and ex_mid == model_id):
+                        stale_candidates.append(ex_u)
+                for stale_u in stale_candidates:
+                    if self._apply_local_rename_and_dedupe(plat, stale_u, canonical_u, model_id=model_id):
+                        active_usernames.discard(stale_u)
+                        active_usernames.add(canonical_u)
+                        rename_events.append({
+                            "platform": plat,
+                            "oldUsername": stale_u,
+                            "newUsername": canonical_u,
+                            "modelId": model_id,
+                        })
+
+            # 3. Persist permanent modelId in meta if newly discovered
+            if model_id:
+                meta_map = self.config.setdefault("meta", {})
+                cur_m = meta_map.get(uname)
+                if not isinstance(cur_m, dict) or str(cur_m.get("modelId") or "") != model_id:
+                    meta_map[uname] = {**(cur_m if isinstance(cur_m, dict) else {}), "modelId": model_id}
+                    meta_dirty = True
+
+            presence["username"] = uname
+            fresh_map[uname] = presence
+
+        if meta_dirty and not rename_events:
+            self._save_local()
+
+        for ev in rename_events:
+            mid_suffix = f" (ID {ev['modelId']})" if ev.get("modelId") else ""
+            print(
+                f"[Smart-Rename] {ev['platform']}: {ev['oldUsername']} -> {ev['newUsername']}{mid_suffix}",
+                flush=True,
+            )
+            if self.emit_cb:
+                try:
+                    await self.emit_cb("streamer_renamed", ev)
+                except Exception:
+                    pass
 
         changes = self._compute_diff(fresh_map, active_usernames)
         if changes and self.emit_cb:

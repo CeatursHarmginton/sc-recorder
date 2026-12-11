@@ -95,6 +95,47 @@ def extract_stripchat_state(html: str) -> dict[str, Any] | None:
         return None
 
 
+_RESERVED_PATH_SEGMENTS = {
+    "",
+    "girls",
+    "couples",
+    "men",
+    "trans",
+    "categories",
+    "tags",
+    "tag",
+    "login",
+    "signup",
+    "register",
+    "api",
+    "about",
+    "support",
+    "privacy",
+    "terms",
+    "dmca",
+    "404",
+    "banned",
+    "geo-blocked",
+    "search",
+}
+
+
+def _extract_redirected_username(final_url: str) -> str:
+    if not final_url:
+        return ""
+    try:
+        path = (urlsplit(final_url).path or "").strip("/")
+    except Exception:
+        return ""
+    if not path or "/" in path:
+        return ""
+    if path.lower() in _RESERVED_PATH_SEGMENTS:
+        return ""
+    if not re.match(r"^[A-Za-z0-9_.-]{2,64}$", path):
+        return ""
+    return path
+
+
 class StreamResolver:
     def __init__(self) -> None:
         self._client = httpx.AsyncClient(
@@ -107,17 +148,60 @@ class StreamResolver:
     async def close(self) -> None:
         await self._client.aclose()
 
-    async def _http_get(self, url: str, headers: dict[str, str] | None = None, *, prefer_curl: bool = False) -> tuple[int, str]:
+    async def _http_get_with_url(
+        self,
+        url: str,
+        headers: dict[str, str] | None = None,
+        *,
+        prefer_curl: bool = False,
+    ) -> tuple[int, str, str]:
         req_headers = {"User-Agent": CHROME_UA, **(headers or {})}
         if prefer_curl and _CurlAsyncSession is not None:
             try:
                 async with _CurlAsyncSession(impersonate="chrome", timeout=9) as sess:
-                    r = await sess.get(url, headers=req_headers)
-                    return int(r.status_code), str(r.text or "")
+                    r = await sess.get(url, headers=req_headers, allow_redirects=True)
+                    return int(r.status_code), str(r.text or ""), str(getattr(r, "url", "") or url)
             except Exception:
                 pass
         resp = await self._client.get(url, headers=req_headers)
-        return int(resp.status_code), str(resp.text or "")
+        return int(resp.status_code), str(resp.text or ""), str(resp.url or url)
+
+    async def _http_get(self, url: str, headers: dict[str, str] | None = None, *, prefer_curl: bool = False) -> tuple[int, str]:
+        status, text, _ = await self._http_get_with_url(url, headers, prefer_curl=prefer_curl)
+        return status, text
+
+    async def fetch_stripchat_model_by_id(self, model_id: str | int) -> dict[str, Any]:
+        """
+        Lightweight ~250-byte JSON lookup by permanent Stripchat numeric model ID.
+        Resolves current username even if old username redirect expired (404) or was taken by another user.
+        """
+        mid = str(model_id or "").strip()
+        if not mid.isdigit():
+            return {"ok": False}
+        for domain in ("https://stripchat.com", "https://vi.stripchat.global"):
+            try:
+                st, text = await self._http_get(
+                    f"{domain}/api/front/models/{mid}",
+                    {"Accept": "application/json"},
+                )
+                if 200 <= st < 300 and text:
+                    data = json.loads(text)
+                    uname = str(data.get("username") or "").strip()
+                    if uname and str(data.get("id") or "") == mid:
+                        return {
+                            "ok": True,
+                            "modelId": mid,
+                            "canonicalUsername": uname,
+                            "isDeleted": bool(data.get("isDeleted")),
+                            "isBlocked": bool(data.get("isBlocked")),
+                            "isOnline": bool(data.get("isOnline")),
+                            "isLive": bool(data.get("isLive")),
+                            "roomStatus": str(data.get("status") or "off"),
+                            "avatarUrl": data.get("avatarUrl") or None,
+                        }
+            except Exception:
+                continue
+        return {"ok": False}
 
     async def _maybe_refresh_pkey(self, script_url: str) -> None:
         global _cached_pkey, _cached_pkey_at
@@ -136,14 +220,22 @@ class StreamResolver:
             except Exception:
                 pass
 
-    async def fetch_stripchat_model_info(self, username: str) -> dict[str, Any]:
-        encoded = quote(str(username).strip(), safe="")
+    async def fetch_stripchat_model_info(
+        self,
+        username: str,
+        *,
+        known_model_id: str = "",
+        _allow_id_fallback: bool = True,
+    ) -> dict[str, Any]:
+        clean_req_user = str(username).strip()
+        clean_known_id = str(known_model_id or "").strip()
+        encoded = quote(clean_req_user, safe="")
         domains = ("https://stripchat.com", "https://vi.stripchat.global")
         last_status = 0
 
         for domain in domains:
             try:
-                status, html = await self._http_get(
+                status, html, final_url = await self._http_get_with_url(
                     f"{domain}/{encoded}",
                     {
                         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -155,6 +247,15 @@ class StreamResolver:
                 if status == 429:
                     return {"ok": False, "rateLimited": True, "httpStatus": 429, "isOnline": False}
                 if status == 404:
+                    if _allow_id_fallback and clean_known_id.isdigit():
+                        by_id = await self.fetch_stripchat_model_by_id(clean_known_id)
+                        new_u = str(by_id.get("canonicalUsername") or "").strip()
+                        if by_id.get("ok") and not by_id.get("isDeleted") and new_u and new_u.lower() != clean_req_user.lower():
+                            return await self.fetch_stripchat_model_info(
+                                new_u,
+                                known_model_id=clean_known_id,
+                                _allow_id_fallback=False,
+                            )
                     return {"ok": True, "rateLimited": False, "httpStatus": 404, "isOnline": False, "isLive": False, "roomStatus": "off", "streamName": None}
                 if 200 <= status < 300:
                     m_mmp = re.search(r"https://mmp\.doppiocdn\.com/player/mmp/[^\"'\s]+/main\.js", html)
@@ -168,6 +269,9 @@ class StreamResolver:
                     is_online = False
                     is_live = False
                     stream_name = None
+                    model_id = ""
+                    canonical_username = ""
+                    previous_username = ""
                     room_status = "off"
                     avatar_url = None
                     cover_url = None
@@ -182,6 +286,37 @@ class StreamResolver:
                         vcb_model = vcb.get("model") or {}
                         vc_model = vc.get("model") or {}
                         bs = vcb.get("broadcastSettings") or {}
+
+                        raw_mid = vcb_model.get("id") or vc_model.get("id")
+                        model_id = str(raw_mid).strip() if raw_mid else ""
+                        canonical_username = str(
+                            vcb_model.get("username")
+                            or vc_model.get("username")
+                            or vcb_model.get("login")
+                            or vc_model.get("login")
+                            or ""
+                        ).strip()
+                        previous_username = str(
+                            vcb_model.get("previousUsername")
+                            or vc_model.get("previousUsername")
+                            or ""
+                        ).strip()
+
+                        # Guard against old username being claimed by a different person when we know original modelId
+                        if (
+                            _allow_id_fallback
+                            and clean_known_id.isdigit()
+                            and model_id
+                            and model_id != clean_known_id
+                        ):
+                            by_id = await self.fetch_stripchat_model_by_id(clean_known_id)
+                            new_u = str(by_id.get("canonicalUsername") or "").strip()
+                            if by_id.get("ok") and not by_id.get("isDeleted") and new_u and new_u.lower() != clean_req_user.lower():
+                                return await self.fetch_stripchat_model_info(
+                                    new_u,
+                                    known_model_id=clean_known_id,
+                                    _allow_id_fallback=False,
+                                )
 
                         room_status = str(vcb_model.get("status") or vc_model.get("status") or "off")
                         is_live = bool(vcb_model.get("isLive") or vc_model.get("isLive"))
@@ -214,6 +349,10 @@ class StreamResolver:
                         m_sn = re.search(r'"streamName":"([^"]+)"', html)
                         if m_sn:
                             stream_name = m_sn.group(1)
+                        if stream_name:
+                            redir_u = _extract_redirected_username(final_url)
+                            if redir_u:
+                                canonical_username = redir_u
 
                     if not avatar_url:
                         m_av = re.search(r'"avatarUrl":"(https?:[^"]+)"', html)
@@ -234,6 +373,9 @@ class StreamResolver:
                         "ok": True,
                         "rateLimited": False,
                         "httpStatus": status,
+                        "modelId": model_id,
+                        "canonicalUsername": canonical_username or clean_req_user,
+                        "previousUsername": previous_username,
                         "isOnline": is_online,
                         "isLive": is_live,
                         "isTicketShow": is_live and room_status in {"ticketShow", "groupShow"},
@@ -437,21 +579,33 @@ class StreamResolver:
         return qualities
 
     async def fetch_chaturbate_info(self, username: str) -> dict[str, Any]:
-        url = f"https://chaturbate.com/api/chatvideocontext/{quote(str(username).strip(), safe='')}/"
+        clean_req_user = str(username).strip()
+        url = f"https://chaturbate.com/api/chatvideocontext/{quote(clean_req_user, safe='')}/"
         try:
-            st, text = await self._http_get(url, {"Accept": "application/json", "Accept-Language": "en-US,en;q=0.9"})
+            st, text, final_url = await self._http_get_with_url(
+                url,
+                {"Accept": "application/json", "Accept-Language": "en-US,en;q=0.9"},
+            )
             if st == 429:
                 return {"ok": False, "rateLimited": True, "httpStatus": 429, "isOnline": False}
             if 200 <= st < 300 and text:
                 data = json.loads(text)
+                canonical_u = str(data.get("broadcaster_username") or "").strip()
+                if not canonical_u and final_url:
+                    m_cb = re.search(r"/api/chatvideocontext/([^/?#]+)/?", final_url, re.IGNORECASE)
+                    if m_cb:
+                        canonical_u = m_cb.group(1).strip()
+                effective_u = canonical_u or clean_req_user
                 room_status = str(data.get("room_status") or "offline")
                 hls_source = str(data.get("hls_source") or "")
                 is_online = room_status == "public" or ("edge" in hls_source and ".m3u8" in hls_source)
-                enc_u = quote(str(username).strip(), safe='')
+                enc_u = quote(effective_u, safe="")
                 return {
                     "ok": True,
                     "rateLimited": False,
                     "httpStatus": st,
+                    "canonicalUsername": effective_u,
+                    "modelId": str(data.get("broadcaster_uid") or ""),
                     "isOnline": is_online,
                     "isLive": is_online or room_status != "offline",
                     "isTicketShow": room_status in {"ticket", "group"},
@@ -515,17 +669,22 @@ class StreamResolver:
         except Exception:
             return []
 
-    async def fetch_presence(self, username: str, platform: str) -> dict[str, Any]:
+    async def fetch_presence(self, username: str, platform: str, *, known_model_id: str = "") -> dict[str, Any]:
         plat = str(platform or "stripchat").strip().lower()
         if plat == "chaturbate":
             info = await self.fetch_chaturbate_info(username)
         else:
-            info = await self.fetch_stripchat_model_info(username)
+            info = await self.fetch_stripchat_model_info(username, known_model_id=known_model_id)
         if not info.get("ok"):
             return {"ok": False, "rateLimited": bool(info.get("rateLimited"))}
+        canonical_u = str(info.get("canonicalUsername") or username).strip() or username
         return {
             "ok": True,
-            "username": username,
+            "username": canonical_u,
+            "requestedUsername": username,
+            "canonicalUsername": canonical_u,
+            "previousUsername": str(info.get("previousUsername") or "").strip(),
+            "modelId": str(info.get("modelId") or "").strip(),
             "platform": plat,
             "isOnline": bool(info.get("isOnline")),
             "isLive": bool(info.get("isLive")),

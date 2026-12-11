@@ -297,7 +297,7 @@ async def test_watcher_respects_sharded_assigned_streamers_and_capacity_alert(tm
 
     checked_users: list[str] = []
 
-    async def fake_presence(uname: str, plat: str) -> dict:
+    async def fake_presence(uname: str, plat: str, **_kw) -> dict:
         checked_users.append(uname)
         return {"ok": True, "username": uname, "platform": plat, "isOnline": True, "isLive": True}
 
@@ -316,4 +316,139 @@ async def test_watcher_respects_sharded_assigned_streamers_and_capacity_alert(tm
     cap_ev = next((d for t, d in emitted if t == "server_capacity_reached"), None)
     assert cap_ev is not None
     assert cap_ev["pendingUsername"] == "AssignedModel"
+
+
+@pytest.mark.asyncio
+async def test_watcher_auto_detects_streamer_rename_dedupes_and_triggers_auto_record(tmp_path: Path) -> None:
+    pool = DriveAccountPool()
+    pool.accounts["acc1"] = DriveAccount(id="acc1", email="t@gmail.com", accessToken="tok", quotaTotal=10**10, quotaFree=10**10)
+    mgr = RecordJobManager(session_manager=SmartSessionManager(base_sessions_dir=tmp_path / "s"), drive_pool=pool)
+
+    started_payloads: list[dict] = []
+
+    def fake_start_record(payload: dict) -> RecordJobState:
+        started_payloads.append(payload)
+        j = RecordJobState(
+            job_id="rec_hala_1",
+            session_id="sess_hala_1",
+            username=payload["username"],
+            platform=payload["platform"],
+            quality_label=payload["qualityLabel"],
+            quality_url=payload["qualityUrl"],
+            status="recording",
+        )
+        mgr.jobs[j.job_id] = j
+        return j
+
+    mgr.start_record = fake_start_record  # type: ignore[method-assign]
+
+    watcher = CloudPresenceWatcher(mgr, config_file=tmp_path / "cloud_config.json")
+    # Simulate old username HaLa_Madrid20 (with Auto-Record & Loved & Meta) + accidental duplicate Hala_ferrari
+    watcher.update_config({
+        "streamers": [
+            {"platform": "stripchat", "username": "HaLa_Madrid20", "loved": True},
+            {"platform": "stripchat", "username": "Hala_ferrari", "loved": False},
+        ],
+        "assignedStreamers": ["HaLa_Madrid20", "Hala_ferrari"],
+        "settings": {
+            "autoDownloadEnabled": True,
+            "autoDownloadStreamers": ["HaLa_Madrid20"],
+            "streamerTargets": {"HaLa_Madrid20": "colab"},
+        },
+        "meta": {
+            "HaLa_Madrid20": {"rating": 5, "note": "Top idol"},
+        },
+    })
+
+    async def fake_presence(uname: str, plat: str, **_kw) -> dict:
+        # Both old URL (via 302 redirect) and new URL resolve to canonical Hala_ferrari (modelId 127962597)
+        return {
+            "ok": True,
+            "username": "Hala_ferrari",
+            "requestedUsername": uname,
+            "canonicalUsername": "Hala_ferrari",
+            "previousUsername": "HaLa_Madrid20",
+            "modelId": "127962597",
+            "platform": plat,
+            "isOnline": True,
+            "isLive": True,
+            "roomStatus": "public",
+            "maxQuality": "1080p",
+            "viewerCount": 320,
+            "checkedAt": 12345,
+        }
+
+    watcher.resolver.fetch_presence = fake_presence  # type: ignore[method-assign]
+    watcher.resolver.resolve_stream_url = AsyncMock(return_value={
+        "online": True,
+        "qualityUrl": "https://cdn/127962597/127962597.m3u8",
+        "qualityLabel": "1080p (nguồn)",
+        "headers": {"Origin": "https://stripchat.com"},
+    })
+
+    emitted: list[tuple[str, dict]] = []
+
+    async def fake_emit(ev: str, data: dict) -> None:
+        emitted.append((ev, data))
+
+    watcher.emit_cb = fake_emit
+    await watcher.tick_once(force_all=True)
+
+    # 1. Streamers list deduplicated to ONE entry ("Hala_ferrari") preserving loved=True
+    assert watcher.config["streamers"] == [
+        {"platform": "stripchat", "username": "Hala_ferrari", "loved": True}
+    ]
+    # 2. Auto-Record list & streamerTargets automatically migrated to Hala_ferrari
+    assert watcher.config["settings"]["autoDownloadStreamers"] == ["Hala_ferrari"]
+    assert watcher.config["settings"]["streamerTargets"] == {"Hala_ferrari": "colab"}
+    # 3. Metadata merged cleanly & old key removed
+    assert "HaLa_Madrid20" not in watcher.config["meta"]
+    assert watcher.config["meta"]["Hala_ferrari"]["modelId"] == "127962597"
+    assert watcher.config["meta"]["Hala_ferrari"]["renamedFrom"] == "HaLa_Madrid20"
+    assert watcher.config["meta"]["Hala_ferrari"]["rating"] == 5
+    # 4. streamer_renamed event emitted to Cloudflare Relay
+    rename_ev = next((d for t, d in emitted if t == "streamer_renamed"), None)
+    assert rename_ev is not None
+    assert rename_ev["oldUsername"] == "HaLa_Madrid20"
+    assert rename_ev["newUsername"] == "Hala_ferrari"
+    assert rename_ev["modelId"] == "127962597"
+    # 5. Auto-Record immediately fired ONCE for Hala_ferrari at best quality!
+    assert len(started_payloads) == 1
+    assert started_payloads[0]["username"] == "Hala_ferrari"
+    assert started_payloads[0]["qualityLabel"] == "1080p (nguồn)"
+
+
+@pytest.mark.asyncio
+async def test_stripchat_resolver_recovers_expired_redirect_404_via_model_id() -> None:
+    from src.resolver import StreamResolver
+
+    resolver = StreamResolver()
+    calls: list[str] = []
+
+    async def fake_http_get_with_url(url: str, headers=None, *, prefer_curl=False):
+        calls.append(url)
+        if url.endswith("/HaLa_Madrid20"):
+            # Old username redirect expired -> 404
+            return 404, "Not Found", url
+        if "/api/front/models/127962597" in url:
+            return 200, '{"id":127962597,"username":"Hala_ferrari","isDeleted":false,"status":"public","isLive":true,"isOnline":true}', url
+        if url.endswith("/Hala_ferrari"):
+            html = (
+                '<script>window.__PRELOADED_STATE__ = '
+                '{"viewCamBase":{"model":{"id":127962597,"username":"Hala_ferrari","previousUsername":"HaLa_Madrid20","status":"public","isLive":true,"streamName":"127962597"},"broadcastSettings":{"height":1080,"fps":60,"isSourcePreset":true,"presets":["1080p"]}},'
+                '"viewCam":{"isCamAvailable":true,"model":{"id":127962597,"username":"Hala_ferrari"}}};</script>'
+            )
+            return 200, html, url
+        return 404, "", url
+
+    resolver._http_get_with_url = fake_http_get_with_url  # type: ignore[method-assign]
+    try:
+        pres = await resolver.fetch_presence("HaLa_Madrid20", "stripchat", known_model_id="127962597")
+        assert pres["ok"] is True
+        assert pres["canonicalUsername"] == "Hala_ferrari"
+        assert pres["modelId"] == "127962597"
+        assert pres["isOnline"] is True
+    finally:
+        await resolver.close()
+
 
