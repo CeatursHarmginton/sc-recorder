@@ -248,6 +248,93 @@ def test_calc_total_bytes_tracks_live_raw_without_double_counting_uploaded_parts
     assert total == 500 + 300 + 250
 
 
+def test_session_resume_and_manifest_upload_never_reset_bytes_done_to_zero(tmp_path: Path, monkeypatch) -> None:
+    from src.recorder import hls_recorder as hr
+
+    assert hr._is_benign_ffmpeg_stderr_noise("[mov,mp4,m4a,3gp,3g2,mj2 @ 0x5871a] Found duplicated MOOV Atom. Skipped it")
+    assert hr._is_benign_ffmpeg_stderr_noise("[out#0/segment @ 0x5628e] Codec AVOption threads has not been used")
+    assert hr._is_benign_ffmpeg_stderr_noise("Last message repeated 15 times")
+    assert not hr._is_benign_ffmpeg_stderr_noise("HTTP error 403 Forbidden")
+
+    sm = SmartSessionManager(base_sessions_dir=tmp_path / "sessions")
+    mgr = hr.RecordJobManager(session_manager=sm)
+    mgr.drive_pool.sync_accounts([
+        {"id": "acc1", "email": "acc1@gmail.com", "priority": 1, "authState": "OK", "quotaTotal": 15 * 1024**3, "quotaFree": 10 * 1024**3, "accessToken": "t1"},
+    ])
+
+    sess, _ = sm.resolve_or_create_session("stripchat", "Eimi_Fukadaa", quality_label="480p (nguồn)")
+    raw_dir = Path(sess.local_dir) / "raw"
+    parts_dir = Path(sess.local_dir) / "parts"
+
+    # Simulate temporary concat file .tmp_* inside parts_dir -> must NOT double-count
+    frag1 = raw_dir / "Eimi_Fukadaa_480p_source_001.mkv"
+    frag1.write_bytes(b"x" * 4000)
+    (parts_dir / ".tmp_Eimi_part001.mkv").write_bytes(b"x" * 4000)
+
+    job1 = hr.RecordJobState(
+        job_id="rec_1",
+        session_id=sess.session_id,
+        username="Eimi_Fukadaa",
+        platform="stripchat",
+        quality_label="480p (nguồn)",
+        quality_url="https://example.com/live.m3u8",
+    )
+    assert mgr._calc_total_bytes(sess, job1, raw_dir=raw_dir) == 4000
+    (parts_dir / ".tmp_Eimi_part001.mkv").unlink()
+
+    observed_during_manifest_sync: list[int] = []
+
+    async def fake_concat(inputs, out_path):
+        out_path.write_bytes(b"".join(p.read_bytes() for p in inputs))
+        return out_path
+
+    async def fake_upload_with_pool(target_sess, local_path, remote_name, target_job=None, **kwargs):
+        if remote_name == "_session_manifest.json":
+            # Mid-manifest upload: FFmpeg monitor loop polls _calc_total_bytes here! Must NEVER be 0!
+            observed_during_manifest_sync.append(mgr._calc_total_bytes(sess, job1, raw_dir=raw_dir))
+            return {"fileId": "fid_manifest", "size": 120, "driveAccountId": "acc1", "driveAccountEmail": "acc1@gmail.com"}
+        return {
+            "fileId": "fid_part1",
+            "size": local_path.stat().st_size,
+            "driveAccountId": "acc1",
+            "driveAccountEmail": "acc1@gmail.com",
+            "driveFolderId": "fld_1",
+        }
+
+    monkeypatch.setattr(hr, "async_concat_media_files", fake_concat)
+    monkeypatch.setattr(mgr, "_upload_file_with_pool", fake_upload_with_pool)
+
+    asyncio.run(
+        mgr._build_and_upload_group(
+            sess,
+            [PendingFragment(path=frag1, duration=125.0, size=4000, signature="h264:854x480")],
+            job1,
+        )
+    )
+    assert observed_during_manifest_sync == [4000]
+    assert job1.bytes_done == 4000
+
+    # Now simulate session entering grace_period and resuming with a new job -> must start at 4000, NEVER 0!
+    sess.status = "grace_period"
+    sm.save_session(sess)
+    monkeypatch.setattr(mgr, "_run_record_job", AsyncMock())
+
+    async def _start_resumed():
+        j = mgr.start_record({
+            "username": "Eimi_Fukadaa",
+            "platform": "stripchat",
+            "qualityLabel": "480p (nguồn)",
+            "qualityUrl": "https://example.com/live2.m3u8",
+        })
+        await mgr._tasks[j.job_id]
+        return j
+
+    resumed_job = asyncio.run(_start_resumed())
+    assert resumed_job.session_id == sess.session_id
+    assert resumed_job.uploaded_bytes == 4000
+    assert resumed_job.bytes_done == 4000
+
+
 def test_phase2_drive_merge_downloads_remuxes_mp4_uploads_and_deletes_sources(tmp_path: Path, monkeypatch) -> None:
     from src.recorder import hls_recorder as hr
 

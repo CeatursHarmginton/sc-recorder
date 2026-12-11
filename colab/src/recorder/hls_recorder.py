@@ -30,6 +30,44 @@ from ..providers.drive_uploader import (
 from ..session_manager import SmartSessionManager, StreamSession, safe_name, sanitize_quality_for_filename
 
 
+_FFMPEG_HLS_CAPS_CACHE: list[str] | None = None
+
+
+def _get_ffmpeg_hls_extra_args() -> list[str]:
+    """Detect supported HLS demuxer resilience flags once per process (compatible with FFmpeg 4.x - 7.x)."""
+    global _FFMPEG_HLS_CAPS_CACHE
+    if _FFMPEG_HLS_CAPS_CACHE is not None:
+        return list(_FFMPEG_HLS_CAPS_CACHE)
+    extra: list[str] = []
+    if shutil.which("ffmpeg"):
+        try:
+            out = subprocess.check_output(
+                ["ffmpeg", "-hide_banner", "-h", "demuxer=hls"],
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=5,
+            )
+            if "seg_max_retry" in out:
+                extra.extend(["-seg_max_retry", "5"])
+            if "m3u8_hold_counters" in out:
+                extra.extend(["-m3u8_hold_counters", "1000"])
+            if "http_seekable" in out:
+                extra.extend(["-http_seekable", "0"])
+        except Exception:
+            pass
+    _FFMPEG_HLS_CAPS_CACHE = extra
+    return list(extra)
+
+
+def _is_benign_ffmpeg_stderr_noise(line: str) -> bool:
+    low = line.lower()
+    return (
+        "found duplicated moov atom" in low
+        or "codec avoption threads" in low
+        or low.startswith("last message repeated ")
+    )
+
+
 @dataclass
 class RecordJobState:
     job_id: str
@@ -317,6 +355,7 @@ class RecordJobManager:
                 gap_minutes=gap_minutes,
             )
 
+        initial_uploaded = sum(int(u.get("size") or 0) for u in session.uploaded_parts if isinstance(u, dict))
         job_id = str(payload.get("jobId") or f"rec_{uuid.uuid4().hex[:10]}")
         job = RecordJobState(
             job_id=job_id,
@@ -329,7 +368,9 @@ class RecordJobManager:
             options=options,
             status="queued",
             step="initializing",
+            uploaded_bytes=initial_uploaded,
         )
+        job.bytes_done = self._calc_total_bytes(session, job)
         if handed_in:
             job.log(f"[Zero-Downtime Handoff] Tiếp nhận luồng từ server cũ -> ghi nối tiếp vào folder {session.folder_name} (part #{session.next_part_index})")
         elif resumed:
@@ -847,10 +888,15 @@ class RecordJobManager:
             job.current_file = filename
             if len(group) > 1:
                 job.log(f"[Smart Merge] Đang ghép {len(group)} mảnh nhỏ -> {filename}...")
-        async with self._concat_sem:
-            await async_concat_media_files([g.path for g in group], part_path)
+        tmp_part_path = part_path.with_name(f".tmp_{filename}")
+        try:
+            async with self._concat_sem:
+                await async_concat_media_files([g.path for g in group], tmp_part_path)
+            tmp_part_path.replace(part_path)
+        finally:
+            tmp_part_path.unlink(missing_ok=True)
 
-        # Clean raw files now that part_path is created
+        # Clean raw files immediately after atomic move to part_path so _calc_total_bytes never double-counts or drops to 0
         for g in group:
             g.path.unlink(missing_ok=True)
 
@@ -869,17 +915,24 @@ class RecordJobManager:
         )
 
         if job:
+            job.bytes_done = max(job.bytes_done, self._calc_total_bytes(sess, job, raw_dir=Path(sess.local_dir) / "raw"))
             job.log(f"[Drive Upload] Đang tải lên {filename} ({size / (1024*1024):.1f} MB)...")
             await self._emit("progress", job)
 
         async with self._upload_sem:
             up_res = await self._upload_file_with_pool(sess, part_path, filename, job)
-        self.session_manager.record_part_uploaded(sess.session_id, {**up_res, "fileName": filename, "index": idx})
+        part_record = {**up_res, "fileName": filename, "index": idx, "size": int(up_res.get("size") or size)}
+        self.session_manager.record_part_uploaded(sess.session_id, part_record)
+
+        if job:
+            sess_uploaded_sum = sum(int(u.get("size") or 0) for u in sess.uploaded_parts if isinstance(u, dict))
+            job.uploaded_bytes = max(job.uploaded_bytes + size, sess_uploaded_sum)
+            job.bytes_done = max(job.bytes_done, self._calc_total_bytes(sess, job, raw_dir=Path(sess.local_dir) / "raw"))
+
         await self._sync_manifest_to_drive(sess, job)
 
         if job:
-            job.uploaded_bytes += size
-            job.bytes_done = self._calc_total_bytes(sess, job, raw_dir=Path(sess.local_dir) / "raw")
+            job.bytes_done = max(job.bytes_done, self._calc_total_bytes(sess, job, raw_dir=Path(sess.local_dir) / "raw"))
             job.log(f"[Drive] Đã tải lên {filename} -> {up_res.get('driveAccountEmail') or up_res.get('driveAccountId')}")
             await self._emit("progress", job)
 
@@ -895,13 +948,33 @@ class RecordJobManager:
 
     @staticmethod
     def _calc_total_bytes(sess: StreamSession, job: RecordJobState, *, raw_dir: Path | None = None) -> int:
-        uploaded_names = {u.get("fileName") for u in sess.uploaded_parts if u.get("fileName")}
+        uploaded_names: set[str] = set()
+        sess_uploaded_bytes = 0
+        for u in sess.uploaded_parts:
+            if not isinstance(u, dict):
+                continue
+            uname = str(u.get("fileName") or "").strip()
+            if uname:
+                uploaded_names.add(uname)
+            sess_uploaded_bytes += max(0, int(u.get("size") or 0))
+
+        # Fallback size lookup from sess.parts if an uploaded_parts entry lacked explicit "size"
+        if uploaded_names and sess_uploaded_bytes == 0 and sess.parts:
+            part_sizes = {
+                str(p.get("fileName") or "").strip(): max(0, int(p.get("size") or 0))
+                for p in sess.parts
+                if isinstance(p, dict) and p.get("fileName")
+            }
+            sess_uploaded_bytes = sum(part_sizes.get(n, 0) for n in uploaded_names)
+
+        effective_uploaded_bytes = max(int(job.uploaded_bytes or 0), sess_uploaded_bytes)
+
         local_raw = 0
         r_dir = raw_dir or (Path(sess.local_dir) / "raw")
         if r_dir.is_dir():
             for f in r_dir.glob("*.mkv"):
                 try:
-                    if f.is_file():
+                    if f.is_file() and not f.name.startswith(".tmp_"):
                         local_raw += f.stat().st_size
                 except OSError:
                     pass
@@ -910,11 +983,11 @@ class RecordJobManager:
         if parts_dir.is_dir():
             for f in parts_dir.iterdir():
                 try:
-                    if f.is_file() and f.name not in uploaded_names:
+                    if f.is_file() and not f.name.startswith(".tmp_") and f.name not in uploaded_names:
                         local_pending_parts += f.stat().st_size
                 except OSError:
                     pass
-        return job.uploaded_bytes + local_raw + local_pending_parts
+        return effective_uploaded_bytes + local_raw + local_pending_parts
 
     async def _run_record_job(self, job: RecordJobState) -> None:
         sess = self.session_manager.get(job.session_id)
@@ -978,6 +1051,7 @@ class RecordJobManager:
                 ua = job.headers.get("User-Agent") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
                 hdr_lines = "".join(f"{k}: {v}\r\n" for k, v in job.headers.items() if k.lower() != "user-agent")
 
+                hls_extra_args = _get_ffmpeg_hls_extra_args()
                 cmd = [
                     "ffmpeg",
                     "-y",
@@ -988,17 +1062,16 @@ class RecordJobManager:
                     ua,
                     *(["-headers", hdr_lines] if hdr_lines else []),
                     "-reconnect", "1",
-                    "-reconnect_at_eof", "1",
                     "-reconnect_on_network_error", "1",
-                    "-reconnect_on_http_error", "4xx,5xx",
+                    "-reconnect_on_http_error", "5xx",
                     "-reconnect_streamed", "1",
                     "-reconnect_delay_max", "5",
-                    "-http_persistent", "0",
+                    "-http_persistent", "1",
                     "-rw_timeout", "25000000",
-                    "-live_start_index", "-2",
-                    "-fflags", "+discardcorrupt",
+                    *hls_extra_args,
+                    "-live_start_index", "-9999",
+                    "-fflags", "+genpts+discardcorrupt",
                     "-i", job.quality_url,
-                    "-threads", "1",
                     "-codec", "copy",
                     "-flush_packets", "1",
                     "-f", "segment",
@@ -1029,7 +1102,7 @@ class RecordJobManager:
                     try:
                         for raw_line in proc.stderr:
                             line = raw_line.strip()
-                            if not line:
+                            if not line or _is_benign_ffmpeg_stderr_noise(line):
                                 continue
                             stderr_recent.append(line)
                             if len(stderr_recent) > 30:
@@ -1040,6 +1113,8 @@ class RecordJobManager:
                 stderr_task = asyncio.create_task(asyncio.to_thread(_drain_stderr))
 
                 proc_started_at = time.monotonic()
+                run_start_bytes = self._calc_total_bytes(sess, job, raw_dir=raw_dir)
+                job.bytes_done = max(job.bytes_done, run_start_bytes)
                 last_emit = 0.0
                 last_log_count = len(job.logs)
                 prev_bytes = job.bytes_done
@@ -1109,7 +1184,7 @@ class RecordJobManager:
                         active_raw = raw_files[-1] if raw_files else None
                         if active_raw and active_raw.is_file():
                             job.current_file = active_raw.name
-                        total_bytes = self._calc_total_bytes(sess, job, raw_dir=raw_dir)
+                        total_bytes = max(job.bytes_done, self._calc_total_bytes(sess, job, raw_dir=raw_dir))
                         dt = now_m - prev_ts
                         if dt >= 0.5 and total_bytes >= prev_bytes:
                             job.speed = round((total_bytes - prev_bytes) / dt, 1)
@@ -1126,6 +1201,11 @@ class RecordJobManager:
                 except Exception:
                     pass
                 stderr_tail = " | ".join(stderr_recent[-5:])[-400:]
+
+                # Snapshot cumulative bytes BEFORE pushing remaining raw files into background merge/upload worker
+                post_run_bytes = self._calc_total_bytes(sess, job, raw_dir=raw_dir)
+                job.bytes_done = max(job.bytes_done, post_run_bytes)
+                run_produced_bytes = max(0, post_run_bytes - run_start_bytes)
 
                 # Process any remaining closed raw files from this run
                 for remaining in sorted(raw_dir.glob("*.mkv"), key=lambda p: p.stat().st_mtime):
@@ -1150,9 +1230,10 @@ class RecordJobManager:
                 if job.stop_requested:
                     break
 
-                # Unexpected exit -> reset consecutive retry budget if stream ran cleanly >= 25s
+                # Unexpected exit -> reset consecutive retry budget if stream ran cleanly >= 25s OR captured real video data
                 run_duration = time.monotonic() - proc_started_at
-                if run_duration >= 25.0:
+                healthy_burst = run_duration >= 25.0 or run_produced_bytes >= 128 * 1024
+                if healthy_burst:
                     reconnect_attempts = 0
                 reconnect_attempts += 1
                 if reconnect_attempts > max_reconnects:
@@ -1160,9 +1241,10 @@ class RecordJobManager:
                     break
 
                 err_hint = f", {stderr_tail}" if stderr_tail else ""
+                job.speed = 0.0
                 job.log(f"FFmpeg ngắt kết nối (code {rc}, {int(run_duration)}s{err_hint}). Lấy URL mới & reconnect ({reconnect_attempts}/{max_reconnects})...")
                 await self._emit("progress", job)
-                await asyncio.sleep(1.5 if run_duration >= 25.0 else min(5 * reconnect_attempts, 20))
+                await asyncio.sleep(1.5 if healthy_burst else min(4 * reconnect_attempts, 15))
                 fresh = await self._resolve_fresh_stream(job)
                 if fresh and fresh.get("online") is False:
                     stream_went_offline = True
