@@ -56,6 +56,8 @@ def test_extract_stripchat_state_and_quality_matching() -> None:
     ]
     assert find_matching_quality(qualities, "720p60")["url"] == "https://cdn/720p60.m3u8"
     assert find_matching_quality(qualities, "source")["url"] == "https://cdn/1080.m3u8"
+    assert find_matching_quality(qualities, "best")["url"] == "https://cdn/1080.m3u8"
+    assert find_matching_quality(qualities, "best")["label"] == "1080p (nguồn)"
 
 
 @pytest.mark.asyncio
@@ -86,12 +88,14 @@ async def test_cloud_presence_watcher_delta_diff_and_auto_record(tmp_path: Path)
     mgr.start_record = fake_start_record  # type: ignore[method-assign]
 
     watcher = CloudPresenceWatcher(mgr, config_file=tmp_path / "cloud_config.json")
+    # Even if last_qualities had 480p and settings had "last", Colab watcher MUST always resolve "best"
+    watcher._last_qualities["MaiLiiil"] = "480p"
     watcher.update_config({
         "streamers": [{"platform": "stripchat", "username": "MaiLiiil", "loved": True}],
         "settings": {
             "autoDownloadEnabled": True,
             "autoDownloadStreamers": ["MaiLiiil"],
-            "autoDownloadQualitySettings": {"MaiLiiil": "best"},
+            "autoDownloadQualitySettings": {"MaiLiiil": "last"},
             "recordingTarget": "colab",
         },
     })
@@ -120,6 +124,7 @@ async def test_cloud_presence_watcher_delta_diff_and_auto_record(tmp_path: Path)
     assert len(started_payloads) == 1
     assert started_payloads[0]["username"] == "MaiLiiil"
     assert started_payloads[0]["qualityUrl"] == "https://cdn/live.m3u8"
+    watcher.resolver.resolve_stream_url.assert_awaited_with("MaiLiiil", "stripchat", "best")
 
     # Second tick with only viewerCount change & no active viewers -> empty diff
     diff2 = await watcher.tick_once(force_all=True)

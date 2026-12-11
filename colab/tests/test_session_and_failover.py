@@ -235,6 +235,105 @@ def test_phase2_drive_merge_downloads_remuxes_mp4_uploads_and_deletes_sources(tm
     job = asyncio.run(run_test())
     assert job.status == "completed"
     assert downloaded_calls == [("acc1", "fid-1"), ("acc1", "fid-2")]
-    assert any(c[0] == "acc2" and c[2].endswith("_FULL.mp4") for c in uploaded_calls)
+    # Uploaded to parent directory 'CtbCap_Recordings/Eimi_Fukadaa' (where the original part folder sits)
+    assert any(c[0] == "acc2" and c[1] == "CtbCap_Recordings/Eimi_Fukadaa" and c[2].endswith("_FULL.mp4") for c in uploaded_calls)
     assert deleted_calls == [("acc1", "fid-1"), ("acc1", "fid-2")]
     assert job.extra_view["mergedFullFile"]["name"].endswith("_FULL.mp4")
+    assert job.extra_view["driveRelativeDir"] == "CtbCap_Recordings/Eimi_Fukadaa"
+
+
+def test_multi_account_discovery_uploads_merged_to_parent_and_deletes_part_folders(tmp_path: Path, monkeypatch) -> None:
+    from src.recorder import hls_recorder as hr
+
+    mgr = hr.RecordJobManager(session_manager=SmartSessionManager(base_sessions_dir=tmp_path / "sessions"))
+    mgr.drive_pool.sync_accounts([
+        {"id": "acc1", "email": "acc1@gmail.com", "priority": 1, "authState": "OK", "quotaTotal": 15 * 1024**3, "quotaFree": 10 * 1024**3, "accessToken": "t1"},
+        {"id": "acc2", "email": "acc2@gmail.com", "priority": 2, "authState": "OK", "quotaTotal": 15 * 1024**3, "quotaFree": 10 * 1024**3, "accessToken": "t2"},
+    ])
+
+    part_rel_dir = "CtbCap_Recordings/Eimi_Fukadaa/2026-12-11_10-50_Stripchat_abc123"
+
+    async def fake_find_folder(acc, rel_dir, root_id="root"):
+        if rel_dir == part_rel_dir:
+            return "fld_parts_acc1" if acc.id == "acc1" else "fld_parts_acc2"
+        return None
+
+    async def fake_list_in_folder(acc, folder_id):
+        if acc.id == "acc1" and folder_id == "fld_parts_acc1":
+            return [
+                {"id": "fid_1", "name": "Eimi_1080p_part001.mkv", "size": 1000, "mimeType": "video/x-matroska"},
+                {"id": "fid_2", "name": "Eimi_1080p_part002.mkv", "size": 1200, "mimeType": "video/x-matroska"},
+                {"id": "fid_m1", "name": "_session_manifest.json", "size": 300, "mimeType": "application/json"},
+            ]
+        if acc.id == "acc2" and folder_id == "fld_parts_acc2":
+            # Part 003 spilled over onto Account 2 and wasn't even passed in initial payload!
+            return [
+                {"id": "fid_3", "name": "Eimi_1080p_part003.mkv", "size": 1500, "mimeType": "video/x-matroska"},
+            ]
+        return []
+
+    downloaded = []
+    uploaded = []
+    deleted_items = []
+
+    async def fake_download(acc, fid, dest, *, progress_cb=None):
+        downloaded.append((acc.id, fid))
+        dest.write_bytes(b"video-segment")
+        return dest
+
+    async def fake_concat_mp4(inputs, out_path):
+        assert len(inputs) == 3
+        out_path.write_bytes(b"merged-3-parts-mp4")
+        return out_path
+
+    async def fake_upload(acc, local_path, rel_dir, *, remote_name=None, replace_existing=False, progress_cb=None):
+        name = remote_name or local_path.name
+        uploaded.append((acc.id, rel_dir, name))
+        return {
+            "fileId": f"drv_{name}",
+            "name": name,
+            "size": local_path.stat().st_size,
+            "driveFolderId": "fld_parent_model",
+            "webViewLink": "https://drive.google.com/drive/folders/fld_parent_model",
+            "driveAccountId": acc.id,
+            "driveAccountEmail": acc.email,
+        }
+
+    async def fake_delete(acc, fid):
+        deleted_items.append((acc.id, fid))
+        return True
+
+    monkeypatch.setattr(mgr.drive_uploader, "find_existing_folder_path", fake_find_folder)
+    monkeypatch.setattr(mgr.drive_uploader, "list_files_in_folder", fake_list_in_folder)
+    monkeypatch.setattr(mgr.drive_uploader, "download_file", fake_download)
+    monkeypatch.setattr(hr, "async_concat_to_mp4", fake_concat_mp4)
+    monkeypatch.setattr(mgr.drive_uploader, "upload_file", fake_upload)
+    monkeypatch.setattr(mgr.drive_uploader, "delete_file", fake_delete)
+
+    async def run_merge():
+        # Pass only part 1 in payload; discovery must auto-find part 2 on acc1 and part 3 on acc2!
+        job = mgr.start_drive_merge({
+            "sessionId": "Eimi_multi_acc",
+            "username": "Eimi_Fukadaa",
+            "platform": "stripchat",
+            "folderName": "2026-12-11_10-50_Stripchat_abc123",
+            "driveRelativeDir": part_rel_dir,
+            "qualityLabel": "1080p",
+            "deleteSourceParts": True,
+            "parts": [{"index": 1, "fileName": "Eimi_1080p_part001.mkv", "fileId": "fid_1", "size": 1000, "driveAccountId": "acc1"}],
+        })
+        await mgr._tasks[job.job_id]
+        return job
+
+    job = asyncio.run(run_merge())
+    assert job.status == "completed"
+    # All 3 parts discovered & downloaded in strict order across acc1 and acc2
+    assert downloaded == [("acc1", "fid_1"), ("acc1", "fid_2"), ("acc2", "fid_3")]
+    # Full MP4 uploaded ONCE to parent directory ("CtbCap_Recordings/Eimi_Fukadaa") on primary account acc1, with NO _session_manifest.json recreation!
+    assert len(uploaded) == 1
+    assert uploaded[0][0] == "acc1"
+    assert uploaded[0][1] == "CtbCap_Recordings/Eimi_Fukadaa"
+    assert uploaded[0][2].endswith("_FULL.mp4")
+    # Both part folders across acc1 and acc2 deleted completely!
+    assert ("acc1", "fld_parts_acc1") in deleted_items
+    assert ("acc2", "fld_parts_acc2") in deleted_items

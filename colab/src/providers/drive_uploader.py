@@ -5,6 +5,7 @@ import base64
 import hashlib
 import json
 import mimetypes
+import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -787,6 +788,360 @@ class DriveUploader:
         except Exception:
             return False
 
+    def invalidate_folder_cache(self, folder_id: str = "") -> None:
+        if not folder_id:
+            self._folder_cache.clear()
+            return
+        stale = [k for k, v in self._folder_cache.items() if v == folder_id]
+        for k in stale:
+            self._folder_cache.pop(k, None)
+
+    async def find_existing_folder_path(self, acc: DriveAccount, relative_dir: str, root_id: str = "root") -> str | None:
+        """Read-only folder path lookup without creating missing folders."""
+        parts = [p for p in str(relative_dir or "").replace("\\", "/").strip("/").split("/") if p and p not in {".", ".."}]
+        if not parts:
+            return None
+        current = root_id or "root"
+        for part in parts:
+            if acc.authMode == "web_session":
+                key = self._web_key(acc)
+                q = f"'{_q_escape(current)}' in parents and title='{_q_escape(part)}' and mimeType='{FOLDER_MIME}' and trashed = false"
+                resp = await self._client.get(
+                    f"{DRIVE_WEB_FILES_API}/files",
+                    params={"supportsTeamDrives": "true", "includeTeamDriveItems": "true", "q": q, "fields": "items(id,title)", "key": key},
+                    headers=self._web_headers(acc),
+                )
+                if resp.status_code >= 400:
+                    return None
+                body = json.loads(resp.text.lstrip(")]}'\n") or "{}")
+                hit = next(iter(body.get("items") or []), None)
+                if not hit or not hit.get("id"):
+                    return None
+                current = str(hit["id"])
+            else:
+                q = f"'{_q_escape(current)}' in parents and name='{_q_escape(part)}' and mimeType='{FOLDER_MIME}' and trashed=false"
+                try:
+                    resp = await self._oauth_request(
+                        acc,
+                        "GET",
+                        f"{DRIVE_API}/files",
+                        params={"q": q, "fields": "files(id,name)", "supportsAllDrives": "true", "includeItemsFromAllDrives": "true", "pageSize": "5"},
+                    )
+                except Exception:
+                    return None
+                hit = next(iter(resp.json().get("files") or []), None)
+                if not hit or not hit.get("id"):
+                    return None
+                current = str(hit["id"])
+        return current
+
+    async def find_folder_by_name(self, acc: DriveAccount, folder_name: str) -> list[dict[str, Any]]:
+        clean_name = str(folder_name or "").strip()
+        if not clean_name:
+            return []
+        try:
+            if acc.authMode == "web_session":
+                key = self._web_key(acc)
+                q = f"title='{_q_escape(clean_name)}' and mimeType='{FOLDER_MIME}' and trashed = false"
+                resp = await self._client.get(
+                    f"{DRIVE_WEB_FILES_API}/files",
+                    params={"supportsTeamDrives": "true", "includeTeamDriveItems": "true", "q": q, "fields": "items(id,title,parents)", "key": key},
+                    headers=self._web_headers(acc),
+                )
+                if resp.status_code >= 400:
+                    return []
+                body = json.loads(resp.text.lstrip(")]}'\n") or "{}")
+                return [
+                    {
+                        "id": str(it["id"]),
+                        "name": str(it.get("title") or clean_name),
+                        "parents": [str(p.get("id") or "") for p in (it.get("parents") or []) if p.get("id")],
+                    }
+                    for it in (body.get("items") or [])
+                    if it.get("id")
+                ]
+            q = f"name='{_q_escape(clean_name)}' and mimeType='{FOLDER_MIME}' and trashed=false"
+            resp = await self._oauth_request(
+                acc,
+                "GET",
+                f"{DRIVE_API}/files",
+                params={"q": q, "fields": "files(id,name,parents)", "supportsAllDrives": "true", "includeItemsFromAllDrives": "true", "pageSize": "10"},
+            )
+            return list(resp.json().get("files") or [])
+        except Exception:
+            return []
+
+    async def list_files_in_folder(self, acc: DriveAccount, folder_id: str) -> list[dict[str, Any]]:
+        if not folder_id:
+            return []
+        try:
+            if acc.authMode == "web_session":
+                key = self._web_key(acc)
+                q = f"'{_q_escape(folder_id)}' in parents and trashed = false"
+                resp = await self._client.get(
+                    f"{DRIVE_WEB_FILES_API}/files",
+                    params={"supportsTeamDrives": "true", "includeTeamDriveItems": "true", "q": q, "fields": "items(id,title,fileSize,mimeType)", "key": key},
+                    headers=self._web_headers(acc),
+                )
+                if resp.status_code >= 400:
+                    return []
+                body = json.loads(resp.text.lstrip(")]}'\n") or "{}")
+                return [
+                    {
+                        "id": str(it["id"]),
+                        "name": str(it.get("title") or ""),
+                        "size": int(it.get("fileSize") or 0),
+                        "mimeType": str(it.get("mimeType") or ""),
+                    }
+                    for it in (body.get("items") or [])
+                    if it.get("id")
+                ]
+            q = f"'{_q_escape(folder_id)}' in parents and trashed=false"
+            resp = await self._oauth_request(
+                acc,
+                "GET",
+                f"{DRIVE_API}/files",
+                params={"q": q, "fields": "files(id,name,size,mimeType)", "supportsAllDrives": "true", "includeItemsFromAllDrives": "true", "pageSize": "500"},
+            )
+            return [
+                {
+                    "id": str(f["id"]),
+                    "name": str(f.get("name") or ""),
+                    "size": int(f.get("size") or 0),
+                    "mimeType": str(f.get("mimeType") or ""),
+                }
+                for f in (resp.json().get("files") or [])
+                if f.get("id")
+            ]
+        except Exception:
+            return []
+
+    async def find_file_across_accounts(
+        self,
+        pool: DriveAccountPool,
+        file_name: str,
+        *,
+        preferred_account_id: str = "",
+    ) -> tuple[DriveAccount, dict[str, Any]] | None:
+        clean_name = str(file_name or "").strip()
+        if not clean_name:
+            return None
+        accounts = [a for a in pool.accounts.values() if a.status != "RELOGIN_REQUIRED"]
+        if preferred_account_id and preferred_account_id in pool.accounts:
+            pref = pool.accounts[preferred_account_id]
+            accounts = [pref] + [a for a in accounts if a.id != preferred_account_id]
+
+        for acc in accounts:
+            try:
+                if acc.authMode == "web_session":
+                    key = self._web_key(acc)
+                    q = f"title='{_q_escape(clean_name)}' and trashed = false"
+                    resp = await self._client.get(
+                        f"{DRIVE_WEB_FILES_API}/files",
+                        params={"supportsTeamDrives": "true", "includeTeamDriveItems": "true", "q": q, "fields": "items(id,title,fileSize,parents)", "key": key},
+                        headers=self._web_headers(acc),
+                    )
+                    if resp.status_code >= 400:
+                        continue
+                    body = json.loads(resp.text.lstrip(")]}'\n") or "{}")
+                    hit = next(iter(body.get("items") or []), None)
+                    if hit and hit.get("id"):
+                        parents = [str(p.get("id") or "") for p in (hit.get("parents") or []) if p.get("id")]
+                        return acc, {
+                            "id": str(hit["id"]),
+                            "name": str(hit.get("title") or clean_name),
+                            "size": int(hit.get("fileSize") or 0),
+                            "driveFolderId": parents[0] if parents else "",
+                        }
+                else:
+                    q = f"name='{_q_escape(clean_name)}' and trashed=false"
+                    resp = await self._oauth_request(
+                        acc,
+                        "GET",
+                        f"{DRIVE_API}/files",
+                        params={"q": q, "fields": "files(id,name,size,parents)", "supportsAllDrives": "true", "includeItemsFromAllDrives": "true", "pageSize": "5"},
+                    )
+                    hit = next(iter(resp.json().get("files") or []), None)
+                    if hit and hit.get("id"):
+                        parents = list(hit.get("parents") or [])
+                        return acc, {
+                            "id": str(hit["id"]),
+                            "name": str(hit.get("name") or clean_name),
+                            "size": int(hit.get("size") or 0),
+                            "driveFolderId": str(parents[0]) if parents else "",
+                        }
+            except Exception:
+                continue
+        return None
+
+    async def delete_folder_tree(self, acc: DriveAccount, folder_id: str) -> bool:
+        """Delete a session part folder (and all its child part/manifest files) on Google Drive."""
+        if not folder_id:
+            return False
+        if await self.delete_file(acc, folder_id):
+            self.invalidate_folder_cache(folder_id)
+            return True
+        # Fallback: delete children individually, then delete the folder
+        children = await self.list_files_in_folder(acc, folder_id)
+        for ch in children:
+            cid = str(ch.get("id") or "")
+            if cid:
+                await self.delete_file(acc, cid)
+        ok = await self.delete_file(acc, folder_id)
+        if ok:
+            self.invalidate_folder_cache(folder_id)
+        return ok
+
+    @staticmethod
+    def _extract_part_index(file_name: str, fallback_idx: int = 0) -> int:
+        m = re.search(r"_part(\d+)", str(file_name or ""), re.IGNORECASE)
+        if m:
+            return int(m.group(1))
+        return int(fallback_idx or 0)
+
+    @staticmethod
+    def parent_relative_dir(drive_relative_dir: str, root_folder: str = "CtbCap_Recordings", username: str = "") -> str:
+        clean = str(drive_relative_dir or "").replace("\\", "/").strip("/")
+        segments = [s for s in clean.split("/") if s and s not in {".", ".."}]
+        if len(segments) >= 2:
+            return "/".join(segments[:-1])
+        if username:
+            return f"{root_folder}/{username}"
+        return clean or root_folder
+
+    async def discover_session_parts_across_accounts(
+        self,
+        pool: DriveAccountPool,
+        *,
+        drive_relative_dir: str = "",
+        folder_name: str = "",
+        username: str = "",
+        known_parts: list[dict[str, Any]] | None = None,
+        known_folders_by_account: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """
+        Scan ALL accounts in DriveAccountPool (including QUOTA_FULL accounts) to:
+        1. Find all video part files belonging to this session across every account.
+        2. Collect every (DriveAccount, part_folder_id) so the part folders can be completely deleted after merge.
+        3. Identify the primary Drive account & parent directory ('chỗ có folder part gốc') where the merged video belongs.
+        """
+        clean_rel = str(drive_relative_dir or "").replace("\\", "/").strip("/")
+        derived_folder_name = str(folder_name or (clean_rel.rsplit("/", 1)[-1] if "/" in clean_rel else clean_rel)).strip()
+        parent_rel = self.parent_relative_dir(clean_rel, username=username)
+
+        part_folders_map: dict[tuple[str, str], tuple[DriveAccount, str]] = {}
+        parts_by_key: dict[str, dict[str, Any]] = {}
+
+        # Seed known folder IDs first
+        for aid, fid in (known_folders_by_account or {}).items():
+            acc_obj = pool.accounts.get(str(aid))
+            if acc_obj and fid:
+                part_folders_map[(acc_obj.id, str(fid))] = (acc_obj, str(fid))
+
+        # Seed known parts from manifest / caller
+        for idx_pos, kp in enumerate(known_parts or [], start=1):
+            if not isinstance(kp, dict):
+                continue
+            fname = str(kp.get("fileName") or kp.get("name") or "").strip()
+            fid = str(kp.get("fileId") or "").strip()
+            p_idx = self._extract_part_index(fname, int(kp.get("index") or idx_pos))
+            aid = str(kp.get("driveAccountId") or "").strip()
+            dfid = str(kp.get("driveFolderId") or "").strip()
+            if aid and dfid and aid in pool.accounts:
+                part_folders_map[(aid, dfid)] = (pool.accounts[aid], dfid)
+            key = fname.lower() if fname else f"id:{fid or idx_pos}"
+            parts_by_key[key] = {
+                "index": p_idx,
+                "fileName": fname or f"part{p_idx:03d}.mkv",
+                "fileId": fid,
+                "size": int(kp.get("size") or 0),
+                "driveFolderId": dfid,
+                "driveAccountId": aid,
+                "driveAccountEmail": str(kp.get("driveAccountEmail") or (pool.accounts[aid].email if aid in pool.accounts else "")),
+            }
+
+        # Live-scan every Drive account in the pool for this session's part folder
+        video_ext_re = re.compile(r"\.(mkv|mp4|ts|flv|webm)$", re.IGNORECASE)
+        eligible_accounts = [a for a in pool.accounts.values() if a.status != "RELOGIN_REQUIRED"]
+        for acc in eligible_accounts:
+            candidate_folder_ids: list[str] = [
+                fid for (a_id, fid) in list(part_folders_map.keys()) if a_id == acc.id
+            ]
+            if clean_rel:
+                found_fid = await self.find_existing_folder_path(acc, clean_rel)
+                if found_fid and found_fid not in candidate_folder_ids:
+                    candidate_folder_ids.append(found_fid)
+            elif derived_folder_name:
+                matches = await self.find_folder_by_name(acc, derived_folder_name)
+                for m_it in matches:
+                    mfid = str(m_it.get("id") or "")
+                    if mfid and mfid not in candidate_folder_ids:
+                        candidate_folder_ids.append(mfid)
+
+            for fid in candidate_folder_ids:
+                part_folders_map[(acc.id, fid)] = (acc, fid)
+                files = await self.list_files_in_folder(acc, fid)
+                for f in files:
+                    fname = str(f.get("name") or "").strip()
+                    if not fname or fname.startswith("_") or not video_ext_re.search(fname):
+                        continue
+                    if re.search(r"_FULL\.(mp4|mkv)$", fname, re.IGNORECASE):
+                        continue
+                    p_idx = self._extract_part_index(fname, 0)
+                    key = fname.lower()
+                    prev_entry = parts_by_key.get(key)
+                    parts_by_key[key] = {
+                        "index": p_idx or (prev_entry["index"] if prev_entry else 0),
+                        "fileName": fname,
+                        "fileId": str(f["id"]),
+                        "size": int(f.get("size") or (prev_entry["size"] if prev_entry else 0)),
+                        "driveFolderId": fid,
+                        "driveAccountId": acc.id,
+                        "driveAccountEmail": acc.email,
+                    }
+
+        # Resolve any known part still missing fileId or valid driveAccountId by searching across all accounts
+        for key, item in list(parts_by_key.items()):
+            need_lookup = (not item.get("fileId")) or (item.get("driveAccountId") not in pool.accounts)
+            if need_lookup and item.get("fileName"):
+                found = await self.find_file_across_accounts(
+                    pool,
+                    item["fileName"],
+                    preferred_account_id=str(item.get("driveAccountId") or ""),
+                )
+                if found:
+                    f_acc, f_meta = found
+                    item["fileId"] = str(f_meta["id"])
+                    item["driveAccountId"] = f_acc.id
+                    item["driveAccountEmail"] = f_acc.email
+                    if f_meta.get("size"):
+                        item["size"] = int(f_meta["size"])
+                    if f_meta.get("driveFolderId"):
+                        item["driveFolderId"] = str(f_meta["driveFolderId"])
+                        part_folders_map[(f_acc.id, item["driveFolderId"])] = (f_acc, item["driveFolderId"])
+
+        sorted_parts = sorted(
+            parts_by_key.values(),
+            key=lambda p: (int(p.get("index") or 999999), str(p.get("fileName") or "")),
+        )
+
+        # Primary account = account holding the earliest part (part001 / original part folder)
+        primary_acc_id = ""
+        for p in sorted_parts:
+            aid = str(p.get("driveAccountId") or "")
+            if aid and aid in pool.accounts:
+                primary_acc_id = aid
+                break
+        if not primary_acc_id and part_folders_map:
+            primary_acc_id = next(iter(part_folders_map.values()))[0].id
+
+        return {
+            "parts": sorted_parts,
+            "partFolders": list(part_folders_map.values()),
+            "primaryAccountId": primary_acc_id,
+            "parentRelativeDir": parent_rel,
+        }
+
     async def scan_sessions(self, pool: DriveAccountPool) -> list[dict[str, Any]]:
         sessions_by_id: dict[str, dict[str, Any]] = {}
         for acc in list(pool.accounts.values()):
@@ -848,16 +1203,28 @@ class DriveUploader:
                     "manifestFileId": fid,
                 }
                 prev = sessions_by_id.get(sid)
-                if not prev or (
-                    candidate["partCount"],
-                    1 if candidate["mergedFullFile"] else 0,
-                    candidate["lastActivityAt"],
-                ) > (
-                    prev["partCount"],
-                    1 if prev["mergedFullFile"] else 0,
-                    prev["lastActivityAt"],
-                ):
+                if not prev:
                     sessions_by_id[sid] = candidate
+                else:
+                    # Union parts across multiple Drive accounts so split-quota sessions combine all parts seamlessly
+                    by_name = {
+                        (p["fileName"].lower() if p["fileName"] else f"id:{p['fileId']}"): p
+                        for p in prev["parts"]
+                    }
+                    for np in candidate["parts"]:
+                        k = np["fileName"].lower() if np["fileName"] else f"id:{np['fileId']}"
+                        if k not in by_name or (not by_name[k].get("fileId") and np.get("fileId")):
+                            by_name[k] = np
+                    merged_parts = sorted(by_name.values(), key=lambda x: (x["index"], x["fileName"]))
+                    newer = candidate if candidate["lastActivityAt"] >= prev["lastActivityAt"] else prev
+                    sessions_by_id[sid] = {
+                        **newer,
+                        "parts": merged_parts,
+                        "partCount": len(merged_parts),
+                        "totalSizeBytes": sum(p["size"] for p in merged_parts),
+                        "mergedFullFile": candidate["mergedFullFile"] or prev["mergedFullFile"],
+                        "driveFolderUrl": newer["driveFolderUrl"] or prev["driveFolderUrl"] or candidate["driveFolderUrl"],
+                    }
         out = list(sessions_by_id.values())
         out.sort(key=lambda s: (s.get("username", "").lower(), -(s.get("lastActivityAt") or 0)))
         return out

@@ -43,6 +43,8 @@ def find_matching_quality(
     if not qualities:
         return None
     norm_prev = _normalize_quality_label(previous_label)
+    if norm_prev in {"best", "highest", "max"}:
+        return next((q for q in qualities if not q.get("isAuto")), qualities[0])
     if norm_prev == "auto":
         return next((q for q in qualities if q.get("isAuto")), qualities[0])
     if norm_prev == "source" or re.search(r"nguồn|source", previous_label or "", re.IGNORECASE):
@@ -157,7 +159,10 @@ class StreamResolver:
                 if 200 <= status < 300:
                     m_mmp = re.search(r"https://mmp\.doppiocdn\.com/player/mmp/[^\"'\s]+/main\.js", html)
                     if m_mmp:
-                        asyncio.create_task(self._maybe_refresh_pkey(m_mmp.group(0)))
+                        if _cached_pkey_at == 0.0:
+                            await self._maybe_refresh_pkey(m_mmp.group(0))
+                        else:
+                            asyncio.create_task(self._maybe_refresh_pkey(m_mmp.group(0)))
 
                     state = extract_stripchat_state(html)
                     is_online = False
@@ -293,6 +298,8 @@ class StreamResolver:
                 raw_name = nm.group(1).strip() if nm else ""
                 is_src = raw_name.lower() == "source" or bool(re.search(r"/(\d+)/\1\.m3u8", url_line))
                 h = int(rm.group(2)) if rm else (api_height if is_src else int(re.match(r"(\d+)", raw_name).group(1)) if re.match(r"(\d+)", raw_name) else 0)
+                if is_src and h <= 0:
+                    h = api_height if api_height > 0 else 1080
                 w = int(rm.group(1)) if rm else (int(bs.get("width") or 0) if (is_src and bs.get("width")) else round(h * 16 / 9))
                 fr = round(float(fm.group(1))) if fm else (api_fps or 30)
                 fps60 = fr >= 50 or "60" in raw_name
@@ -386,7 +393,20 @@ class StreamResolver:
                     seen.add(item["qualityStr"])
                     qualities.append(item)
 
-        qualities.sort(key=lambda q: (q["height"], 1 if q.get("isSource") else 0, q.get("fps") or 0), reverse=True)
+        max_detected_h = max((int(q.get("height") or 0) for q in qualities), default=0)
+        for q in qualities:
+            if q.get("isSource") and int(q.get("height") or 0) < max_detected_h:
+                q["height"] = max_detected_h
+
+        qualities.sort(
+            key=lambda q: (
+                int(q.get("height") or 0),
+                1 if q.get("isSource") else 0,
+                int(q.get("fps") or 0),
+                int(q.get("bandwidth") or 0),
+            ),
+            reverse=True,
+        )
         if qualities:
             best = qualities[0]
             qualities.insert(0, {
@@ -443,18 +463,25 @@ class StreamResolver:
                     continue
                 rm = re.search(r"RESOLUTION=(\d+)x(\d+)", line)
                 bm = re.search(r"BANDWIDTH=(\d+)", line)
+                fm = re.search(r"FRAME-RATE=([\d.]+)", line)
                 s_url = lines[i + 1].strip() if i + 1 < len(lines) else ""
                 if rm and s_url and not s_url.startswith("#"):
                     h = int(rm.group(2))
                     bw = int(bm.group(1)) if bm else 0
+                    fr = round(float(fm.group(1))) if fm else 30
+                    fps60 = fr >= 50
                     qualities.append({
                         "resolution": f"{rm.group(1)}x{rm.group(2)}",
                         "height": h,
+                        "fps": fr,
                         "bandwidth": bw,
-                        "label": f"{h}p",
+                        "label": f"{h}p 60fps" if fps60 else f"{h}p",
                         "url": s_url if s_url.startswith("http") else urljoin(playlist_url, s_url),
                     })
-            qualities.sort(key=lambda q: q["height"], reverse=True)
+            qualities.sort(
+                key=lambda q: (int(q.get("height") or 0), int(q.get("fps") or 0), int(q.get("bandwidth") or 0)),
+                reverse=True,
+            )
             if qualities:
                 best = qualities[0]
                 qualities.insert(0, {

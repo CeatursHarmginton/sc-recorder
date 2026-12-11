@@ -266,24 +266,25 @@ class CloudPresenceWatcher:
             return
 
         targets = settings.get("streamerTargets") or {}
-        target_mode = str(targets.get(uname) or settings.get("recordingTarget") or "colab")
-        if target_mode == "local":
+        targets_lower = {str(k).strip().lower(): str(v).strip().lower() for k, v in targets.items() if k}
+        explicit_streamer_target = targets_lower.get(ul, "")
+        if explicit_streamer_target == "local":
             return
 
         now = time.monotonic()
-        if now - self._last_auto_attempt_at.get(uname, 0.0) < AUTO_START_COOLDOWN:
+        if now - self._last_auto_attempt_at.get(ul, 0.0) < AUTO_START_COOLDOWN:
             return
-        self._last_auto_attempt_at[uname] = now
 
-        q_settings = settings.get("autoDownloadQualitySettings") or {}
-        q_mode = str(q_settings.get(uname) or "last")
-        desired_label = "Auto" if q_mode == "best" else (self._last_qualities.get(uname) or "Auto")
-
+        # Always select BEST quality (Source / highest resolution + FPS + bitrate) on Colab auto-record
+        desired_label = "best"
         resolved = await self.resolver.resolve_stream_url(uname, plat, desired_label)
         if not resolved.get("online") or not resolved.get("qualityUrl"):
+            # Short retry cooldown (10s) if stream playlist is still warming up on CDN
+            self._last_auto_attempt_at[ul] = now - (AUTO_START_COOLDOWN - 10.0)
             return
 
-        chosen_label = str(resolved.get("qualityLabel") or desired_label or "Auto")
+        self._last_auto_attempt_at[ul] = now
+        chosen_label = str(resolved.get("qualityLabel") or "Source")
         self._save_last_quality(uname, chosen_label)
 
         job = self.manager.start_record({
@@ -299,9 +300,10 @@ class CloudPresenceWatcher:
                 "sessionGapMinutes": int(settings.get("sessionGapMinutes") or SESSION_GAP_MINUTES),
                 "mergeMode": settings.get("cloudMergeMode") or "coalesce_and_full",
                 "minPartSeconds": int(settings.get("minPartSeconds") or 120),
+                "alwaysBestQuality": True,
             },
         })
-        job.log(f"[Auto-Cloud] Tự động phát hiện {uname} online -> bắt đầu ghi ({chosen_label})")
+        job.log(f"[Auto-Cloud] Tự động phát hiện {uname} online -> ghi chất lượng tốt nhất ({chosen_label})")
         if self.emit_cb:
             sess = self.manager.session_manager.get(job.session_id)
             await self.emit_cb("snapshot", {"jobId": job.job_id, "job": job.view(sess)})
