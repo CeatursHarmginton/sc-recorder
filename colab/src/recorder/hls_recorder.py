@@ -143,6 +143,11 @@ class RecordJobState:
             ),
             "mergedFullFile": sess_pub.get("mergedFullFile") or self.extra_view.get("mergedFullFile"),
             "reconnectCount": sess_pub.get("reconnectCount", 0),
+            "progressPct": float(self.extra_view.get("progressPct", 0.0) or 0.0),
+            "totalBytes": int(self.extra_view.get("totalBytes", 0) or 0),
+            "stageLabel": str(self.extra_view.get("stageLabel", "") or ""),
+            "partCurrent": int(self.extra_view.get("partCurrent", 0) or 0),
+            "partTotal": int(self.extra_view.get("partTotal", 0) or 0),
         }
 
     def view(self, session: StreamSession | None = None) -> dict[str, Any]:
@@ -176,6 +181,11 @@ class RecordJobState:
             ),
             "mergedFullFile": sess_pub.get("mergedFullFile") or self.extra_view.get("mergedFullFile"),
             "reconnectCount": sess_pub.get("reconnectCount", 0),
+            "progressPct": float(self.extra_view.get("progressPct", 0.0) or 0.0),
+            "totalBytes": int(self.extra_view.get("totalBytes", 0) or 0),
+            "stageLabel": str(self.extra_view.get("stageLabel", "") or ""),
+            "partCurrent": int(self.extra_view.get("partCurrent", 0) or 0),
+            "partTotal": int(self.extra_view.get("partTotal", 0) or 0),
         }
 
 
@@ -858,6 +868,7 @@ class RecordJobManager:
         *,
         replace_existing: bool = False,
         preferred_folder_id: str = "",
+        progress_cb: Callable[[int, int], Awaitable[None]] | None = None,
     ) -> dict[str, Any]:
         while True:
             try:
@@ -899,6 +910,7 @@ class RecordJobManager:
                         replace_existing=replace_existing,
                         on_log=job.log if job else None,
                         on_failover=on_failover,
+                        progress_cb=progress_cb,
                     )
             except AllDriveAccountsExhaustedError as exc:
                 if not job:
@@ -1487,12 +1499,35 @@ class RecordJobManager:
                 "driveFolderId": folder_id,
             }
             job.step = "downloading_parts"
-            job.current_file = f"Downloading: {part_obj['fileName']}"
+            job.current_file = part_obj["fileName"]
+            job.extra_view.update({
+                "progressPct": 5.0,
+                "totalBytes": src_size,
+                "stageLabel": f"Đang tải {part_obj['fileName']} từ Drive",
+                "partCurrent": 1,
+                "partTotal": 1,
+            })
             job.log(f"[Convert MP4] Đang tải {part_obj['fileName']} từ Drive...")
             await self._emit("progress", job)
 
-            async def on_dl_prog(done_b: int, _tot: int) -> None:
+            last_emit_t = time.monotonic()
+
+            async def on_dl_prog(done_b: int, tot_b: int) -> None:
+                nonlocal last_emit_t
                 job.bytes_done = done_b
+                denom = max(int(tot_b or src_size or 0), 1)
+                pct = 5.0 + 50.0 * min(1.0, done_b / denom)
+                job.extra_view.update({
+                    "progressPct": round(pct, 1),
+                    "totalBytes": int(tot_b or src_size or done_b),
+                    "stageLabel": f"Đang tải {part_obj['fileName']} từ Drive",
+                    "partCurrent": 1,
+                    "partTotal": 1,
+                })
+                now_t = time.monotonic()
+                if now_t - last_emit_t >= 1.2:
+                    last_emit_t = now_t
+                    await self._emit("progress", job)
 
             used_acc = await self._download_part_from_any_account(
                 part_obj,
@@ -1510,6 +1545,11 @@ class RecordJobManager:
             job.status = "merging"
             job.step = "remux_mp4"
             job.current_file = mp4_name
+            job.extra_view.update({
+                "progressPct": 62.0,
+                "totalBytes": dl_bytes,
+                "stageLabel": f"Đang convert sang {mp4_name} (FFmpeg)",
+            })
             job.log(f"[Convert MP4] Đang chuyển {part_obj['fileName']} -> {mp4_name}...")
             await self._emit("progress", job)
 
@@ -1550,8 +1590,32 @@ class RecordJobManager:
             mp4_size = mp4_path.stat().st_size
             job.status = "uploading"
             job.step = "uploading_mp4"
+            job.bytes_done = 0
+            job.extra_view.update({
+                "progressPct": 70.0,
+                "totalBytes": mp4_size,
+                "stageLabel": f"Đang upload {mp4_name} lên Drive",
+            })
             job.log(f"[Convert MP4] Đang upload {mp4_name} ({mp4_size / (1024**2):.1f} MB) thay thế file cũ...")
             await self._emit("progress", job)
+
+            last_up_emit = time.monotonic()
+
+            async def on_up_prog(done_b: int, tot_b: int) -> None:
+                nonlocal last_up_emit
+                job.bytes_done = done_b
+                job.uploaded_bytes = done_b
+                denom = max(int(tot_b or mp4_size or 0), 1)
+                pct = 70.0 + 25.0 * min(1.0, done_b / denom)
+                job.extra_view.update({
+                    "progressPct": round(pct, 1),
+                    "totalBytes": int(tot_b or mp4_size),
+                    "stageLabel": f"Đang upload {mp4_name} lên Drive",
+                })
+                now_t = time.monotonic()
+                if now_t - last_up_emit >= 1.2 or done_b >= denom:
+                    last_up_emit = now_t
+                    await self._emit("progress", job)
 
             safe_user = safe_name(job.username)
             rel_dir = f"{self.session_manager.root_folder}/{safe_user}"
@@ -1572,6 +1636,7 @@ class RecordJobManager:
                 job,
                 replace_existing=True,
                 preferred_folder_id=part_obj.get("driveFolderId") or folder_id,
+                progress_cb=on_up_prog,
             )
 
             if not up_res.get("fileId") or int(up_res.get("size") or 0) <= 0:
@@ -1602,6 +1667,11 @@ class RecordJobManager:
                     if up_res.get("driveFolderId") else ""
                 ),
                 "mergedFullFile": up_res,
+                "progressPct": 100.0,
+                "totalBytes": mp4_size,
+                "stageLabel": f"Hoàn tất {mp4_name}",
+                "partCurrent": 1,
+                "partTotal": 1,
             }
             job.status = "completed"
             job.step = "completed"
@@ -1686,11 +1756,20 @@ class RecordJobManager:
             downloaded: list[Path] = []
             downloaded_records: list[tuple[dict[str, Any], Any]] = []
             bytes_acc = 0
+            last_dl_emit = time.monotonic()
             for idx, part in enumerate(valid_parts, start=1):
                 fname = str(part.get("fileName") or f"part{idx:03d}.mkv")
                 dest = merge_dir / f"{idx:03d}_{safe_name(fname)}"
                 job.step = "downloading_parts"
-                job.current_file = f"Downloading {idx}/{len(valid_parts)}: {fname}"
+                job.current_file = fname
+                dl_pct_start = 5.0 + 50.0 * (bytes_acc / max(total_bytes, 1))
+                job.extra_view.update({
+                    "progressPct": round(dl_pct_start, 1),
+                    "totalBytes": total_bytes,
+                    "stageLabel": f"Đang tải part {idx}/{len(valid_parts)}",
+                    "partCurrent": idx,
+                    "partTotal": len(valid_parts),
+                })
                 hint_email = part.get("driveAccountEmail") or part.get("driveAccountId") or "Drive Pool"
                 job.log(f"[Phase 2] Đang tải ({idx}/{len(valid_parts)}) {fname} từ {hint_email}...")
                 await self._emit("progress", job)
@@ -1698,7 +1777,21 @@ class RecordJobManager:
                 base_done = bytes_acc
 
                 async def on_dl_prog(done_b: int, _tot: int) -> None:
-                    job.bytes_done = base_done + done_b
+                    nonlocal last_dl_emit
+                    cur_total = base_done + done_b
+                    job.bytes_done = cur_total
+                    pct = 5.0 + 50.0 * min(1.0, cur_total / max(total_bytes, 1))
+                    job.extra_view.update({
+                        "progressPct": round(pct, 1),
+                        "totalBytes": total_bytes,
+                        "stageLabel": f"Đang tải part {idx}/{len(valid_parts)}",
+                        "partCurrent": idx,
+                        "partTotal": len(valid_parts),
+                    })
+                    now_t = time.monotonic()
+                    if now_t - last_dl_emit >= 1.2:
+                        last_dl_emit = now_t
+                        await self._emit("progress", job)
 
                 used_acc = await self._download_part_from_any_account(
                     part,
@@ -1723,6 +1816,13 @@ class RecordJobManager:
             job.status = "merging"
             job.step = "remux_mp4"
             job.current_file = mp4_name
+            job.extra_view.update({
+                "progressPct": 62.0,
+                "totalBytes": total_bytes or bytes_acc,
+                "stageLabel": f"Đang ghép {len(downloaded)} phần sang MP4",
+                "partCurrent": len(downloaded),
+                "partTotal": len(valid_parts),
+            })
             job.log(f"[Phase 2] Đang ghép {len(downloaded)} phần -> {parent_rel}/{mp4_name}...")
             await self._emit("progress", job)
 
@@ -1747,8 +1847,32 @@ class RecordJobManager:
             mp4_size = mp4_path.stat().st_size
             job.status = "uploading"
             job.step = "uploading_mp4"
+            job.bytes_done = 0
+            job.extra_view.update({
+                "progressPct": 70.0,
+                "totalBytes": mp4_size,
+                "stageLabel": f"Đang upload {mp4_name} lên Drive",
+            })
             job.log(f"[Phase 2] Đang upload {parent_rel}/{mp4_name} ({mp4_size / (1024**2):.1f} MB)...")
             await self._emit("progress", job)
+
+            last_up_emit = time.monotonic()
+
+            async def on_up_prog(done_b: int, tot_b: int) -> None:
+                nonlocal last_up_emit
+                job.bytes_done = done_b
+                job.uploaded_bytes = done_b
+                denom = max(int(tot_b or mp4_size or 0), 1)
+                pct = 70.0 + 25.0 * min(1.0, done_b / denom)
+                job.extra_view.update({
+                    "progressPct": round(pct, 1),
+                    "totalBytes": int(tot_b or mp4_size),
+                    "stageLabel": f"Đang upload {mp4_name} lên Drive",
+                })
+                now_t = time.monotonic()
+                if now_t - last_up_emit >= 1.2 or done_b >= denom:
+                    last_up_emit = now_t
+                    await self._emit("progress", job)
 
             temp_sess = StreamSession(
                 session_id=job.session_id,
@@ -1767,6 +1891,7 @@ class RecordJobManager:
                 job,
                 replace_existing=True,
                 preferred_folder_id=primary_parent_fid,
+                progress_cb=on_up_prog,
             )
 
             if not up_res.get("fileId") or int(up_res.get("size") or 0) <= 0:
@@ -1778,6 +1903,10 @@ class RecordJobManager:
 
             if delete_source_parts:
                 job.step = "cleaning_source_parts"
+                job.extra_view.update({
+                    "progressPct": 96.0,
+                    "stageLabel": "Đang dọn folder part gốc trên Drive",
+                })
                 job.log(f"[Phase 2] Đang xóa folder part gốc và toàn bộ {len(downloaded_records)} file part trên các tài khoản Drive...")
                 await self._emit("progress", job)
                 await self._delete_merged_part_folders_and_files(part_folders, downloaded_records, job)
@@ -1830,6 +1959,11 @@ class RecordJobManager:
                     if up_res.get("driveFolderId") else ""
                 ),
                 "mergedFullFile": up_res,
+                "progressPct": 100.0,
+                "totalBytes": mp4_size,
+                "stageLabel": f"Hoàn tất {mp4_name}",
+                "partCurrent": len(valid_parts),
+                "partTotal": len(valid_parts),
             }
             job.status = "completed"
             job.step = "completed"
