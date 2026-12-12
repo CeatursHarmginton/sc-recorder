@@ -1182,6 +1182,24 @@ class RecordJobManager:
                             job.headers = dict(fresh["headers"])
                         if "proxyUrl" in fresh:
                             job.options["proxyUrl"] = str(fresh.get("proxyUrl") or "")
+                        if fresh.get("unblockedProxyUrl"):
+                            job.options["unblockedProxyUrl"] = str(fresh["unblockedProxyUrl"])
+                        if fresh.get("unblockedRegion"):
+                            job.options["unblockedRegion"] = str(fresh["unblockedRegion"])
+                        if fresh.get("unblockedProxyId"):
+                            job.options["unblockedProxyId"] = str(fresh["unblockedProxyId"])
+                        if fresh.get("unblockedProxyUrl") and fresh.get("unblockedRegion") and self.notify_cb:
+                            try:
+                                await self.notify_cb("streamer_unblocked_region", {
+                                    "platform": job.platform,
+                                    "username": job.username,
+                                    "unblockedProxyId": str(fresh.get("unblockedProxyId") or ""),
+                                    "unblockedProxyUrl": str(fresh["unblockedProxyUrl"]),
+                                    "unblockedRegion": str(fresh["unblockedRegion"]),
+                                    "verifiedAt": int(time.time() * 1000),
+                                })
+                            except Exception:
+                                pass
 
                 if not job.quality_url:
                     raise RuntimeError("Không lấy được stream URL hợp lệ cho streamer.")
@@ -1419,6 +1437,16 @@ class RecordJobManager:
                 # Unexpected exit -> reset consecutive retry budget if stream ran cleanly >= 25s OR captured real video data
                 run_duration = time.monotonic() - proc_started_at
                 healthy_burst = run_duration >= 25.0 or run_produced_bytes >= 128 * 1024
+                # If direct CDN HLS segments were Geo-blocked (0 bytes produced) while we have an unblockedProxyUrl, switch FFmpeg to that streamer's proxy immediately!
+                fallback_unblocked_proxy = str(job.options.get("unblockedProxyUrl") or "").strip()
+                if not healthy_burst and run_produced_bytes == 0 and not raw_proxy and fallback_unblocked_proxy:
+                    job.options["proxyUrl"] = fallback_unblocked_proxy
+                    reg_lbl = str(job.options.get("unblockedRegion") or "Proxy")
+                    job.log(f"[Geo-Bypass] CDN chặn tải segment trực tiếp -> tự chuyển luồng FFmpeg của {job.username} qua IP vùng {reg_lbl}...")
+                    await self._emit("progress", job)
+                    await asyncio.sleep(0.3)
+                    continue
+
                 if healthy_burst:
                     reconnect_attempts = 0
                 reconnect_attempts += 1
@@ -1446,6 +1474,10 @@ class RecordJobManager:
                         job.headers = dict(fresh["headers"])
                     if "proxyUrl" in fresh:
                         job.options["proxyUrl"] = str(fresh.get("proxyUrl") or "")
+                    if fresh.get("unblockedProxyUrl"):
+                        job.options["unblockedProxyUrl"] = str(fresh["unblockedProxyUrl"])
+                    if fresh.get("unblockedRegion"):
+                        job.options["unblockedRegion"] = str(fresh["unblockedRegion"])
 
             # Wait for all queued background segment uploads to finish before finalizing or entering grace_period
             upload_queue.put_nowait(None)

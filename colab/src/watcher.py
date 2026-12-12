@@ -605,6 +605,7 @@ class CloudPresenceWatcher:
                 "minPartSeconds": int(settings.get("minPartSeconds") or 120),
                 "alwaysBestQuality": True,
                 **({"proxyUrl": resolved["proxyUrl"]} if resolved.get("proxyUrl") else {}),
+                **({"unblockedProxyUrl": resolved["unblockedProxyUrl"]} if resolved.get("unblockedProxyUrl") else {}),
                 **({"unblockedRegion": resolved["unblockedRegion"]} if resolved.get("unblockedRegion") else {}),
             },
         })

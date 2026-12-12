@@ -87,6 +87,7 @@ class PreviewStartBody(BaseModel):
     preferredQuality: str = "best"
     preferAttach: bool = True
     forceNew: bool = False
+    rotateRegion: bool = False
 
 
 class DrainServerBody(BaseModel):
@@ -239,6 +240,7 @@ async def api_preview_start(body: PreviewStartBody) -> dict[str, Any]:
         preferred_quality=body.preferredQuality,
         prefer_attach=body.preferAttach,
         force_new=body.forceNew,
+        rotate_region=body.rotateRegion,
     )
     return {"ok": True, "preview": ps.to_public_dict()}
 
@@ -246,6 +248,14 @@ async def api_preview_start(body: PreviewStartBody) -> dict[str, Any]:
 @app.post("/preview/{preview_id}/stop", dependencies=[Depends(require_token)])
 async def api_preview_stop(preview_id: str) -> dict[str, Any]:
     return {"ok": await preview_manager.stop_preview(preview_id)}
+
+
+@app.get("/preview/{preview_id}/status", dependencies=[Depends(require_token)])
+async def api_preview_status(preview_id: str) -> dict[str, Any]:
+    st_info = preview_manager.get_preview_status(preview_id)
+    if st_info is None:
+        raise HTTPException(status_code=404, detail="Preview session not found")
+    return {"ok": True, "preview": st_info}
 
 
 @app.get("/preview/{preview_id}/{asset_name}", dependencies=[Depends(require_token)])
