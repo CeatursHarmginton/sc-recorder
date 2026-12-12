@@ -844,16 +844,16 @@ async def test_proxy_pool_interleaves_diverse_countries_and_preview_status(tmp_p
         if "proxyscrape.com" in url and "protocol=http" in url:
             qs = parse_qs(urlsplit(url).query)
             cc = (qs.get("country") or ["US"])[0]
-            base = {"JP": 1, "DE": 2, "GB": 3, "NL": 4, "CA": 5, "SG": 6, "US": 99}.get(cc)
+            base = {"NL": 1, "DE": 2, "SG": 3, "JP": 4, "GB": 5, "CA": 6, "FR": 7, "AU": 8, "US": 99}.get(cc)
             if base is None:
                 return 200, ""
             return 200, f"10.{base}.0.1:8080\n10.{base}.0.2:8080\n"
         return 200, ""
 
     proxies = await pool_geo.refresh_public_proxies(fake_fetch, force=True)
-    # Depth-0 must interleave distinct non-US countries first instead of dumping identical-country proxies
-    assert [p.region for p in proxies[:4]] == ["JP", "DE", "GB", "NL"]
-    assert len({p.region for p in proxies[:7]}) == 7
+    # Depth-0 must interleave the 8 gold First-Winner Race countries first (NL, DE, SG, JP, GB, CA, FR, AU)
+    assert [p.region for p in proxies[:8]] == ["NL", "DE", "SG", "JP", "GB", "CA", "FR", "AU"]
+    assert len({p.region for p in proxies[:8]}) == 8
 
     # Also verify get_preview_status returns truthful playlistReady & stage
     sm = SmartSessionManager(base_sessions_dir=tmp_path / "sessions")
@@ -921,6 +921,130 @@ async def test_watcher_update_config_clears_cooldown_when_streamer_released_from
     assert "Bellacle" not in watcher._last_checked_at
     assert "bellacle" not in watcher._last_auto_attempt_at
     await resolver.close()
+
+
+@pytest.mark.asyncio
+async def test_first_winner_race_cancels_slow_proxies_and_offline_prepins_region_plus_obs_live(tmp_path: Path) -> None:
+    import time
+    from src.proxy_pool import ProxyEntry
+    from src.resolver import StreamResolver
+
+    pool = DriveAccountPool()
+    sess_mgr = SmartSessionManager(base_sessions_dir=tmp_path / "sessions")
+    mgr = RecordJobManager(session_manager=sess_mgr, drive_pool=pool)
+    resolver = StreamResolver()
+    watcher = CloudPresenceWatcher(mgr, resolver, config_file=tmp_path / "cloud_race.json")
+
+    watcher.update_config({
+        "streamers": [{"platform": "stripchat", "username": "Embes-Damdang", "loved": True}],
+        "settings": {"autoDownloadEnabled": False, "autoPublicProxyEnabled": True},
+    })
+
+    # Seed 8 distinct countries in public pool: 6 slow (3.0s), 1 geoBanned (DE), 1 fast winner (NL in 0.04s)
+    race_countries = ["NL", "DE", "SG", "JP", "GB", "CA", "FR", "AU"]
+    resolver.proxy_pool.public_proxies = [
+        ProxyEntry(id=f"auto_{cc.lower()}_1", url=f"http://10.88.{idx + 1}.1:8080", region=cc, label=f"Auto-{cc}", source="public")
+        for idx, cc in enumerate(race_countries)
+    ]
+    resolver.proxy_pool._last_public_fetch_at = time.monotonic()
+
+    geo_html = (
+        '<script>window.__PRELOADED_STATE__ = '
+        '{"viewCamBase":{"model":null,"error":{"type":"geoBanned","model":{"id":275415382,"username":"Embes-Damdang"}}},'
+        '"viewCam":{"isCamAvailable":false,"model":null}};</script>'
+    )
+    offline_unblocked_html = (
+        '<script>window.__PRELOADED_STATE__ = '
+        '{"viewCamBase":{"model":{"id":275415382,"username":"Embes-Damdang","status":"off","isLive":false,"previewUrl":"https://img/cover.jpg","wentIdleAt":"2026-12-12T10:00:00Z"},"error":null},'
+        '"viewCam":{"isCamAvailable":false,"model":{"id":275415382,"username":"Embes-Damdang"}}};</script>'
+    )
+    live_unblocked_html = (
+        '<script>window.__PRELOADED_STATE__ = '
+        '{"viewCamBase":{"model":{"id":275415382,"username":"Embes-Damdang","status":"public","isLive":true,"streamName":"275415382"},"broadcastSettings":{"height":1080,"fps":60,"isSourcePreset":true,"presets":["1080p60"]}},'
+        '"viewCam":{"isCamAvailable":true,"viewersCount":120,"model":{"id":275415382,"username":"Embes-Damdang"}}};</script>'
+    )
+
+    is_obs_live = False
+    proxy_hits: list[str] = []
+
+    async def fake_direct(url: str, headers=None, *, prefer_curl=False):
+        if "/api/front/models/275415382" in url:
+            if not is_obs_live:
+                return 200, '{"id":275415382,"username":"Embes-Damdang","status":"off","isLive":false,"isOnline":false}', url
+            # OBS / Mobile broadcaster quirk: status="public", isLive=true, isOnline=false
+            return 200, '{"id":275415382,"username":"Embes-Damdang","status":"public","isLive":true,"isOnline":false}', url
+        if "master/275415382" in url and is_obs_live:
+            return (
+                200,
+                '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=6800000,RESOLUTION=1920x1080,FRAME-RATE=60.0,NAME="source"\n'
+                "https://media-hls.doppiocdn.org/b-hls-02/275415382/275415382.m3u8\n",
+                url,
+            )
+        return 200, geo_html, url
+
+    async def fake_proxy(url: str, proxy_url: str, headers=None, *, prefer_curl=False, timeout_sec=3.8):
+        proxy_hits.append(proxy_url)
+        if proxy_url == "http://10.88.2.1:8080":  # DE is also geo-banned
+            await asyncio.sleep(0.01)
+            return 200, geo_html, url
+        if proxy_url == "http://10.88.1.1:8080":  # NL wins in 40ms!
+            await asyncio.sleep(0.04)
+            return 200, (live_unblocked_html if is_obs_live else offline_unblocked_html), url
+        # Remaining 6 countries are slow (3.0s) -> must be cancelled immediately when NL wins!
+        await asyncio.sleep(3.0)
+        return 502, "", url
+
+    resolver._http_get_with_url = fake_direct  # type: ignore[method-assign]
+    resolver._http_get_via_proxy = fake_proxy  # type: ignore[method-assign]
+
+    emitted: list[tuple[str, dict]] = []
+
+    async def fake_emit(ev: str, payload: dict) -> None:
+        emitted.append((ev, payload))
+
+    watcher.emit_cb = fake_emit
+
+    try:
+        # 1. Offline tick returns immediately and spawns 8-country First-Winner Race in background
+        t0 = time.monotonic()
+        diff = await watcher.tick_once(force_all=True)
+        assert diff["Embes-Damdang"]["isOnline"] is False
+        assert diff["Embes-Damdang"]["confirmedOffline"] is True
+
+        # Wait briefly for background First-Winner Race (~40ms, must finish well under 0.6s instead of 3.0s!)
+        for _ in range(30):
+            if watcher.config.get("meta", {}).get("Embes-Damdang", {}).get("unblockedRegion") == "NL":
+                break
+            await asyncio.sleep(0.02)
+        elapsed_race = time.monotonic() - t0
+        assert elapsed_race < 0.75, f"First-Winner Race did not cancel slow proxies! Took {elapsed_race:.2f}s"
+        assert watcher.config["meta"]["Embes-Damdang"]["unblockedRegion"] == "NL"
+        assert watcher.last_presence["Embes-Damdang"]["unblockedRegion"] == "NL"
+        assert watcher.last_presence["Embes-Damdang"]["coverUrl"] == "https://img/cover.jpg"
+        assert any(ev == "streamer_unblocked_region" and d.get("unblockedRegion") == "NL" for ev, d in emitted)
+
+        # Cancelled slow proxies MUST NOT be falsely marked bad!
+        assert resolver.proxy_pool.is_bad("http://10.88.3.1:8080") is False  # SG
+        assert resolver.proxy_pool.is_bad("http://10.88.4.1:8080") is False  # JP
+
+        # 2. Subsequent offline check preserves Geo: NL with ZERO proxy requests!
+        proxy_hits.clear()
+        pres_off2 = await resolver.fetch_presence("Embes-Damdang", "stripchat")
+        assert pres_off2["isOnline"] is False
+        assert pres_off2["unblockedRegion"] == "NL"
+        assert proxy_hits == []
+
+        # 3. Streamer goes LIVE via OBS/Mobile (status="public", isLive=true, isOnline=false):
+        #    Uses pre-pinned NL sticky proxy immediately in 1 single hop (0ms search!) + Direct-CDN video!
+        is_obs_live = True
+        proxy_hits.clear()
+        resolved = await resolver.resolve_stream_url("Embes-Damdang", "stripchat", "best")
+        assert resolved["online"] is True
+        assert resolved["unblockedRegion"] == "NL"
+        assert resolved["proxyUrl"] == ""  # Direct-CDN video (0 proxy bandwidth!)
+        assert proxy_hits == ["http://10.88.1.1:8080"]  # Only hit pre-pinned NL!
+    finally:
+        await resolver.close()
 
 
 

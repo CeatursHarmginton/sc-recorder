@@ -12,7 +12,8 @@ from urllib.parse import unquote, urlparse
 
 PUBLIC_PROXY_CACHE_TTL = 420.0
 BAD_PROXY_COOLDOWN_SEC = 180.0
-MAX_PUBLIC_PROXY_CANDIDATES = 60
+MAX_PUBLIC_PROXY_CANDIDATES = 64
+FIRST_WINNER_RACE_COUNTRIES: tuple[str, ...] = ("NL", "DE", "SG", "JP", "GB", "CA", "FR", "AU")
 
 
 def normalize_proxy_url(raw_url: str, *, protocol_hint: str = "") -> str:
@@ -244,8 +245,8 @@ class GeoProxyPool:
                     )
                 )
 
-            # 1. ProxyScrape (diverse non-US countries first; Colab VMs run in US)
-            country_batches = ["JP", "DE", "GB", "NL", "CA", "SG", "FR", "AU", "KR", "TW", "BR", "PL", "US"]
+            # 1. ProxyScrape (8 gold First-Winner Race countries first: NL, DE, SG, JP, GB, CA, FR, AU)
+            country_batches = [*FIRST_WINNER_RACE_COUNTRIES, "KR", "TW", "PL", "BR", "US"]
             by_country: dict[str, list[ProxyEntry]] = {cc: [] for cc in country_batches}
 
             async def _fetch_country(cc: str) -> tuple[str, int, str]:
@@ -303,7 +304,7 @@ class GeoProxyPool:
                     geo_url = (
                         "https://proxylist.geonode.com/api/proxy-list"
                         "?limit=50&page=1&sort_by=lastChecked&sort_type=desc"
-                        "&protocols=http%2Csocks5&country=JP,DE,GB,NL,CA,SG,FR,AU,BR,PL,US"
+                        "&protocols=http%2Csocks5&country=NL,DE,SG,JP,GB,CA,FR,AU,KR,TW,PL,BR,US"
                     )
                     st, body = await fetch_text_fn(geo_url)
                     if 200 <= st < 300 and body:
@@ -326,7 +327,7 @@ class GeoProxyPool:
                 try:
                     s5_url = (
                         "https://api.proxyscrape.com/v2/?request=displayproxies"
-                        "&protocol=socks5&timeout=4000&country=JP,DE,GB,NL,CA,SG,FR,AU"
+                        "&protocol=socks5&timeout=4000&country=NL,DE,SG,JP,GB,CA,FR,AU"
                     )
                     st, body = await fetch_text_fn(s5_url)
                     if 200 <= st < 300 and body:

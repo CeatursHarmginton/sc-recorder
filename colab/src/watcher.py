@@ -62,6 +62,7 @@ class CloudPresenceWatcher:
         self._last_checked_at: dict[str, float] = {}
         self._last_viewer_sent_at: dict[str, float] = {}
         self._last_auto_attempt_at: dict[str, float] = {}
+        self._offline_prepin_cooldown: dict[str, float] = {}
         self._last_qualities: dict[str, str] = {}
         self._sem = asyncio.Semaphore(6)
         self._wake_event = asyncio.Event()
@@ -655,6 +656,7 @@ class CloudPresenceWatcher:
             if target_set or force_all or (now - last_t >= interval):
                 if target_set and hasattr(self.resolver, "clear_geo_cooldown"):
                     self.resolver.clear_geo_cooldown(uname)
+                    self._offline_prepin_cooldown.pop(uname.strip().lower(), None)
                 due.append(s)
                 self._last_checked_at[uname] = now
 
@@ -794,8 +796,85 @@ class CloudPresenceWatcher:
             s_obj = streamer_by_name.get(uname)
             if s_obj:
                 await self._maybe_auto_record(s_obj, presence)
+                plat_s = str(s_obj.get("platform") or presence.get("platform") or "stripchat").strip().lower()
+                ul_s = uname.strip().lower()
+                # Pre-discover & pin unbanned region in background even while Offline so Online launch takes 0ms!
+                if (
+                    plat_s == "stripchat"
+                    and presence.get("geoBanned")
+                    and not self.resolver.proxy_pool.get_sticky(uname)
+                    and hasattr(self.resolver, "schedule_background_region_pin")
+                    and (ul_s in target_set or now >= self._offline_prepin_cooldown.get(ul_s, 0.0))
+                ):
+                    self._offline_prepin_cooldown[ul_s] = now + 240.0
+
+                    async def _on_pinned(unlocked: dict[str, Any], _u: str = uname, _p: str = plat_s) -> None:
+                        await self._apply_background_pinned_region(_u, _p, unlocked)
+
+                    self.resolver.schedule_background_region_pin(uname, on_pinned=_on_pinned)
 
         return changes
+
+    async def _apply_background_pinned_region(
+        self,
+        uname: str,
+        plat: str,
+        unlocked: dict[str, Any],
+    ) -> None:
+        p_url = str(unlocked.get("viaProxyUrl") or "").strip()
+        p_id = str(unlocked.get("unblockedProxyId") or "").strip()
+        reg = str(unlocked.get("unblockedRegion") or "").strip()
+        mid = str(unlocked.get("modelId") or "").strip()
+        if not p_url or not reg:
+            return
+
+        verified_ms = int(time.time() * 1000)
+        meta_map = self.config.setdefault("meta", {})
+        cur_m = dict(meta_map.get(uname) if isinstance(meta_map.get(uname), dict) else {})
+        changed_meta = (
+            str(cur_m.get("unblockedProxyUrl") or "") != p_url
+            or str(cur_m.get("unblockedRegion") or "") != reg
+            or (bool(mid) and str(cur_m.get("modelId") or "") != mid)
+        )
+        cur_m["unblockedProxyUrl"] = p_url
+        cur_m["unblockedProxyId"] = p_id
+        cur_m["unblockedRegion"] = reg
+        cur_m["unblockedProxyVerifiedAt"] = verified_ms
+        if mid and not cur_m.get("modelId"):
+            cur_m["modelId"] = mid
+        meta_map[uname] = cur_m
+        if changed_meta:
+            self._save_local()
+
+        cur_pres = dict(self.last_presence.get(uname) or {})
+        if cur_pres:
+            cur_pres["unblockedRegion"] = reg
+            cur_pres["unblockedProxyId"] = p_id
+            if not cur_pres.get("coverUrl") and unlocked.get("coverUrl"):
+                cur_pres["coverUrl"] = unlocked["coverUrl"]
+            if not cur_pres.get("avatarUrl") and unlocked.get("avatarUrl"):
+                cur_pres["avatarUrl"] = unlocked["avatarUrl"]
+            if not cur_pres.get("statusChangedAt") and unlocked.get("statusChangedAt"):
+                cur_pres["statusChangedAt"] = unlocked["statusChangedAt"]
+            self.last_presence[uname] = cur_pres
+
+        if self.emit_cb:
+            try:
+                await self.emit_cb("streamer_unblocked_region", {
+                    "platform": plat,
+                    "username": uname,
+                    "unblockedProxyId": p_id,
+                    "unblockedProxyUrl": p_url,
+                    "unblockedRegion": reg,
+                    "verifiedAt": verified_ms,
+                })
+            except Exception:
+                pass
+            if cur_pres:
+                try:
+                    await self.emit_cb("presence_diff", {"changes": {uname: cur_pres}})
+                except Exception:
+                    pass
 
     async def run_forever(self) -> None:
         while True:

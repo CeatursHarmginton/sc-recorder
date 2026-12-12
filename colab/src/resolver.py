@@ -6,12 +6,12 @@ import json
 import re
 import time
 from datetime import datetime
-from typing import Any
+from typing import Any, Awaitable, Callable
 from urllib.parse import quote, urljoin, urlsplit
 
 import httpx
 
-from .proxy_pool import GeoProxyPool, mask_proxy_url
+from .proxy_pool import FIRST_WINNER_RACE_COUNTRIES, GeoProxyPool, mask_proxy_url
 
 CHROME_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -168,8 +168,19 @@ class StreamResolver:
         self._geo_retry_until: dict[str, float] = {}
         self._resolved_hls_proxy: dict[str, dict[str, Any]] = {}
         self._last_resolve_diag: dict[str, dict[str, Any]] = {}
+        self._bg_geo_tasks: set[asyncio.Task[Any]] = set()
+        self._bg_geo_inflight_users: set[str] = set()
+        self._bg_geo_sem = asyncio.Semaphore(2)
 
     async def close(self) -> None:
+        if self._bg_geo_tasks:
+            pending = list(self._bg_geo_tasks)
+            for t in pending:
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            self._bg_geo_tasks.clear()
+            self._bg_geo_inflight_users.clear()
         await self._client.aclose()
 
     @staticmethod
@@ -250,15 +261,20 @@ class StreamResolver:
                     data = json.loads(text)
                     uname = str(data.get("username") or "").strip()
                     if uname and str(data.get("id") or "") == mid:
+                        room_status = str(data.get("status") or "off")
+                        raw_live = bool(data.get("isLive"))
+                        raw_online = bool(data.get("isOnline"))
+                        # OBS / external RTMP / mobile broadcasters often report status="public", isLive=true, isOnline=false
+                        is_public_online = (room_status == "public") and (raw_live or raw_online)
                         return {
                             "ok": True,
                             "modelId": mid,
                             "canonicalUsername": uname,
                             "isDeleted": bool(data.get("isDeleted")),
                             "isBlocked": bool(data.get("isBlocked")),
-                            "isOnline": bool(data.get("isOnline")),
-                            "isLive": bool(data.get("isLive")),
-                            "roomStatus": str(data.get("status") or "off"),
+                            "isOnline": is_public_online,
+                            "isLive": raw_live or is_public_online,
+                            "roomStatus": room_status,
                             "avatarUrl": data.get("avatarUrl") or None,
                             "statusChangedAt": _parse_iso_ms(data.get("statusChangedAt")),
                         }
@@ -439,7 +455,9 @@ class StreamResolver:
         proxy_entry: Any,
         encoded_user: str,
         clean_req_user: str,
-    ) -> tuple[Any, dict[str, Any]] | None:
+        *,
+        timeout_sec: float = 3.8,
+    ) -> tuple[str, Any, dict[str, Any] | None]:
         hdrs = {
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             "Accept-Language": "en-US,en;q=0.9",
@@ -451,20 +469,91 @@ class StreamResolver:
                 proxy_entry.url,
                 hdrs,
                 prefer_curl=True,
-                timeout_sec=4.5,
+                timeout_sec=timeout_sec,
             )
             if 200 <= st < 300 and html and ("__PRELOADED_STATE__" in html or "viewCamBase" in html):
                 parsed = self._parse_stripchat_html(html, fin, clean_req_user, st)
                 if not parsed.get("isGeoBanned") and (parsed.get("modelId") or parsed.get("streamName")):
-                    return proxy_entry, parsed
+                    return "unlocked", proxy_entry, parsed
                 # Proxy worked cleanly at HTTP/Cloudflare level, only this proxy's country is also geoBanned for this model
                 if parsed.get("isGeoBanned"):
                     saw_valid_geobanned_html = True
+        except asyncio.CancelledError:
+            # Cancelled because another country already won the First-Winner Race -> never mark this proxy bad!
+            raise
         except Exception:
             pass
-        if not saw_valid_geobanned_html:
-            self.proxy_pool.mark_bad(proxy_entry.url)
-        return None
+        if saw_valid_geobanned_html:
+            return "geobanned_region", proxy_entry, None
+        self.proxy_pool.mark_bad(proxy_entry.url)
+        return "dead", proxy_entry, None
+
+    @staticmethod
+    def _select_diverse_country_wave(
+        public_cands: list[Any],
+        *,
+        used_urls: set[str],
+        banned_regions: set[str],
+        wave_size: int = 8,
+    ) -> list[Any]:
+        """Pick up to `wave_size` (default 8) distinct-country proxies prioritizing NL, DE, SG, JP, GB, CA, FR, AU."""
+        avail = [
+            c
+            for c in public_cands
+            if c.url not in used_urls and (not c.region or str(c.region).upper() not in banned_regions)
+        ]
+        if not avail:
+            return []
+        priority_rank = {cc: idx for idx, cc in enumerate(FIRST_WINNER_RACE_COUNTRIES)}
+        avail.sort(key=lambda c: priority_rank.get(str(c.region or "").upper(), 99))
+
+        wave: list[Any] = []
+        seen_regions_in_wave: set[str] = set()
+        for c in avail:
+            reg = str(c.region or "").upper()
+            if reg and reg in seen_regions_in_wave:
+                continue
+            if reg:
+                seen_regions_in_wave.add(reg)
+            wave.append(c)
+            used_urls.add(c.url)
+            if len(wave) >= wave_size:
+                return wave
+
+        for c in avail:
+            if c.url in used_urls:
+                continue
+            wave.append(c)
+            used_urls.add(c.url)
+            if len(wave) >= wave_size:
+                break
+        return wave
+
+    def _finalize_unblocked_hit(
+        self,
+        clean_req_user: str,
+        win_entry: Any,
+        parsed: dict[str, Any],
+        *,
+        default_region_label: str = "Auto",
+    ) -> dict[str, Any]:
+        ul = clean_req_user.lower()
+        self.proxy_pool.mark_good(win_entry.url)
+        self.proxy_pool.set_sticky(
+            clean_req_user,
+            proxy_id=win_entry.id,
+            proxy_url=win_entry.url,
+            region=win_entry.region,
+        )
+        self._geo_retry_until.pop(ul, None)
+        return {
+            **parsed,
+            "viaProxyUrl": win_entry.url,
+            "viaProxyMasked": mask_proxy_url(win_entry.url),
+            "unblockedProxyId": win_entry.id,
+            "unblockedRegion": win_entry.region or win_entry.label or default_region_label,
+            "wasGeoBannedDirect": True,
+        }
 
     async def _unlock_stripchat_geoban(
         self,
@@ -473,19 +562,21 @@ class StreamResolver:
         *,
         force_probe: bool = False,
         refresh_proxies: bool = False,
+        priority_only: bool = False,
     ) -> dict[str, Any] | None:
         ul = clean_req_user.lower()
         now_m = time.monotonic()
-        if not force_probe and now_m < self._geo_retry_until.get(ul, 0.0):
+        if not priority_only and not force_probe and now_m < self._geo_retry_until.get(ul, 0.0):
             return None
 
+        include_pub = (not priority_only) and self.proxy_pool.auto_public_enabled
         candidates = await self.proxy_pool.get_candidates(
             clean_req_user,
             self._http_get,
-            include_public=self.proxy_pool.auto_public_enabled,
+            include_public=include_pub,
             force_refresh=refresh_proxies,
         )
-        if not candidates and self.proxy_pool.auto_public_enabled:
+        if not candidates and include_pub:
             candidates = await self.proxy_pool.get_candidates(
                 clean_req_user,
                 self._http_get,
@@ -493,64 +584,144 @@ class StreamResolver:
                 force_refresh=True,
             )
         if not candidates:
-            self._geo_retry_until[ul] = now_m + 60.0
+            if not priority_only:
+                self._geo_retry_until[ul] = now_m + 60.0
             return None
 
-        # Test sticky/custom candidates sequentially first so a saved sticky region succeeds in 1 request
+        banned_regions: set[str] = set()
         priority_cands = [c for c in candidates if c.source in {"sticky", "custom"}]
         public_cands = [c for c in candidates if c.source not in {"sticky", "custom"}]
 
+        # 1. Test pre-pinned sticky / user custom candidates first (sticky succeeds in 1 hop ~0.25s!)
         for cand in priority_cands:
-            hit = await self._probe_single_proxy_stripchat(cand, encoded_user, clean_req_user)
-            if hit:
-                win_entry, parsed = hit
-                self.proxy_pool.mark_good(win_entry.url)
-                self.proxy_pool.set_sticky(
-                    clean_req_user,
-                    proxy_id=win_entry.id,
-                    proxy_url=win_entry.url,
-                    region=win_entry.region,
-                )
-                self._geo_retry_until.pop(ul, None)
-                return {
-                    **parsed,
-                    "viaProxyUrl": win_entry.url,
-                    "viaProxyMasked": mask_proxy_url(win_entry.url),
-                    "unblockedProxyId": win_entry.id,
-                    "unblockedRegion": win_entry.region or win_entry.label or "Proxy",
-                    "wasGeoBannedDirect": True,
-                }
-
-        # Probe diverse-country public proxies in concurrent batches of 10 (up to 40)
-        batch_size = 10
-        for i in range(0, min(len(public_cands), 40), batch_size):
-            batch = public_cands[i : i + batch_size]
-            results = await asyncio.gather(
-                *(self._probe_single_proxy_stripchat(c, encoded_user, clean_req_user) for c in batch),
-                return_exceptions=True,
+            reg = str(cand.region or "").upper()
+            if reg and reg in banned_regions:
+                continue
+            t_sec = 2.8 if cand.source == "sticky" else 3.8
+            kind, win_entry, parsed = await self._probe_single_proxy_stripchat(
+                cand,
+                encoded_user,
+                clean_req_user,
+                timeout_sec=t_sec,
             )
-            for item in results:
-                if isinstance(item, tuple) and len(item) == 2:
-                    win_entry, parsed = item
-                    self.proxy_pool.mark_good(win_entry.url)
-                    self.proxy_pool.set_sticky(
-                        clean_req_user,
-                        proxy_id=win_entry.id,
-                        proxy_url=win_entry.url,
-                        region=win_entry.region,
-                    )
-                    self._geo_retry_until.pop(ul, None)
-                    return {
-                        **parsed,
-                        "viaProxyUrl": win_entry.url,
-                        "viaProxyMasked": mask_proxy_url(win_entry.url),
-                        "unblockedProxyId": win_entry.id,
-                        "unblockedRegion": win_entry.region or win_entry.label or "Auto",
-                        "wasGeoBannedDirect": True,
-                    }
+            if kind == "unlocked" and isinstance(parsed, dict):
+                return self._finalize_unblocked_hit(
+                    clean_req_user,
+                    win_entry,
+                    parsed,
+                    default_region_label="Proxy",
+                )
+            if kind == "geobanned_region" and reg:
+                banned_regions.add(reg)
+
+        if priority_only or not public_cands:
+            if not priority_only:
+                self._geo_retry_until[ul] = time.monotonic() + 90.0
+            return None
+
+        # 2. First-Winner Race across 8 distinct priority countries simultaneously (NL, DE, SG, JP, GB, CA, FR, AU):
+        #    First proxy to unlock at ~0.3s wins immediately and cancels the other 7 tasks!
+        used_urls: set[str] = set()
+        for _wave_idx in range(4):
+            wave = self._select_diverse_country_wave(
+                public_cands,
+                used_urls=used_urls,
+                banned_regions=banned_regions,
+                wave_size=8,
+            )
+            if not wave:
+                break
+            tasks = [
+                asyncio.create_task(
+                    self._probe_single_proxy_stripchat(c, encoded_user, clean_req_user, timeout_sec=3.8)
+                )
+                for c in wave
+            ]
+            winner: tuple[Any, dict[str, Any]] | None = None
+            try:
+                for fut in asyncio.as_completed(tasks):
+                    try:
+                        res = await fut
+                    except BaseException:
+                        continue
+                    if not isinstance(res, tuple) or len(res) != 3:
+                        continue
+                    kind, entry, payload = res
+                    if kind == "unlocked" and isinstance(payload, dict):
+                        winner = (entry, payload)
+                        break
+                    if kind == "geobanned_region" and entry.region:
+                        banned_regions.add(str(entry.region).upper())
+            finally:
+                for t in tasks:
+                    if not t.done():
+                        t.cancel()
+                if tasks:
+                    await asyncio.gather(*tasks, return_exceptions=True)
+
+            if winner is not None:
+                win_entry, parsed = winner
+                return self._finalize_unblocked_hit(
+                    clean_req_user,
+                    win_entry,
+                    parsed,
+                    default_region_label="Auto",
+                )
 
         self._geo_retry_until[ul] = time.monotonic() + 90.0
         return None
+
+    async def prepin_stripchat_region(
+        self,
+        username: str,
+        *,
+        refresh_proxies: bool = False,
+    ) -> dict[str, Any] | None:
+        """Discover and pin an unbanned region for a Geo-Banned streamer even while they are Offline."""
+        clean_u = str(username or "").strip()
+        if not clean_u:
+            return None
+        return await self._unlock_stripchat_geoban(
+            clean_u,
+            quote(clean_u, safe=""),
+            force_probe=True,
+            refresh_proxies=refresh_proxies,
+        )
+
+    def schedule_background_region_pin(
+        self,
+        username: str,
+        on_pinned: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+    ) -> bool:
+        clean_u = str(username or "").strip()
+        ul = clean_u.lower()
+        if not clean_u or ul in self._bg_geo_inflight_users:
+            return False
+        has_any_source = self.proxy_pool.auto_public_enabled or any(
+            p.enabled and not self.proxy_pool.is_bad(p.url) for p in self.proxy_pool.custom_proxies
+        )
+        if not has_any_source:
+            return False
+
+        self._bg_geo_inflight_users.add(ul)
+
+        async def _runner() -> None:
+            try:
+                async with self._bg_geo_sem:
+                    unlocked = await self.prepin_stripchat_region(clean_u)
+                if unlocked and on_pinned is not None:
+                    await on_pinned(unlocked)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+            finally:
+                self._bg_geo_inflight_users.discard(ul)
+
+        task = asyncio.create_task(_runner())
+        self._bg_geo_tasks.add(task)
+        task.add_done_callback(self._bg_geo_tasks.discard)
+        return True
 
     async def fetch_stripchat_model_info(
         self,
@@ -621,8 +792,8 @@ class StreamResolver:
                             )
 
                     if parsed.get("isGeoBanned"):
-                        # 1. Fast 80ms unblocked API lookup by permanent numeric modelId FIRST:
-                        #    Accurately distinguishes truly OFFLINE models from LIVE Geo-Banned models without wasting 40 proxy probes!
+                        # 1. Fast ~80ms unblocked API lookup by permanent numeric modelId FIRST:
+                        #    Accurately distinguishes truly OFFLINE models from LIVE Geo-Banned models (including OBS/Mobile).
                         lookup_id = model_id or clean_known_id
                         by_id: dict[str, Any] = {}
                         if lookup_id.isdigit():
@@ -638,12 +809,38 @@ class StreamResolver:
                                     parsed["avatarUrl"] = by_id["avatarUrl"]
                                 if not parsed.get("statusChangedAt") and by_id.get("statusChangedAt"):
                                     parsed["statusChangedAt"] = by_id["statusChangedAt"]
-                                # Confirmed truly offline -> return immediately (0 proxy overhead!)
+
+                                # Attach any pre-pinned sticky region immediately (0ms lookup!)
+                                sticky_now = self.proxy_pool.get_sticky(clean_req_user)
+                                if sticky_now:
+                                    parsed["unblockedRegion"] = str(sticky_now.get("region") or "Proxy")
+                                    parsed["unblockedProxyId"] = str(sticky_now.get("proxyId") or "sticky")
+                                    parsed["viaProxyUrl"] = str(sticky_now.get("proxyUrl") or "")
+
+                                # 1a. Confirmed truly offline -> return immediately (watcher pre-pins region asynchronously!)
                                 if not parsed["isOnline"] and not parsed["isLive"]:
                                     parsed["confirmedOffline"] = True
                                     return parsed
 
-                        # 2. Model IS live (or ID lookup unavailable) -> unlock room page via Sticky / Custom / Public Proxy Pool
+                                # 1b. Model IS live -> try pre-pinned sticky / user custom proxy first (1 fast hop ~0.25s)
+                                unlocked_fast = await self._unlock_stripchat_geoban(
+                                    clean_req_user,
+                                    encoded,
+                                    force_probe=force_proxy_probe,
+                                    refresh_proxies=refresh_proxies,
+                                    priority_only=True,
+                                )
+                                if unlocked_fast:
+                                    return unlocked_fast
+
+                                # 1c. Instant Direct-CDN fast path (~0.2s total to live video without waiting on 40 public proxies!)
+                                if parsed.get("isOnline"):
+                                    parsed["streamName"] = lookup_id
+                                    parsed["directCdnByModelId"] = True
+                                    self.schedule_background_region_pin(clean_req_user)
+                                    return parsed
+
+                        # 2. Fallback when modelId lookup is unavailable -> run 8-country First-Winner Race
                         unlocked = await self._unlock_stripchat_geoban(
                             clean_req_user,
                             encoded,
@@ -653,7 +850,6 @@ class StreamResolver:
                         if unlocked:
                             return unlocked
 
-                        # 3. Direct CDN fallback by numeric modelId (on Stripchat streamName === modelId, and doppiocdn is rarely geo-fenced!)
                         if parsed.get("isOnline") and lookup_id.isdigit():
                             parsed["streamName"] = lookup_id
                             parsed["directCdnByModelId"] = True
@@ -822,20 +1018,47 @@ class StreamResolver:
             return out
 
         hdrs = {"Origin": "https://stripchat.com", "Referer": "https://stripchat.com/"}
-        for m_url in master_candidates:
-            try:
-                st, text, used_proxy_for_cdn = await self._hls_get(m_url, hdrs, proxy_url=via_proxy_url)
-                if 200 <= st < 300 and "#EXT-X-STREAM-INF" in text:
-                    if used_proxy_for_cdn and via_proxy_url:
-                        ffmpeg_proxy_url = via_proxy_url
-                    for item in parse_master(text, m_url):
-                        if item["qualityStr"] not in seen:
-                            seen.add(item["qualityStr"])
-                            qualities.append(item)
-                    if "doppiocdn.org" in m_url or any(q["height"] >= 720 for q in qualities):
-                        break
-            except Exception:
-                continue
+        direct_cdn_confirmed = False
+
+        async def _try_master_candidates(proxy_u: str) -> None:
+            nonlocal ffmpeg_proxy_url, direct_cdn_confirmed
+            for m_url in master_candidates:
+                try:
+                    st, text, used_proxy_for_cdn = await self._hls_get(m_url, hdrs, proxy_url=proxy_u)
+                    if 200 <= st < 300 and "#EXT-X-STREAM-INF" in text:
+                        if used_proxy_for_cdn and proxy_u:
+                            ffmpeg_proxy_url = proxy_u
+                        else:
+                            direct_cdn_confirmed = True
+                        for item in parse_master(text, m_url):
+                            if item["qualityStr"] not in seen:
+                                seen.add(item["qualityStr"])
+                                qualities.append(item)
+                        if "doppiocdn.org" in m_url or any(q["height"] >= 720 for q in qualities):
+                            break
+                except Exception:
+                    continue
+
+        await _try_master_candidates(via_proxy_url)
+
+        # Safety net: if Direct-CDN fast path was blocked on CDN, immediately run 8-country First-Winner Race and retry via winning proxy
+        if not qualities and info.get("directCdnByModelId") and not via_proxy_url:
+            clean_u = str(username or "").strip()
+            unlocked_cdn = await self._unlock_stripchat_geoban(
+                clean_u,
+                quote(clean_u, safe=""),
+                force_probe=True,
+                refresh_proxies=refresh_proxies,
+            )
+            if unlocked_cdn and unlocked_cdn.get("viaProxyUrl"):
+                via_proxy_url = str(unlocked_cdn["viaProxyUrl"]).strip()
+                self._resolved_hls_proxy[ul_key] = {
+                    "viaProxyUrl": via_proxy_url,
+                    "unblockedProxyId": unlocked_cdn.get("unblockedProxyId") or "",
+                    "unblockedRegion": unlocked_cdn.get("unblockedRegion") or "",
+                    "ffmpegProxyUrl": "",
+                }
+                await _try_master_candidates(via_proxy_url)
 
         probe_set: list[str] = []
         if api_is_source and api_height > 0 and "source" not in seen:
@@ -855,13 +1078,14 @@ class StreamResolver:
                     else f"https://{hls_domain}/{hls_path}/{stream_name}/{stream_name}_{q_str}.m3u8"
                 )
                 found = None
+                probe_proxy = "" if direct_cdn_confirmed else via_proxy_url
                 for candidate in (base + suffix, base):
                     try:
-                        st, txt, used_proxy_for_cdn = await self._hls_get(candidate, hdrs, proxy_url=via_proxy_url)
+                        st, txt, used_proxy_for_cdn = await self._hls_get(candidate, hdrs, proxy_url=probe_proxy)
                         if 200 <= st < 400 and "#EXTM3U" in txt:
-                            if used_proxy_for_cdn and via_proxy_url:
+                            if used_proxy_for_cdn and probe_proxy:
                                 nonlocal ffmpeg_proxy_url
-                                ffmpeg_proxy_url = via_proxy_url
+                                ffmpeg_proxy_url = probe_proxy
                             found = candidate
                             break
                     except Exception:
