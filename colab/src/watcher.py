@@ -487,7 +487,11 @@ class CloudPresenceWatcher:
 
         return changed
 
-    async def _check_one(self, streamer: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
+    async def _check_one(
+        self,
+        streamer: dict[str, Any],
+        on_start: Callable[[str], Awaitable[None]] | None = None,
+    ) -> tuple[str, dict[str, Any] | None]:
         raw_uname = str(streamer.get("username") or "").strip()
         plat = str(streamer.get("platform") or "stripchat").strip().lower()
         m_full = re.match(r"^(stripchat|chaturbate)\s+(\S+)(?:\s+loved)?$", raw_uname, re.IGNORECASE)
@@ -501,6 +505,11 @@ class CloudPresenceWatcher:
             return "", None
         known_mid = str(self._find_meta_ci(uname).get("modelId") or "").strip()
         async with self._sem:
+            if on_start is not None:
+                try:
+                    await on_start(uname)
+                except Exception:
+                    pass
             await asyncio.sleep(random.uniform(0.02, 0.18))
             res = await self.resolver.fetch_presence(uname, plat, known_model_id=known_mid)
             if not res.get("ok"):
@@ -620,6 +629,7 @@ class CloudPresenceWatcher:
         *,
         force_all: bool = False,
         target_usernames: set[str] | None = None,
+        emit_unchanged: bool = False,
     ) -> dict[str, Any]:
         if self.draining or getattr(self.manager, "draining", False):
             return {}
@@ -661,9 +671,83 @@ class CloudPresenceWatcher:
                 self._last_checked_at[uname] = now
 
         if not due:
+            if force_all and self.emit_cb:
+                try:
+                    await self.emit_cb("presence_refresh_progress", {
+                        "active": False,
+                        "total": 0,
+                        "done": 0,
+                        "currentUser": "",
+                        "checkingUsers": [],
+                        "finished": True,
+                    })
+                except Exception:
+                    pass
             return {}
 
-        results = await asyncio.gather(*(self._check_one(s) for s in due), return_exceptions=True)
+        if force_all and self.emit_cb:
+            total_due = len(due)
+            done_count = 0
+            checking_set: set[str] = set()
+            try:
+                await self.emit_cb("presence_refresh_progress", {
+                    "active": True,
+                    "total": total_due,
+                    "done": 0,
+                    "currentUser": str(due[0].get("username") or ""),
+                    "checkingUsers": [str(s.get("username") or "") for s in due[:6] if s.get("username")],
+                })
+            except Exception:
+                pass
+
+            async def _on_start_check(u_start: str) -> None:
+                checking_set.add(u_start)
+                if self.emit_cb:
+                    try:
+                        await self.emit_cb("presence_refresh_progress", {
+                            "active": True,
+                            "total": total_due,
+                            "done": done_count,
+                            "currentUser": u_start,
+                            "checkingUsers": sorted(checking_set),
+                        })
+                    except Exception:
+                        pass
+
+            tasks = [asyncio.create_task(self._check_one(s, on_start=_on_start_check)) for s in due]
+            results = []
+            for fut in asyncio.as_completed(tasks):
+                try:
+                    res_item = await fut
+                except Exception as exc:
+                    res_item = exc
+                results.append(res_item)
+                done_count += 1
+                fin_uname = ""
+                safe_pres = None
+                if isinstance(res_item, tuple):
+                    fin_uname, raw_pres = res_item
+                    if fin_uname:
+                        checking_set.discard(fin_uname)
+                    if isinstance(raw_pres, dict):
+                        safe_pres = {k: v for k, v in raw_pres.items() if k != "unblockedProxyUrl"}
+                next_cur = next(iter(sorted(checking_set)), fin_uname)
+                if self.emit_cb:
+                    try:
+                        await self.emit_cb("presence_refresh_progress", {
+                            "active": done_count < total_due,
+                            "total": total_due,
+                            "done": done_count,
+                            "currentUser": next_cur,
+                            "finishedUser": fin_uname,
+                            "checkingUsers": sorted(checking_set),
+                            **({"presence": safe_pres} if safe_pres else {}),
+                        })
+                    except Exception:
+                        pass
+        else:
+            results = await asyncio.gather(*(self._check_one(s) for s in due), return_exceptions=True)
+
         fresh_map: dict[str, dict[str, Any]] = {}
         streamer_by_name = {str(s["username"]): s for s in due}
         rename_events: list[dict[str, str]] = []
@@ -770,7 +854,7 @@ class CloudPresenceWatcher:
 
             presence["username"] = uname
             fresh_map[uname] = presence
-            if target_set:
+            if target_set or emit_unchanged:
                 force_emit_users.add(uname.lower())
 
         if meta_dirty and not rename_events:
@@ -791,6 +875,18 @@ class CloudPresenceWatcher:
         changes = self._compute_diff(fresh_map, active_usernames, force_emit_users=force_emit_users)
         if changes and self.emit_cb:
             await self.emit_cb("presence_diff", {"changes": changes})
+        if force_all and self.emit_cb:
+            try:
+                await self.emit_cb("presence_refresh_progress", {
+                    "active": False,
+                    "total": len(due),
+                    "done": len(due),
+                    "currentUser": "",
+                    "checkingUsers": [],
+                    "finished": True,
+                })
+            except Exception:
+                pass
 
         for uname, presence in fresh_map.items():
             s_obj = streamer_by_name.get(uname)

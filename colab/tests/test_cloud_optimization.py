@@ -575,7 +575,7 @@ async def test_geoban_sticky_proxy_unlock_and_cdn_direct_optimization(tmp_path: 
     watcher.emit_cb = fake_emit
 
     try:
-        diff = await watcher.tick_once(force_all=True)
+        diff = await watcher.tick_once(force_all=True, emit_unchanged=True)
         assert diff["Embes-Damdang"]["isOnline"] is True
         assert diff["Embes-Damdang"]["unblockedRegion"] == "US"
         assert "unblockedProxyUrl" not in diff["Embes-Damdang"]
@@ -1007,7 +1007,7 @@ async def test_first_winner_race_cancels_slow_proxies_and_offline_prepins_region
     try:
         # 1. Offline tick returns immediately and spawns 8-country First-Winner Race in background
         t0 = time.monotonic()
-        diff = await watcher.tick_once(force_all=True)
+        diff = await watcher.tick_once(force_all=True, emit_unchanged=True)
         assert diff["Embes-Damdang"]["isOnline"] is False
         assert diff["Embes-Damdang"]["confirmedOffline"] is True
 
@@ -1045,6 +1045,78 @@ async def test_first_winner_race_cancels_slow_proxies_and_offline_prepins_region
         assert proxy_hits == ["http://10.88.1.1:8080"]  # Only hit pre-pinned NL!
     finally:
         await resolver.close()
+
+
+@pytest.mark.asyncio
+async def test_watcher_tick_once_force_all_emits_live_progress_and_all_unchanged_streamers(tmp_path: Path) -> None:
+    import json
+
+    pool = DriveAccountPool()
+    sess_mgr = SmartSessionManager(base_sessions_dir=tmp_path / "sessions")
+    mgr = RecordJobManager(session_manager=sess_mgr, drive_pool=pool)
+
+    watcher = CloudPresenceWatcher(mgr, config_file=tmp_path / "cloud_force_all.json")
+    watcher.update_config({
+        "streamers": [
+            {"platform": "stripchat", "username": "Model_A", "loved": False},
+            {"platform": "stripchat", "username": "Model_B", "loved": False},
+        ],
+        "settings": {"autoDownloadEnabled": False, "autoDownloadStreamers": []},
+    })
+    watcher.last_presence["Model_A"] = {"username": "Model_A", "isOnline": False, "roomStatus": "off", "checkedAt": 100}
+    watcher.last_presence["Model_B"] = {"username": "Model_B", "isOnline": False, "roomStatus": "off", "checkedAt": 100}
+
+    async def fake_fetch_presence(uname: str, plat: str, *, known_model_id: str = ""):
+        await asyncio.sleep(0.01)
+        return {
+            "ok": True,
+            "username": uname,
+            "platform": plat,
+            "isOnline": False,
+            "isLive": False,
+            "isTicketShow": False,
+            "roomStatus": "off",
+            "ticketRate": 0,
+            "privateRate": 0,
+            "maxQuality": None,
+            "viewerCount": 0,
+            "avatarUrl": None,
+            "coverUrl": None,
+            "unblockedProxyUrl": "http://user:pass@9.9.9.9:8080",
+            "checkedAt": 1234,
+        }
+
+    watcher.resolver.fetch_presence = fake_fetch_presence  # type: ignore[method-assign]
+    emitted: list[tuple[str, dict]] = []
+
+    async def fake_emit(ev: str, data: dict) -> None:
+        emitted.append((ev, data))
+
+    watcher.emit_cb = fake_emit
+
+    diff = await watcher.tick_once(force_all=True, emit_unchanged=True)
+    assert "Model_A" in diff and "Model_B" in diff
+
+    progress_events = [d for ev, d in emitted if ev == "presence_refresh_progress"]
+    assert len(progress_events) >= 3
+    assert any(p.get("active") is True and p.get("total") == 2 and len(p.get("checkingUsers") or []) >= 1 for p in progress_events)
+    assert any(p.get("done") == 1 and p.get("total") == 2 and p.get("finishedUser") in {"Model_A", "Model_B"} for p in progress_events)
+    final_prog = progress_events[-1]
+    assert final_prog.get("done") == 2
+    assert final_prog.get("total") == 2
+    assert final_prog.get("active") is False
+    assert final_prog.get("finished") is True
+    assert final_prog.get("checkingUsers") == []
+
+    diff_events = [d for ev, d in emitted if ev == "presence_diff"]
+    assert len(diff_events) == 1
+    assert set(diff_events[0].get("changes", {}).keys()) == {"Model_A", "Model_B"}
+
+    ui_events = [(ev, d) for ev, d in emitted if ev in ("presence_refresh_progress", "presence_diff")]
+    raw_ui = json.dumps(ui_events)
+    assert "unblockedProxyUrl" not in raw_ui
+    assert "user:pass" not in raw_ui
+
 
 
 
