@@ -6,12 +6,13 @@ import shutil
 import time
 from typing import Any
 
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 from .config import AUTO_STOP_ENABLED, AUTO_STOP_IDLE_MINUTES, BASE_DIR, ENV_NAME, SESSION_GAP_MINUTES
 from .merger import get_disk_free
+from .preview import ColabPreviewManager
 from .recorder.hls_recorder import RecordJobManager
 from .relay_client import start_colab_relay
 from .resolver import StreamResolver
@@ -31,6 +32,8 @@ manager = RecordJobManager()
 resolver = StreamResolver()
 manager.local_resolve_fn = resolver.resolve_stream_url
 watcher = CloudPresenceWatcher(manager, resolver)
+preview_manager = ColabPreviewManager(manager, resolver)
+watcher.preview_manager = preview_manager  # type: ignore[attr-defined]
 relay_task: asyncio.Task | None = None
 watcher_task: asyncio.Task | None = None
 heartbeat_task: asyncio.Task | None = None
@@ -76,6 +79,14 @@ class DriveMergeBody(BaseModel):
     parts: list[dict[str, Any]] = []
     drivePool: dict[str, Any] | None = None
     options: dict[str, Any] = {}
+
+
+class PreviewStartBody(BaseModel):
+    username: str
+    platform: str = "stripchat"
+    preferredQuality: str = "best"
+    preferAttach: bool = True
+    forceNew: bool = False
 
 
 class DrainServerBody(BaseModel):
@@ -136,6 +147,7 @@ async def shutdown() -> None:
     for task in (relay_task, watcher_task, heartbeat_task, grace_task, autostop_task):
         if task and not task.done():
             task.cancel()
+    await preview_manager.stop_all()
     await resolver.close()
     await manager.drive_uploader.close()
 
@@ -216,3 +228,33 @@ async def api_begin_drain(body: DrainServerBody) -> dict[str, Any]:
         replacement_room_id=body.replacementRoomId,
         max_wait_sec=body.maxWaitSec,
     )
+
+
+@app.post("/preview/start", dependencies=[Depends(require_token)])
+async def api_preview_start(body: PreviewStartBody) -> dict[str, Any]:
+    ps = await preview_manager.start_preview(
+        body.username,
+        body.platform,
+        preferred_quality=body.preferredQuality,
+        prefer_attach=body.preferAttach,
+        force_new=body.forceNew,
+    )
+    return {"ok": True, "preview": ps.to_public_dict()}
+
+
+@app.post("/preview/{preview_id}/stop", dependencies=[Depends(require_token)])
+async def api_preview_stop(preview_id: str) -> dict[str, Any]:
+    return {"ok": await preview_manager.stop_preview(preview_id)}
+
+
+@app.get("/preview/{preview_id}/{asset_name}", dependencies=[Depends(require_token)])
+async def api_preview_asset(preview_id: str, asset_name: str) -> Response:
+    try:
+        data, ctype = await preview_manager.fetch_asset(preview_id, asset_name)
+        return Response(content=data, media_type=ctype, headers={"Cache-Control": "no-store"})
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc

@@ -29,6 +29,7 @@ from ..providers.drive_uploader import (
     DriveAccountPool,
     DriveUploader,
 )
+from ..proxy_pool import LocalHttpToSocksBridge
 from ..session_manager import VN_TZ, SmartSessionManager, StreamSession, safe_name, sanitize_quality_for_filename
 
 
@@ -1155,6 +1156,18 @@ class RecordJobManager:
         upload_task = asyncio.create_task(_upload_worker())
         self._upload_workers[job.job_id] = upload_task
         stream_went_offline = False
+        socks_bridge: LocalHttpToSocksBridge | None = None
+        socks_bridge_src: str = ""
+
+        async def _close_socks_bridge() -> None:
+            nonlocal socks_bridge, socks_bridge_src
+            if socks_bridge is not None:
+                try:
+                    await socks_bridge.close()
+                except Exception:
+                    pass
+                socks_bridge = None
+                socks_bridge_src = ""
 
         try:
             while not job.stop_requested:
@@ -1166,9 +1179,25 @@ class RecordJobManager:
                             job.quality_label = str(fresh["qualityLabel"])
                         if fresh.get("headers"):
                             job.headers = dict(fresh["headers"])
+                        if "proxyUrl" in fresh:
+                            job.options["proxyUrl"] = str(fresh.get("proxyUrl") or "")
 
                 if not job.quality_url:
                     raise RuntimeError("Không lấy được stream URL hợp lệ cho streamer.")
+
+                raw_proxy = str(job.options.get("proxyUrl") or "").strip()
+                ffmpeg_http_proxy = ""
+                if raw_proxy:
+                    if raw_proxy.lower().startswith("socks5"):
+                        if socks_bridge is None or socks_bridge_src != raw_proxy:
+                            await _close_socks_bridge()
+                            socks_bridge = LocalHttpToSocksBridge(raw_proxy)
+                            socks_bridge_src = raw_proxy
+                            ffmpeg_http_proxy = await socks_bridge.start()
+                        else:
+                            ffmpeg_http_proxy = socks_bridge.local_url
+                    elif raw_proxy.lower().startswith(("http://", "https://")):
+                        ffmpeg_http_proxy = raw_proxy
 
                 ts_str = datetime.now(VN_TZ).strftime("%Y%m%d%H%M%S")
                 q_clean = sanitize_quality_for_filename(job.quality_label, job.quality_url)
@@ -1189,6 +1218,7 @@ class RecordJobManager:
                     "-user_agent",
                     ua,
                     *(["-headers", hdr_lines] if hdr_lines else []),
+                    *(["-http_proxy", ffmpeg_http_proxy] if ffmpeg_http_proxy else []),
                     "-reconnect", "1",
                     "-reconnect_on_network_error", "1",
                     "-reconnect_on_http_error", "5xx",
@@ -1411,6 +1441,8 @@ class RecordJobManager:
                     job.quality_url = str(fresh["qualityUrl"])
                     if fresh.get("headers"):
                         job.headers = dict(fresh["headers"])
+                    if "proxyUrl" in fresh:
+                        job.options["proxyUrl"] = str(fresh.get("proxyUrl") or "")
 
             # Wait for all queued background segment uploads to finish before finalizing or entering grace_period
             upload_queue.put_nowait(None)
@@ -1474,6 +1506,7 @@ class RecordJobManager:
             job.log(f"Lỗi ghi hình: {exc}")
             await self._emit("error", job)
         finally:
+            await _close_socks_bridge()
             self._upload_queues.pop(job.job_id, None)
             self._upload_workers.pop(job.job_id, None)
             if self.draining:

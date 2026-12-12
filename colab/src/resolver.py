@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import re
 import time
@@ -9,6 +10,8 @@ from typing import Any
 from urllib.parse import quote, urljoin, urlsplit
 
 import httpx
+
+from .proxy_pool import GeoProxyPool, mask_proxy_url
 
 CHROME_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -161,9 +164,48 @@ class StreamResolver:
             follow_redirects=True,
             headers={"User-Agent": CHROME_UA},
         )
+        self.proxy_pool = GeoProxyPool()
+        self._geo_retry_until: dict[str, float] = {}
+        self._resolved_hls_proxy: dict[str, dict[str, Any]] = {}
 
     async def close(self) -> None:
         await self._client.aclose()
+
+    @staticmethod
+    def _httpx_proxy_kwarg(proxy_url: str) -> dict[str, Any]:
+        params = inspect.signature(httpx.AsyncClient.__init__).parameters
+        if "proxy" in params:
+            return {"proxy": proxy_url}
+        return {"proxies": proxy_url}
+
+    async def _http_get_via_proxy(
+        self,
+        url: str,
+        proxy_url: str,
+        headers: dict[str, str] | None = None,
+        *,
+        prefer_curl: bool = False,
+        timeout_sec: float = 8.0,
+    ) -> tuple[int, str, str]:
+        req_headers = {"User-Agent": CHROME_UA, **(headers or {})}
+        clean_proxy = str(proxy_url or "").strip()
+        if not clean_proxy:
+            return await self._http_get_with_url(url, headers, prefer_curl=prefer_curl)
+        if prefer_curl and _CurlAsyncSession is not None:
+            try:
+                async with _CurlAsyncSession(impersonate="chrome", timeout=timeout_sec) as sess:
+                    r = await sess.get(url, headers=req_headers, proxy=clean_proxy, allow_redirects=True)
+                    return int(r.status_code), str(r.text or ""), str(getattr(r, "url", "") or url)
+            except Exception:
+                pass
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(connect=min(6.0, timeout_sec), read=timeout_sec, write=6.0, pool=6.0),
+            follow_redirects=True,
+            headers={"User-Agent": CHROME_UA},
+            **self._httpx_proxy_kwarg(clean_proxy),
+        ) as p_client:
+            resp = await p_client.get(url, headers=req_headers)
+            return int(resp.status_code), str(resp.text or ""), str(resp.url or url)
 
     async def _http_get_with_url(
         self,
@@ -238,12 +280,272 @@ class StreamResolver:
             except Exception:
                 pass
 
+    def _parse_stripchat_html(
+        self,
+        html: str,
+        final_url: str,
+        clean_req_user: str,
+        status: int,
+    ) -> dict[str, Any]:
+        state = extract_stripchat_state(html)
+        is_online = False
+        is_live = False
+        is_geo_banned = False
+        geo_model_id = ""
+        geo_username = ""
+        stream_name = None
+        model_id = ""
+        canonical_username = ""
+        previous_username = ""
+        room_status = "off"
+        avatar_url = None
+        cover_url = None
+        viewers_count = 0
+        ticket_rate = 0
+        private_rate = 0
+        status_changed_at: int | None = None
+        broadcast_settings: dict[str, Any] = {}
+
+        if state and (state.get("viewCam") or state.get("viewCamBase")):
+            vc = state.get("viewCam") or {}
+            vcb = state.get("viewCamBase") or {}
+            vcb_model = vcb.get("model") or {}
+            vc_model = vc.get("model") or {}
+            bs = vcb.get("broadcastSettings") or {}
+
+            vcb_err = vcb.get("error") if isinstance(vcb.get("error"), dict) else {}
+            vc_err = vc.get("error") if isinstance(vc.get("error"), dict) else {}
+            err_obj = vcb_err or vc_err
+            err_type = str(err_obj.get("type") or "").strip().lower()
+            if err_type in {"geobanned", "geo_banned", "geoblocked"}:
+                is_geo_banned = True
+                err_m = err_obj.get("model") if isinstance(err_obj.get("model"), dict) else {}
+                if err_m.get("id"):
+                    geo_model_id = str(err_m["id"]).strip()
+                if err_m.get("username"):
+                    geo_username = str(err_m["username"]).strip()
+
+            raw_mid = vcb_model.get("id") or vc_model.get("id") or geo_model_id
+            model_id = str(raw_mid).strip() if raw_mid else ""
+            canonical_username = str(
+                vcb_model.get("username")
+                or vc_model.get("username")
+                or vcb_model.get("login")
+                or vc_model.get("login")
+                or geo_username
+                or ""
+            ).strip()
+            previous_username = str(
+                vcb_model.get("previousUsername")
+                or vc_model.get("previousUsername")
+                or ""
+            ).strip()
+
+            room_status = str(vcb_model.get("status") or vc_model.get("status") or "off")
+            is_live = bool(vcb_model.get("isLive") or vc_model.get("isLive"))
+            is_online = (not is_geo_banned) and (
+                (vc.get("isCamAvailable") is True)
+                or (vcb_model.get("isLive") is True and room_status == "public")
+            )
+            raw_sname = vcb_model.get("streamName") or vcb_model.get("id")
+            stream_name = str(raw_sname) if (raw_sname and not is_geo_banned) else None
+            avatar_url = vc_model.get("avatarUrl") or vcb_model.get("avatarUrl")
+            cover_url = (
+                vc_model.get("previewUrl")
+                or vc_model.get("previewUrlThumbBig")
+                or vcb_model.get("previewUrl")
+                or vcb_model.get("previewUrlThumbBig")
+            )
+            viewers_count = int(vc.get("viewersCount") or vcb.get("viewersCount") or 0)
+            ticket_rate = int(vc_model.get("ticketRate") or vc_model.get("groupRate") or 0)
+            private_rate = int(vc_model.get("privateRate") or 0)
+            status_changed_at = _parse_iso_ms(
+                vcb_model.get("statusChangedAt")
+                or vc_model.get("statusChangedAt")
+                or vc_model.get("wentIdleAt")
+                or vcb_model.get("wentIdleAt")
+            )
+            broadcast_settings = {
+                "fps": int(bs.get("fps") or 0),
+                "width": int(bs.get("width") or 0),
+                "height": int(bs.get("height") or 0),
+                "isSourcePreset": bool(bs.get("isSourcePreset")),
+                "presets": list(bs.get("presets") or []),
+            }
+        else:
+            is_online = '"isCamAvailable":true' in html
+            is_live = is_online
+            room_status = "public" if is_online else "off"
+            m_sn = re.search(r'"streamName":"([^"]+)"', html)
+            if m_sn:
+                stream_name = m_sn.group(1)
+            m_sc = re.search(r'"statusChangedAt":"([^"]+)"', html)
+            if m_sc:
+                status_changed_at = _parse_iso_ms(m_sc.group(1))
+            if stream_name:
+                redir_u = _extract_redirected_username(final_url)
+                if redir_u:
+                    canonical_username = redir_u
+
+        if not canonical_username:
+            redir_u = _extract_redirected_username(final_url)
+            if redir_u and redir_u.lower() != clean_req_user.lower():
+                canonical_username = redir_u
+
+        if not avatar_url:
+            m_av = re.search(r'"avatarUrl":"(https?:[^"]+)"', html)
+            if m_av:
+                avatar_url = m_av.group(1).replace("\\/", "/")
+        if not cover_url:
+            m_og = re.search(r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\'](https?:[^"\']+)["\']', html, re.IGNORECASE)
+            if m_og:
+                cover_url = m_og.group(1)
+        if not avatar_url and cover_url:
+            avatar_url = cover_url
+
+        clean_presets = [p for p in broadcast_settings.get("presets", []) if "blurred" not in str(p)]
+        max_quality = clean_presets[0] if clean_presets else (
+            f"{broadcast_settings['height']}p" if broadcast_settings.get("height") else None
+        )
+        return {
+            "ok": True,
+            "rateLimited": False,
+            "httpStatus": status,
+            "modelId": model_id,
+            "canonicalUsername": canonical_username or clean_req_user,
+            "previousUsername": previous_username,
+            "isOnline": is_online,
+            "isLive": is_live,
+            "isGeoBanned": is_geo_banned,
+            "geoBanned": is_geo_banned,
+            "isTicketShow": is_live and room_status in {"ticketShow", "groupShow"},
+            "roomStatus": room_status,
+            "streamName": stream_name,
+            "avatarUrl": avatar_url,
+            "coverUrl": cover_url,
+            "viewersCount": viewers_count,
+            "ticketRate": ticket_rate,
+            "privateRate": private_rate,
+            "statusChangedAt": status_changed_at,
+            "broadcastSettings": broadcast_settings,
+            "maxQuality": max_quality,
+        }
+
+    async def _probe_single_proxy_stripchat(
+        self,
+        proxy_entry: Any,
+        encoded_user: str,
+        clean_req_user: str,
+    ) -> tuple[Any, dict[str, Any]] | None:
+        hdrs = {
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
+        }
+        for domain in ("https://stripchat.com", "https://vi.stripchat.global"):
+            try:
+                st, html, fin = await self._http_get_via_proxy(
+                    f"{domain}/{encoded_user}",
+                    proxy_entry.url,
+                    hdrs,
+                    prefer_curl=True,
+                    timeout_sec=7.5,
+                )
+                if 200 <= st < 300 and html and ("__PRELOADED_STATE__" in html or "viewCamBase" in html):
+                    parsed = self._parse_stripchat_html(html, fin, clean_req_user, st)
+                    if not parsed.get("isGeoBanned") and (parsed.get("modelId") or parsed.get("streamName")):
+                        return proxy_entry, parsed
+                    # Proxy worked at HTTP level, but that proxy's region is ALSO geoBanned
+                    if parsed.get("isGeoBanned"):
+                        break
+            except Exception:
+                continue
+        self.proxy_pool.mark_bad(proxy_entry.url)
+        return None
+
+    async def _unlock_stripchat_geoban(
+        self,
+        clean_req_user: str,
+        encoded_user: str,
+        *,
+        force_probe: bool = False,
+    ) -> dict[str, Any] | None:
+        ul = clean_req_user.lower()
+        now_m = time.monotonic()
+        if not force_probe and now_m < self._geo_retry_until.get(ul, 0.0):
+            return None
+
+        candidates = await self.proxy_pool.get_candidates(
+            clean_req_user,
+            self._http_get,
+            include_public=self.proxy_pool.auto_public_enabled,
+        )
+        if not candidates:
+            self._geo_retry_until[ul] = now_m + 120.0
+            return None
+
+        # Test sticky/custom candidates sequentially first so a saved sticky region succeeds in 1 request
+        priority_cands = [c for c in candidates if c.source in {"sticky", "custom"}]
+        public_cands = [c for c in candidates if c.source not in {"sticky", "custom"}]
+
+        for cand in priority_cands:
+            hit = await self._probe_single_proxy_stripchat(cand, encoded_user, clean_req_user)
+            if hit:
+                win_entry, parsed = hit
+                self.proxy_pool.mark_good(win_entry.url)
+                self.proxy_pool.set_sticky(
+                    clean_req_user,
+                    proxy_id=win_entry.id,
+                    proxy_url=win_entry.url,
+                    region=win_entry.region,
+                )
+                self._geo_retry_until.pop(ul, None)
+                return {
+                    **parsed,
+                    "viaProxyUrl": win_entry.url,
+                    "viaProxyMasked": mask_proxy_url(win_entry.url),
+                    "unblockedProxyId": win_entry.id,
+                    "unblockedRegion": win_entry.region or win_entry.label or "Proxy",
+                    "wasGeoBannedDirect": True,
+                }
+
+        # Probe public proxies in small concurrent batches (6 at a time, up to 18)
+        batch_size = 6
+        for i in range(0, min(len(public_cands), 18), batch_size):
+            batch = public_cands[i : i + batch_size]
+            results = await asyncio.gather(
+                *(self._probe_single_proxy_stripchat(c, encoded_user, clean_req_user) for c in batch),
+                return_exceptions=True,
+            )
+            for item in results:
+                if isinstance(item, tuple) and len(item) == 2:
+                    win_entry, parsed = item
+                    self.proxy_pool.mark_good(win_entry.url)
+                    self.proxy_pool.set_sticky(
+                        clean_req_user,
+                        proxy_id=win_entry.id,
+                        proxy_url=win_entry.url,
+                        region=win_entry.region,
+                    )
+                    self._geo_retry_until.pop(ul, None)
+                    return {
+                        **parsed,
+                        "viaProxyUrl": win_entry.url,
+                        "viaProxyMasked": mask_proxy_url(win_entry.url),
+                        "unblockedProxyId": win_entry.id,
+                        "unblockedRegion": win_entry.region or win_entry.label or "Auto",
+                        "wasGeoBannedDirect": True,
+                    }
+
+        self._geo_retry_until[ul] = time.monotonic() + 180.0
+        return None
+
     async def fetch_stripchat_model_info(
         self,
         username: str,
         *,
         known_model_id: str = "",
         _allow_id_fallback: bool = True,
+        force_proxy_probe: bool = False,
     ) -> dict[str, Any]:
         clean_req_user = str(username).strip()
         clean_known_id = str(known_model_id or "").strip()
@@ -273,6 +575,7 @@ class StreamResolver:
                                 new_u,
                                 known_model_id=clean_known_id,
                                 _allow_id_fallback=False,
+                                force_proxy_probe=force_proxy_probe,
                             )
                     return {"ok": True, "rateLimited": False, "httpStatus": 404, "isOnline": False, "isLive": False, "roomStatus": "off", "streamName": None}
                 if 200 <= status < 300:
@@ -283,155 +586,88 @@ class StreamResolver:
                         else:
                             asyncio.create_task(self._maybe_refresh_pkey(m_mmp.group(0)))
 
-                    state = extract_stripchat_state(html)
-                    is_online = False
-                    is_live = False
-                    stream_name = None
-                    model_id = ""
-                    canonical_username = ""
-                    previous_username = ""
-                    room_status = "off"
-                    avatar_url = None
-                    cover_url = None
-                    viewers_count = 0
-                    ticket_rate = 0
-                    private_rate = 0
-                    status_changed_at: int | None = None
-                    broadcast_settings: dict[str, Any] = {}
+                    parsed = self._parse_stripchat_html(html, final_url, clean_req_user, status)
+                    model_id = str(parsed.get("modelId") or "")
 
-                    if state and (state.get("viewCam") or state.get("viewCamBase")):
-                        vc = state.get("viewCam") or {}
-                        vcb = state.get("viewCamBase") or {}
-                        vcb_model = vcb.get("model") or {}
-                        vc_model = vc.get("model") or {}
-                        bs = vcb.get("broadcastSettings") or {}
+                    # Guard against old username being claimed by a different person when we know original modelId
+                    if (
+                        _allow_id_fallback
+                        and clean_known_id.isdigit()
+                        and model_id
+                        and model_id != clean_known_id
+                    ):
+                        by_id = await self.fetch_stripchat_model_by_id(clean_known_id)
+                        new_u = str(by_id.get("canonicalUsername") or "").strip()
+                        if by_id.get("ok") and not by_id.get("isDeleted") and new_u and new_u.lower() != clean_req_user.lower():
+                            return await self.fetch_stripchat_model_info(
+                                new_u,
+                                known_model_id=clean_known_id,
+                                _allow_id_fallback=False,
+                                force_proxy_probe=force_proxy_probe,
+                            )
 
-                        raw_mid = vcb_model.get("id") or vc_model.get("id")
-                        model_id = str(raw_mid).strip() if raw_mid else ""
-                        canonical_username = str(
-                            vcb_model.get("username")
-                            or vc_model.get("username")
-                            or vcb_model.get("login")
-                            or vc_model.get("login")
-                            or ""
-                        ).strip()
-                        previous_username = str(
-                            vcb_model.get("previousUsername")
-                            or vc_model.get("previousUsername")
-                            or ""
-                        ).strip()
-
-                        # Guard against old username being claimed by a different person when we know original modelId
-                        if (
-                            _allow_id_fallback
-                            and clean_known_id.isdigit()
-                            and model_id
-                            and model_id != clean_known_id
-                        ):
-                            by_id = await self.fetch_stripchat_model_by_id(clean_known_id)
-                            new_u = str(by_id.get("canonicalUsername") or "").strip()
-                            if by_id.get("ok") and not by_id.get("isDeleted") and new_u and new_u.lower() != clean_req_user.lower():
-                                return await self.fetch_stripchat_model_info(
-                                    new_u,
-                                    known_model_id=clean_known_id,
-                                    _allow_id_fallback=False,
-                                )
-
-                        room_status = str(vcb_model.get("status") or vc_model.get("status") or "off")
-                        is_live = bool(vcb_model.get("isLive") or vc_model.get("isLive"))
-                        is_online = (vc.get("isCamAvailable") is True) or (
-                            vcb_model.get("isLive") is True and room_status == "public"
+                    if parsed.get("isGeoBanned"):
+                        unlocked = await self._unlock_stripchat_geoban(
+                            clean_req_user,
+                            encoded,
+                            force_probe=force_proxy_probe,
                         )
-                        raw_sname = vcb_model.get("streamName") or vcb_model.get("id")
-                        stream_name = str(raw_sname) if raw_sname else None
-                        avatar_url = vc_model.get("avatarUrl") or vcb_model.get("avatarUrl")
-                        cover_url = (
-                            vc_model.get("previewUrl")
-                            or vc_model.get("previewUrlThumbBig")
-                            or vcb_model.get("previewUrl")
-                            or vcb_model.get("previewUrlThumbBig")
-                        )
-                        viewers_count = int(vc.get("viewersCount") or vcb.get("viewersCount") or 0)
-                        ticket_rate = int(vc_model.get("ticketRate") or vc_model.get("groupRate") or 0)
-                        private_rate = int(vc_model.get("privateRate") or 0)
-                        status_changed_at = _parse_iso_ms(
-                            vcb_model.get("statusChangedAt")
-                            or vc_model.get("statusChangedAt")
-                            or vc_model.get("wentIdleAt")
-                            or vcb_model.get("wentIdleAt")
-                        )
-                        broadcast_settings = {
-                            "fps": int(bs.get("fps") or 0),
-                            "width": int(bs.get("width") or 0),
-                            "height": int(bs.get("height") or 0),
-                            "isSourcePreset": bool(bs.get("isSourcePreset")),
-                            "presets": list(bs.get("presets") or []),
-                        }
-                    else:
-                        is_online = '"isCamAvailable":true' in html
-                        is_live = is_online
-                        room_status = "public" if is_online else "off"
-                        m_sn = re.search(r'"streamName":"([^"]+)"', html)
-                        if m_sn:
-                            stream_name = m_sn.group(1)
-                        m_sc = re.search(r'"statusChangedAt":"([^"]+)"', html)
-                        if m_sc:
-                            status_changed_at = _parse_iso_ms(m_sc.group(1))
-                        if stream_name:
-                            redir_u = _extract_redirected_username(final_url)
-                            if redir_u:
-                                canonical_username = redir_u
+                        if unlocked:
+                            return unlocked
 
-                    if not canonical_username:
-                        redir_u = _extract_redirected_username(final_url)
-                        if redir_u and redir_u.lower() != clean_req_user.lower():
-                            canonical_username = redir_u
+                        # Still geoBanned on direct + no proxy unlocked yet -> pull real live status & avatar from models/{id}
+                        lookup_id = model_id or clean_known_id
+                        if lookup_id.isdigit():
+                            by_id = await self.fetch_stripchat_model_by_id(lookup_id)
+                            if by_id.get("ok"):
+                                parsed["canonicalUsername"] = by_id.get("canonicalUsername") or parsed["canonicalUsername"]
+                                parsed["isOnline"] = bool(by_id.get("isOnline"))
+                                parsed["isLive"] = bool(by_id.get("isLive"))
+                                parsed["roomStatus"] = str(by_id.get("roomStatus") or parsed["roomStatus"])
+                                if not parsed.get("avatarUrl") and by_id.get("avatarUrl"):
+                                    parsed["avatarUrl"] = by_id["avatarUrl"]
+                                if not parsed.get("statusChangedAt") and by_id.get("statusChangedAt"):
+                                    parsed["statusChangedAt"] = by_id["statusChangedAt"]
+                        return parsed
 
-                    if not avatar_url:
-                        m_av = re.search(r'"avatarUrl":"(https?:[^"]+)"', html)
-                        if m_av:
-                            avatar_url = m_av.group(1).replace("\\/", "/")
-                    if not cover_url:
-                        m_og = re.search(r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\'](https?:[^"\']+)["\']', html, re.IGNORECASE)
-                        if m_og:
-                            cover_url = m_og.group(1)
-                    if not avatar_url and cover_url:
-                        avatar_url = cover_url
-
-                    clean_presets = [p for p in broadcast_settings.get("presets", []) if "blurred" not in str(p)]
-                    max_quality = clean_presets[0] if clean_presets else (
-                        f"{broadcast_settings['height']}p" if broadcast_settings.get("height") else None
-                    )
-                    return {
-                        "ok": True,
-                        "rateLimited": False,
-                        "httpStatus": status,
-                        "modelId": model_id,
-                        "canonicalUsername": canonical_username or clean_req_user,
-                        "previousUsername": previous_username,
-                        "isOnline": is_online,
-                        "isLive": is_live,
-                        "isTicketShow": is_live and room_status in {"ticketShow", "groupShow"},
-                        "roomStatus": room_status,
-                        "streamName": stream_name,
-                        "avatarUrl": avatar_url,
-                        "coverUrl": cover_url,
-                        "viewersCount": viewers_count,
-                        "ticketRate": ticket_rate,
-                        "privateRate": private_rate,
-                        "statusChangedAt": status_changed_at,
-                        "broadcastSettings": broadcast_settings,
-                        "maxQuality": max_quality,
-                    }
+                    return parsed
             except Exception:
                 continue
 
         return {"ok": False, "rateLimited": False, "httpStatus": last_status, "isOnline": False}
 
+    async def _hls_get(self, url: str, headers: dict[str, str], proxy_url: str = "") -> tuple[int, str, bool]:
+        """Fetch HLS playlist trying direct IP first; only use proxy if direct is blocked/failed."""
+        try:
+            st, txt = await self._http_get(url, headers)
+            if 200 <= st < 400 and "#EXTM3U" in txt:
+                return st, txt, False
+        except Exception:
+            st, txt = 0, ""
+        if proxy_url:
+            try:
+                p_st, p_txt, _ = await self._http_get_via_proxy(url, proxy_url, headers, timeout_sec=7.5)
+                if 200 <= p_st < 400 and "#EXTM3U" in p_txt:
+                    return p_st, p_txt, True
+            except Exception:
+                pass
+        return st, txt, False
+
     async def get_stripchat_qualities(self, username: str) -> list[dict[str, Any]]:
-        info = await self.fetch_stripchat_model_info(username)
+        self._resolved_hls_proxy.pop(str(username or "").strip().lower(), None)
+        info = await self.fetch_stripchat_model_info(username, force_proxy_probe=True)
         if not info.get("ok") or not info.get("isOnline") or not info.get("streamName"):
             return []
+
+        via_proxy_url = str(info.get("viaProxyUrl") or "").strip()
+        ffmpeg_proxy_url = ""
+        if via_proxy_url:
+            self._resolved_hls_proxy[str(username or "").strip().lower()] = {
+                "viaProxyUrl": via_proxy_url,
+                "unblockedProxyId": info.get("unblockedProxyId") or "",
+                "unblockedRegion": info.get("unblockedRegion") or "",
+                "ffmpegProxyUrl": "",
+            }
 
         stream_name = str(info["streamName"])
         bs = info.get("broadcastSettings") or {}
@@ -521,8 +757,10 @@ class StreamResolver:
         hdrs = {"Origin": "https://stripchat.com", "Referer": "https://stripchat.com/"}
         for m_url in master_candidates:
             try:
-                st, text = await self._http_get(m_url, hdrs)
+                st, text, used_proxy_for_cdn = await self._hls_get(m_url, hdrs, proxy_url=via_proxy_url)
                 if 200 <= st < 300 and "#EXT-X-STREAM-INF" in text:
+                    if used_proxy_for_cdn and via_proxy_url:
+                        ffmpeg_proxy_url = via_proxy_url
                     for item in parse_master(text, m_url):
                         if item["qualityStr"] not in seen:
                             seen.add(item["qualityStr"])
@@ -552,8 +790,11 @@ class StreamResolver:
                 found = None
                 for candidate in (base + suffix, base):
                     try:
-                        st, txt = await self._http_get(candidate, hdrs)
+                        st, txt, used_proxy_for_cdn = await self._hls_get(candidate, hdrs, proxy_url=via_proxy_url)
                         if 200 <= st < 400 and "#EXTM3U" in txt:
+                            if used_proxy_for_cdn and via_proxy_url:
+                                nonlocal ffmpeg_proxy_url
+                                ffmpeg_proxy_url = via_proxy_url
                             found = candidate
                             break
                     except Exception:
@@ -610,6 +851,9 @@ class StreamResolver:
                 "isAuto": True,
                 "actualQuality": best["qualityStr"],
             })
+        if via_proxy_url:
+            entry = self._resolved_hls_proxy.setdefault(str(username or "").strip().lower(), {})
+            entry["ffmpegProxyUrl"] = ffmpeg_proxy_url
         return qualities
 
     async def fetch_chaturbate_info(self, username: str) -> dict[str, Any]:
@@ -731,6 +975,11 @@ class StreamResolver:
             "statusChangedAt": info.get("statusChangedAt"),
             "avatarUrl": info.get("avatarUrl") or None,
             "coverUrl": info.get("coverUrl") or None,
+            "geoBanned": bool(info.get("geoBanned") or info.get("isGeoBanned")),
+            "unblockedRegion": str(info.get("unblockedRegion") or ""),
+            "unblockedProxyId": str(info.get("unblockedProxyId") or ""),
+            "unblockedProxyUrl": str(info.get("viaProxyUrl") or ""),
+            "wasGeoBannedDirect": bool(info.get("wasGeoBannedDirect")),
             "checkedAt": int(time.time() * 1000),
         }
 
@@ -744,6 +993,7 @@ class StreamResolver:
         if not qualities:
             return {"online": False}
         chosen = find_matching_quality(qualities, quality_label, "") or qualities[0]
+        proxy_meta = self._resolved_hls_proxy.get(str(username or "").strip().lower(), {})
         return {
             "online": True,
             "qualityUrl": chosen["url"],
@@ -754,4 +1004,8 @@ class StreamResolver:
                 else {}
             ),
             "qualities": qualities,
+            "proxyUrl": str(proxy_meta.get("ffmpegProxyUrl") or ""),
+            "unblockedRegion": str(proxy_meta.get("unblockedRegion") or ""),
+            "unblockedProxyId": str(proxy_meta.get("unblockedProxyId") or ""),
+            "unblockedProxyUrl": str(proxy_meta.get("viaProxyUrl") or ""),
         }

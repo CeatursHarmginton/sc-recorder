@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 from pathlib import Path
@@ -12,7 +13,9 @@ from urllib.parse import quote, urlsplit, urlunsplit
 
 from .config import BASE_DIR, COLAB_RELAY_ROOM_ID, COLAB_RELAY_TOKEN, COLAB_RELAY_URL, ENV_NAME, PUBLIC_URL
 from .merger import get_disk_free
+from .preview import ColabPreviewManager
 from .recorder.hls_recorder import RecordJobManager
+from .resolver import StreamResolver
 
 STABLE_CONNECTION_SECONDS = 15.0
 PROCESS_STARTED_AT = time.time()
@@ -120,6 +123,8 @@ async def _relay_loop(manager: RecordJobManager, watcher: Any = None) -> None:
 
     backoff = 2.0
     rpc_waiters: dict[str, asyncio.Future] = {}
+    resolver_ref = getattr(watcher, "resolver", None) or StreamResolver()
+    preview_mgr = getattr(watcher, "preview_manager", None) or ColabPreviewManager(manager, resolver_ref)
 
     async def rpc_request(ws, req_type: str, payload: dict[str, Any], timeout: float = 15.0) -> dict[str, Any] | None:
         req_id = f"rpc_{int(time.time() * 1000)}_{random.randint(100, 999)}"
@@ -147,8 +152,15 @@ async def _relay_loop(manager: RecordJobManager, watcher: Any = None) -> None:
             ) as ws:
                 connected_at = time.monotonic()
 
+                ws_send_lock = asyncio.Lock()
+
+                async def ws_send_json(payload_obj: dict[str, Any]) -> None:
+                    raw_msg = json.dumps(payload_obj)
+                    async with ws_send_lock:
+                        await ws.send(raw_msg)
+
                 async def notify_cb(event_type: str, data: dict[str, Any]) -> None:
-                    await ws.send(json.dumps({"type": event_type, **data, "environment": ENV_NAME}))
+                    await ws_send_json({"type": event_type, **data, "environment": ENV_NAME})
 
                 async def fresh_url_cb(job_id: str, username: str, platform: str, quality_label: str) -> dict[str, Any] | None:
                     return await rpc_request(ws, "request_fresh_stream_url", {
@@ -190,6 +202,8 @@ async def _relay_loop(manager: RecordJobManager, watcher: Any = None) -> None:
                         "partBoundaryDrain": True,
                         "streamerSharding": True,
                         "forceUpload": True,
+                        "geoBypass": True,
+                        "streamPreview": True,
                         "fleetManaged": os.environ.get("CTBCAP_FLEET_MANAGED") == "1",
                     },
                     "metrics": metrics,
@@ -331,6 +345,103 @@ async def _relay_loop(manager: RecordJobManager, watcher: Any = None) -> None:
                     elif typ == "cancel":
                         target = str(msg.get("jobId") or "")
                         manager.stop_record(target, finalize=False)
+                    elif typ == "sync_proxy_pool" and resolver_ref is not None:
+                        resolver_ref.proxy_pool.sync_from_config({
+                            "settings": {
+                                "geoProxyPool": msg.get("geoProxyPool") or [],
+                                "autoPublicProxyEnabled": msg.get("autoPublicProxyEnabled", True),
+                            }
+                        })
+                    elif typ == "preview_start":
+                        async def _handle_preview_start(req_msg: dict[str, Any], rid: str) -> None:
+                            try:
+                                ps = await preview_mgr.start_preview(
+                                    str(req_msg.get("username") or ""),
+                                    str(req_msg.get("platform") or "stripchat"),
+                                    preferred_quality=str(req_msg.get("preferredQuality") or "best"),
+                                    prefer_attach=bool(req_msg.get("preferAttach", True)),
+                                    force_new=bool(req_msg.get("forceNew", False)),
+                                )
+                                await ws_send_json({
+                                    "type": "preview_start_response",
+                                    "requestId": rid,
+                                    "ok": True,
+                                    "preview": ps.to_public_dict(),
+                                })
+                            except Exception as exc:
+                                await ws_send_json({
+                                    "type": "preview_start_response",
+                                    "requestId": rid,
+                                    "ok": False,
+                                    "error": str(exc),
+                                })
+
+                        asyncio.create_task(_handle_preview_start(msg, str(req_id or "")))
+                    elif typ == "preview_stop":
+                        pid = str(msg.get("previewId") or "")
+                        ok_stop = await preview_mgr.stop_preview(pid)
+                        if req_id:
+                            await ws_send_json({
+                                "type": "preview_stop_response",
+                                "requestId": req_id,
+                                "ok": ok_stop,
+                                "previewId": pid,
+                            })
+                    elif typ == "preview_fetch_asset":
+                        async def _handle_preview_asset(req_msg: dict[str, Any], rid: str) -> None:
+                            pid = str(req_msg.get("previewId") or "")
+                            aname = str(req_msg.get("assetName") or "")
+                            try:
+                                data, ctype = await preview_mgr.fetch_asset(pid, aname)
+                                if aname == "index.m3u8":
+                                    await ws_send_json({
+                                        "type": "preview_asset_response",
+                                        "requestId": rid,
+                                        "previewId": pid,
+                                        "assetName": aname,
+                                        "ok": True,
+                                        "contentType": ctype,
+                                        "bodyText": data.decode("utf-8", errors="replace"),
+                                    })
+                                    return
+                                chunk_size = 420 * 1024
+                                total_chunks = max(1, (len(data) + chunk_size - 1) // chunk_size)
+                                for cidx in range(total_chunks):
+                                    slice_bytes = data[cidx * chunk_size : (cidx + 1) * chunk_size]
+                                    b64 = base64.b64encode(slice_bytes).decode("ascii")
+                                    await ws_send_json({
+                                        "type": "preview_asset_response" if total_chunks == 1 else "preview_asset_chunk",
+                                        "requestId": rid,
+                                        "previewId": pid,
+                                        "assetName": aname,
+                                        "ok": True,
+                                        "contentType": ctype,
+                                        "totalChunks": total_chunks,
+                                        "chunkIndex": cidx,
+                                        "dataBase64": b64,
+                                    })
+                            except FileNotFoundError as fnf:
+                                await ws_send_json({
+                                    "type": "preview_asset_response",
+                                    "requestId": rid,
+                                    "previewId": pid,
+                                    "assetName": aname,
+                                    "ok": False,
+                                    "status": 404,
+                                    "error": str(fnf),
+                                })
+                            except Exception as exc:
+                                await ws_send_json({
+                                    "type": "preview_asset_response",
+                                    "requestId": rid,
+                                    "previewId": pid,
+                                    "assetName": aname,
+                                    "ok": False,
+                                    "status": 502,
+                                    "error": str(exc),
+                                })
+
+                        asyncio.create_task(_handle_preview_asset(msg, str(req_id or "")))
 
         except asyncio.CancelledError:
             if heartbeat_task and not heartbeat_task.done():
@@ -347,3 +458,4 @@ async def _relay_loop(manager: RecordJobManager, watcher: Any = None) -> None:
         finally:
             if heartbeat_task and not heartbeat_task.done():
                 heartbeat_task.cancel()
+            await preview_mgr.stop_all()

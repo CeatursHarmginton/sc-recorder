@@ -23,6 +23,8 @@ IMPORTANT_PRESENCE_KEYS = (
     "statusChangedAt",
     "avatarUrl",
     "coverUrl",
+    "geoBanned",
+    "unblockedRegion",
 )
 
 HOT_CHECK_INTERVAL = 25.0
@@ -69,6 +71,7 @@ class CloudPresenceWatcher:
         self.globally_recording_streamers: set[str] = set()
         self._last_capacity_alert_at: float = 0.0
         self._load_local()
+        self.resolver.proxy_pool.sync_from_config(self.config)
 
     def _load_local(self) -> None:
         if self.config_file.is_file():
@@ -136,6 +139,7 @@ class CloudPresenceWatcher:
                 "meta": dict(incoming.get("meta") if "meta" in incoming else (self.config.get("meta") or {})),
                 "updatedAt": int(incoming.get("updatedAt") or time.time() * 1000),
             }
+            self.resolver.proxy_pool.sync_from_config(self.config)
             new_merge_mode = str(next_settings.get("cloudMergeMode") or "").strip()
             if new_merge_mode:
                 for active_job in self.manager.jobs.values():
@@ -544,6 +548,8 @@ class CloudPresenceWatcher:
                 "mergeMode": settings.get("cloudMergeMode") or "parts_only",
                 "minPartSeconds": int(settings.get("minPartSeconds") or 120),
                 "alwaysBestQuality": True,
+                **({"proxyUrl": resolved["proxyUrl"]} if resolved.get("proxyUrl") else {}),
+                **({"unblockedRegion": resolved["unblockedRegion"]} if resolved.get("unblockedRegion") else {}),
             },
         })
         job.log(f"[Auto-Cloud] Tự động phát hiện {uname} online -> ghi chất lượng tốt nhất ({chosen_label})")
@@ -653,8 +659,12 @@ class CloudPresenceWatcher:
                             "modelId": model_id,
                         })
 
-            # 3. Persist permanent modelId & any Stripchat-reported previousUsername in user meta
-            if model_id or (prev_u and prev_u.lower() != uname.lower()):
+            # 3. Persist permanent modelId, previousUsername & sticky unblocked proxy/region in meta
+            unblocked_proxy_url = str(presence.pop("unblockedProxyUrl", "") or "").strip()
+            unblocked_proxy_id = str(presence.get("unblockedProxyId") or "").strip()
+            unblocked_region = str(presence.get("unblockedRegion") or "").strip()
+            unblocked_events: list[dict[str, Any]] = []
+            if model_id or (prev_u and prev_u.lower() != uname.lower()) or unblocked_proxy_url:
                 meta_map = self.config.setdefault("meta", {})
                 cur_m = dict(meta_map.get(uname) if isinstance(meta_map.get(uname), dict) else {})
                 item_changed = False
@@ -670,9 +680,32 @@ class CloudPresenceWatcher:
                             cur_m["renamedFrom"] = prev_u
                         cur_m["note"] = self._merge_prev_names_into_note(str(cur_m.get("note") or ""), cur_m["previousUsernames"])
                         item_changed = True
+                if unblocked_proxy_url and (
+                    str(cur_m.get("unblockedProxyUrl") or "") != unblocked_proxy_url
+                    or str(cur_m.get("unblockedRegion") or "") != unblocked_region
+                ):
+                    cur_m["unblockedProxyUrl"] = unblocked_proxy_url
+                    cur_m["unblockedProxyId"] = unblocked_proxy_id
+                    cur_m["unblockedRegion"] = unblocked_region
+                    cur_m["unblockedProxyVerifiedAt"] = int(time.time() * 1000)
+                    item_changed = True
+                    unblocked_events.append({
+                        "platform": plat,
+                        "username": uname,
+                        "unblockedProxyId": unblocked_proxy_id,
+                        "unblockedProxyUrl": unblocked_proxy_url,
+                        "unblockedRegion": unblocked_region,
+                        "verifiedAt": cur_m["unblockedProxyVerifiedAt"],
+                    })
                 if item_changed:
                     meta_map[uname] = cur_m
                     meta_dirty = True
+            for uev in unblocked_events:
+                if self.emit_cb:
+                    try:
+                        await self.emit_cb("streamer_unblocked_region", uev)
+                    except Exception:
+                        pass
 
             presence["username"] = uname
             fresh_map[uname] = presence

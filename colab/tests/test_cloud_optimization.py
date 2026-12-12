@@ -510,3 +510,178 @@ async def test_cloud_presence_watcher_targeted_refresh_checks_only_target_and_em
     assert any(ev == "presence_diff" and "Model_B" in d.get("changes", {}) for ev, d in emitted)
 
 
+@pytest.mark.asyncio
+async def test_geoban_sticky_proxy_unlock_and_cdn_direct_optimization(tmp_path: Path) -> None:
+    from src.resolver import StreamResolver
+
+    pool = DriveAccountPool()
+    sess_mgr = SmartSessionManager(base_sessions_dir=tmp_path / "sessions")
+    mgr = RecordJobManager(session_manager=sess_mgr, drive_pool=pool)
+    resolver = StreamResolver()
+    watcher = CloudPresenceWatcher(mgr, resolver, config_file=tmp_path / "cloud_geo.json")
+
+    watcher.update_config({
+        "streamers": [{"platform": "stripchat", "username": "Embes-Damdang", "loved": True}],
+        "settings": {
+            "autoDownloadEnabled": False,
+            "autoPublicProxyEnabled": False,
+            "geoProxyPool": [
+                {"id": "p_de", "url": "http://10.0.0.1:8080", "region": "DE", "enabled": True},
+                {"id": "p_us", "url": "http://10.0.0.2:8080", "region": "US", "enabled": True},
+            ],
+        },
+    })
+
+    geo_html = (
+        '<script>window.__PRELOADED_STATE__ = '
+        '{"viewCamBase":{"model":null,"error":{"type":"geoBanned","model":{"id":275415382,"username":"Embes-Damdang"}}},'
+        '"viewCam":{"isCamAvailable":false,"model":null}};</script>'
+    )
+    ok_html = (
+        '<script>window.__PRELOADED_STATE__ = '
+        '{"viewCamBase":{"model":{"id":275415382,"username":"Embes-Damdang","status":"public","isLive":true,"streamName":"275415382"},"broadcastSettings":{"height":1080,"fps":30,"isSourcePreset":true,"presets":["1080p"]}},'
+        '"viewCam":{"isCamAvailable":true,"viewersCount":55,"model":{"id":275415382,"username":"Embes-Damdang"}}};</script>'
+    )
+
+    async def fake_direct(url: str, headers=None, *, prefer_curl=False):
+        if "master/275415382" in url:
+            return 200, '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=4500000,RESOLUTION=1920x1080,NAME="source"\nhttps://media-hls.doppiocdn.org/b-hls-29/275415382/275415382.m3u8', url
+        if "doppiocdn.org" in url:
+            return 200, '#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\nseg0.ts\n', url
+        return 200, geo_html, url
+
+    proxy_calls: list[str] = []
+
+    async def fake_proxy(url: str, proxy_url: str, headers=None, *, prefer_curl=False, timeout_sec=8.0):
+        proxy_calls.append(proxy_url)
+        if proxy_url == "http://10.0.0.1:8080":
+            return 200, geo_html, url
+        if proxy_url == "http://10.0.0.2:8080":
+            return 200, ok_html, url
+        return 502, "", url
+
+    resolver._http_get_with_url = fake_direct  # type: ignore[method-assign]
+    resolver._http_get_via_proxy = fake_proxy  # type: ignore[method-assign]
+
+    emitted: list[tuple[str, dict]] = []
+
+    async def fake_emit(ev: str, data: dict) -> None:
+        emitted.append((ev, data))
+
+    watcher.emit_cb = fake_emit
+
+    try:
+        diff = await watcher.tick_once(force_all=True)
+        assert diff["Embes-Damdang"]["isOnline"] is True
+        assert diff["Embes-Damdang"]["unblockedRegion"] == "US"
+        assert "unblockedProxyUrl" not in diff["Embes-Damdang"]
+        # Sticky saved into local meta + emitted to Relay
+        assert watcher.config["meta"]["Embes-Damdang"]["unblockedProxyUrl"] == "http://10.0.0.2:8080"
+        assert watcher.config["meta"]["Embes-Damdang"]["unblockedRegion"] == "US"
+        assert any(ev == "streamer_unblocked_region" and d.get("unblockedRegion") == "US" for ev, d in emitted)
+
+        # Next check jumps directly to sticky US proxy (does not re-hit DE)
+        proxy_calls.clear()
+        resolved = await resolver.resolve_stream_url("Embes-Damdang", "stripchat", "best")
+        assert resolved["online"] is True
+        assert resolved["unblockedRegion"] == "US"
+        # Direct CDN succeeded -> proxyUrl for FFmpeg is empty (0 proxy video bandwidth!)
+        assert resolved["proxyUrl"] == ""
+        assert proxy_calls == ["http://10.0.0.2:8080"]
+    finally:
+        await resolver.close()
+
+
+@pytest.mark.asyncio
+async def test_geoban_without_working_proxy_falls_back_to_models_api() -> None:
+    from src.resolver import StreamResolver
+
+    resolver = StreamResolver()
+    resolver.proxy_pool.auto_public_enabled = False
+    geo_html = (
+        '<script>window.__PRELOADED_STATE__ = '
+        '{"viewCamBase":{"model":null,"error":{"type":"geoBanned","model":{"id":275415382,"username":"Embes-Damdang"}}},'
+        '"viewCam":{"isCamAvailable":false,"model":null}};</script>'
+    )
+
+    async def fake_direct(url: str, headers=None, *, prefer_curl=False):
+        if "/api/front/models/275415382" in url:
+            return 200, '{"id":275415382,"username":"Embes-Damdang","isDeleted":false,"status":"public","isLive":true,"isOnline":true,"avatarUrl":"https://img/av.jpg"}', url
+        return 200, geo_html, url
+
+    resolver._http_get_with_url = fake_direct  # type: ignore[method-assign]
+    try:
+        pres = await resolver.fetch_presence("Embes-Damdang", "stripchat")
+        assert pres["ok"] is True
+        assert pres["geoBanned"] is True
+        assert pres["isOnline"] is True
+        assert pres["modelId"] == "275415382"
+        assert pres["avatarUrl"] == "https://img/av.jpg"
+    finally:
+        await resolver.close()
+
+
+@pytest.mark.asyncio
+async def test_preview_manager_attaches_to_active_recording_and_produces_hls(tmp_path: Path) -> None:
+    import shutil
+    import subprocess
+    from src.preview import ColabPreviewManager
+    from src.recorder.hls_recorder import RecordJobState
+    from src.resolver import StreamResolver
+
+    if not shutil.which("ffmpeg"):
+        pytest.skip("ffmpeg required for live preview remux test")
+
+    sm = SmartSessionManager(base_sessions_dir=tmp_path / "sessions")
+    mgr = RecordJobManager(session_manager=sm)
+    resolver = StreamResolver()
+    preview_mgr = ColabPreviewManager(mgr, resolver)
+    preview_mgr.root_dir = tmp_path / "previews"
+    preview_mgr.root_dir.mkdir(parents=True, exist_ok=True)
+
+    sess, _ = sm.resolve_or_create_session("stripchat", "Embes-Damdang", quality_label="1080p")
+    raw_dir = Path(sess.local_dir) / "raw"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    raw_mkv = raw_dir / "Embes-Damdang_1080p_20261212_part001.mkv"
+    subprocess.run(
+        ["ffmpeg", "-y", "-f", "lavfi", "-i", "testsrc=duration=5:size=320x240", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t", "5", "-c:v", "libx264", "-g", "25", "-c:a", "aac", str(raw_mkv)],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+    rec_job = RecordJobState(
+        job_id="rec_preview_1",
+        session_id=sess.session_id,
+        username="Embes-Damdang",
+        platform="stripchat",
+        quality_label="1080p",
+        quality_url="https://cdn.example/live.m3u8",
+        status="recording",
+    )
+    mgr.jobs[rec_job.job_id] = rec_job
+
+    try:
+        ps = await preview_mgr.start_preview("Embes-Damdang", "stripchat")
+        assert ps.source_mode == "attach_recording"
+        assert ps.attached_job_id == "rec_preview_1"
+
+        m3u8_bytes, m3u8_ctype = await preview_mgr.fetch_asset(ps.preview_id, "index.m3u8", wait_sec=10.0)
+        m3u8_txt = m3u8_bytes.decode("utf-8")
+        assert "#EXTM3U" in m3u8_txt
+        assert "mpegurl" in m3u8_ctype
+        seg_name = next((ln.strip() for ln in m3u8_txt.splitlines() if ln.strip().endswith(".ts")), "")
+        assert seg_name, f"Expected .ts segment in playlist:\n{m3u8_txt}"
+
+        seg_bytes, seg_ctype = await preview_mgr.fetch_asset(ps.preview_id, seg_name, wait_sec=5.0)
+        assert len(seg_bytes) > 500
+        assert seg_ctype == "video/mp2t"
+
+        stopped = await preview_mgr.stop_preview(ps.preview_id)
+        assert stopped is True
+        assert not ps.work_dir.exists()
+    finally:
+        await preview_mgr.stop_all()
+        await resolver.close()
+
+
