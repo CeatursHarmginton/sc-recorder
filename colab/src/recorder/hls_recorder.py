@@ -199,6 +199,7 @@ class RecordJobManager:
         self._active_procs: dict[str, subprocess.Popen] = {}
         self._concat_sem = asyncio.Semaphore(2)
         self._upload_sem = asyncio.Semaphore(5)
+        self._drive_merge_sem = asyncio.Semaphore(1)
         self.request_fresh_url_cb: Callable[[str, str, str, str], Awaitable[dict[str, Any] | None]] | None = None
         self.local_resolve_fn: Callable[[str, str, str], Awaitable[dict[str, Any] | None]] | None = None
         self.notify_cb: Callable[[str, dict[str, Any]], Awaitable[None]] | None = None
@@ -1451,6 +1452,13 @@ class RecordJobManager:
         return job
 
     async def _run_drive_convert_job(self, job: RecordJobState, payload: dict[str, Any]) -> None:
+        if self._drive_merge_sem.locked():
+            job.log("[Convert MP4] Đang xếp hàng chờ tác vụ ghép/convert trước hoàn tất...")
+            await self._emit("progress", job)
+        async with self._drive_merge_sem:
+            await self._execute_drive_convert_job(job, payload)
+
+    async def _execute_drive_convert_job(self, job: RecordJobState, payload: dict[str, Any]) -> None:
         conv_dir = BASE_DIR / "phase2_convert" / job.job_id
         conv_dir.mkdir(parents=True, exist_ok=True)
         try:
@@ -1609,6 +1617,13 @@ class RecordJobManager:
             shutil.rmtree(conv_dir, ignore_errors=True)
 
     async def _run_drive_merge_job(self, job: RecordJobState, payload: dict[str, Any]) -> None:
+        if self._drive_merge_sem.locked():
+            job.log("[Phase 2] Đang xếp hàng chờ tác vụ ghép MP4 trước hoàn tất...")
+            await self._emit("progress", job)
+        async with self._drive_merge_sem:
+            await self._execute_drive_merge_job(job, payload)
+
+    async def _execute_drive_merge_job(self, job: RecordJobState, payload: dict[str, Any]) -> None:
         session_id = str(payload.get("sessionId") or "").strip()
         merge_dir = BASE_DIR / "phase2_merge" / job.job_id
         merge_dir.mkdir(parents=True, exist_ok=True)
