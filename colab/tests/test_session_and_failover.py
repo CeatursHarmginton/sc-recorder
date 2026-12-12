@@ -972,3 +972,147 @@ def test_drive_merge_supports_4_concurrent_jobs_and_parallel_part_downloads(tmp_
     assert job.status == "completed"
     assert max_in_flight >= 2, "Parts must download concurrently in parallel"
     assert concat_order == ["001_part001.mkv", "002_part002.mkv", "003_part003.mkv", "004_part004.mkv"]
+
+
+def test_concat_to_mp4_skips_corrupt_eof_part_and_probe_rejects_broken_stub(tmp_path: Path) -> None:
+    import shutil
+    import subprocess
+    import pytest
+    from src.merger import collect_skipped_parts, concat_to_mp4, probe_media_info
+
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("ffmpeg/ffprobe required for real media container recovery test")
+
+    valid_mkv = tmp_path / "002_valid.mkv"
+    valid_mkv_2 = tmp_path / "003_valid.mkv"
+    subprocess.run(
+        ["ffmpeg", "-y", "-f", "lavfi", "-i", "testsrc=duration=1:size=320x240", "-c:v", "libx264", str(valid_mkv)],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    valid_mkv_2.write_bytes(valid_mkv.read_bytes())
+
+    # Simulate an EBML-header-only broken stub that causes FFmpeg 'Error opening input: End of file'
+    corrupt_eof = tmp_path / "001_sulinlin1_part001.mkv"
+    corrupt_eof.write_bytes(valid_mkv.read_bytes()[:45])
+
+    bad_info = probe_media_info(corrupt_eof)
+    good_info = probe_media_info(valid_mkv)
+    assert bad_info["valid"] is False
+    assert good_info["valid"] is True
+
+    out_mp4 = tmp_path / "merged_recovered.mp4"
+    with collect_skipped_parts() as skipped:
+        res_path = concat_to_mp4([corrupt_eof, valid_mkv, valid_mkv_2], out_mp4)
+
+    assert res_path == out_mp4
+    assert out_mp4.is_file() and out_mp4.stat().st_size > 1000
+    assert len(skipped) == 1
+    assert skipped[0]["fileName"] == "001_sulinlin1_part001.mkv"
+
+    # When ALL parts are unreadable/corrupt, concat_to_mp4 must fail clearly instead of silently succeeding
+    with pytest.raises(RuntimeError):
+        concat_to_mp4([corrupt_eof], tmp_path / "should_fail.mp4")
+
+
+def test_drive_download_rejects_html_and_truncated_responses(tmp_path: Path, monkeypatch) -> None:
+    import httpx
+    import pytest
+    import respx
+    from src.providers.drive_uploader import DriveAccount, DriveUploader
+
+    async def fast_sleep(_sec):
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", fast_sleep)
+
+    async def run_html_and_trunc():
+        uploader = DriveUploader()
+        acc = DriveAccount(id="acc1", email="test@gmail.com", authMode="oauth", accessToken="tok_123")
+        try:
+            dest_html = tmp_path / "part001.mkv"
+            with respx.mock(assert_all_called=True) as mock_http:
+                mock_http.get("https://www.googleapis.com/drive/v3/files/fid_html").mock(
+                    return_value=httpx.Response(200, headers={"content-type": "text/html"}, text="<html>Sign in</html>")
+                )
+                with pytest.raises(RuntimeError, match="non-media"):
+                    await uploader.download_file(acc, "fid_html", dest_html)
+            assert not dest_html.exists()
+
+            dest_trunc = tmp_path / "part002.mkv"
+            with respx.mock(assert_all_called=True) as mock_http:
+                mock_http.get("https://www.googleapis.com/drive/v3/files/fid_trunc").mock(
+                    return_value=httpx.Response(200, headers={"content-type": "video/x-matroska", "content-length": "5000"}, content=b"short")
+                )
+                with pytest.raises(RuntimeError, match="truncated"):
+                    await uploader.download_file(acc, "fid_trunc", dest_trunc)
+            assert not dest_trunc.exists()
+        finally:
+            await uploader.close()
+
+    asyncio.run(run_html_and_trunc())
+
+
+def test_cleanup_guard_preserves_drive_sources_if_sizable_part_was_skipped(tmp_path: Path, monkeypatch) -> None:
+    from src.merger import _record_skipped_part
+    from src.recorder import hls_recorder as hr
+
+    sm = SmartSessionManager(base_sessions_dir=tmp_path / "sessions")
+    mgr = hr.RecordJobManager(session_manager=sm)
+    mgr.drive_pool.sync_accounts([
+        {"id": "acc1", "email": "acc1@gmail.com", "priority": 1, "authState": "OK", "quotaTotal": 15 * 1024**3, "quotaFree": 10 * 1024**3, "accessToken": "t1"},
+    ])
+
+    delete_calls = []
+
+    async def fake_discover(*args, **kwargs):
+        return {
+            "parts": [
+                {"index": 1, "fileId": "fid_1", "fileName": "part001.mkv", "size": 6_000_000, "driveAccountId": "acc1", "driveFolderId": "fld_1"},
+                {"index": 2, "fileId": "fid_2", "fileName": "part002.mkv", "size": 6_000_000, "driveAccountId": "acc1", "driveFolderId": "fld_1"},
+            ],
+            "partFolders": [(mgr.drive_pool.accounts["acc1"], "fld_1")],
+            "parentRelativeDir": "CtbCap/Model",
+            "primaryAccountId": "acc1",
+            "primaryParentFolderId": "parent_fld",
+            "folderName": "2026-12-12_Model",
+        }
+
+    async def fake_dl(part, dest, **kwargs):
+        dest.write_bytes(b"v" * 6_000_000 if part["fileName"] == "part001.mkv" else b"good-video")
+        return mgr.drive_pool.accounts["acc1"]
+
+    async def fake_concat_mp4(inputs, out_path):
+        _record_skipped_part(inputs[0], "corrupt mid-file")
+        out_path.write_bytes(b"partial-mp4" * 500)
+        return out_path
+
+    async def fake_up(sess, local_path, remote_name, target_job=None, **kwargs):
+        return {"fileId": "fid_full", "size": local_path.stat().st_size, "driveAccountId": "acc1", "driveAccountEmail": "acc1@gmail.com"}
+
+    async def spy_del(*args, **kwargs):
+        delete_calls.append(args)
+        return (1, 2)
+
+    monkeypatch.setattr(mgr.drive_uploader, "discover_session_parts_across_accounts", fake_discover)
+    monkeypatch.setattr(mgr, "_download_part_from_any_account", fake_dl)
+    monkeypatch.setattr(hr, "async_concat_to_mp4", fake_concat_mp4)
+    monkeypatch.setattr(mgr, "_upload_file_with_pool", fake_up)
+    monkeypatch.setattr(mgr, "_delete_merged_part_folders_and_files", spy_del)
+
+    job = hr.RecordJobState(
+        job_id="merge_guard",
+        session_id="sess_guard",
+        username="Model",
+        platform="stripchat",
+        quality_label="720p",
+        quality_url="",
+        status="merging",
+        step="phase2_queued",
+    )
+    asyncio.run(mgr._execute_drive_merge_job(job, {"sessionId": "sess_guard", "deleteSourceParts": True}))
+
+    assert job.status == "completed"
+    assert delete_calls == [], "Must preserve Drive source parts when a >=5MB part was skipped during merge"
+    assert any("Cleanup Guard" in lg for lg in job.logs)

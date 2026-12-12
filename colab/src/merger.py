@@ -1,14 +1,44 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import shutil
 import subprocess
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from .config import MIN_PART_SECONDS, SAFETY_DISK_FREE_BYTES
+
+_SKIPPED_PARTS_CTX: contextvars.ContextVar[list[dict[str, Any]] | None] = contextvars.ContextVar(
+    "ctbcap_skipped_parts", default=None
+)
+
+
+@contextmanager
+def collect_skipped_parts() -> Iterator[list[dict[str, Any]]]:
+    """Capture any corrupt/unreadable parts automatically skipped during concat/merge."""
+    bucket: list[dict[str, Any]] = []
+    token = _SKIPPED_PARTS_CTX.set(bucket)
+    try:
+        yield bucket
+    finally:
+        _SKIPPED_PARTS_CTX.reset(token)
+
+
+def _record_skipped_part(path: Path, reason: str) -> None:
+    bucket = _SKIPPED_PARTS_CTX.get()
+    if bucket is None:
+        return
+    try:
+        size = path.stat().st_size if path.is_file() else 0
+    except OSError:
+        size = 0
+    entry = {"fileName": path.name, "path": str(path), "size": size, "reason": str(reason or "unreadable")}
+    if not any(x.get("path") == entry["path"] for x in bucket):
+        bucket.append(entry)
 
 
 def get_disk_free(path: Path) -> int:
@@ -44,31 +74,77 @@ def should_skip_merge_due_to_space(
     return False, "", free_bytes
 
 
+def _file_has_media_packets(file_path: Path) -> bool:
+    """Quick packet check for small files when container duration is 0/missing."""
+    if not shutil.which("ffprobe") or not file_path.is_file():
+        return True
+    try:
+        res = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-read_intervals",
+                "%+#5",
+                "-count_packets",
+                "-show_entries",
+                "stream=codec_type,nb_read_packets",
+                "-of",
+                "json",
+                str(file_path),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=10,
+        )
+        if res.returncode != 0:
+            return False
+        data = json.loads(res.stdout or "{}")
+        for st in data.get("streams") or []:
+            if int(st.get("nb_read_packets") or 0) > 0:
+                return True
+        return False
+    except Exception:
+        return False
+
+
 def probe_media_info(file_path: Path) -> dict[str, Any]:
-    """Probe duration, codec, and resolution using ffprobe if installed."""
+    """Probe duration, codec, resolution, and readability using ffprobe if installed."""
     if not file_path.is_file():
-        return {"duration": 0.0, "signature": "unknown", "size": 0}
+        return {"duration": 0.0, "signature": "unknown", "size": 0, "valid": False, "error": "missing"}
     size = file_path.stat().st_size
-    fallback_dur = round(max(1.0, size / (250 * 1024)), 2) if size > 0 else 0.0
+    if size <= 0:
+        return {"duration": 0.0, "signature": "empty", "size": 0, "valid": False, "error": "empty_file"}
+    fallback_dur = round(max(1.0, size / (250 * 1024)), 2)
     if not shutil.which("ffprobe"):
-        return {"duration": fallback_dur, "signature": "default", "size": size}
+        return {"duration": fallback_dur, "signature": "default", "size": size, "valid": True}
     try:
         cmd = [
             "ffprobe",
             "-v",
             "error",
             "-show_entries",
-            "format=duration:stream=codec_name,width,height",
+            "format=duration:stream=codec_type,codec_name,width,height",
             "-of",
             "json",
             str(file_path),
         ]
-        out = subprocess.check_output(cmd, text=True, timeout=15)
-        data = json.loads(out or "{}")
-        duration = float((data.get("format") or {}).get("duration") or 0.0)
-        if duration <= 0.0 and size > 0:
-            duration = fallback_dur
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=15)
+        if res.returncode != 0:
+            err_lines = [ln.strip() for ln in (res.stderr or "").splitlines() if ln.strip()]
+            err_msg = err_lines[-1] if err_lines else f"ffprobe exit {res.returncode}"
+            return {"duration": 0.0, "signature": "invalid", "size": size, "valid": False, "error": err_msg[:200]}
+        data = json.loads(res.stdout or "{}")
         streams = data.get("streams") or []
+        has_media = any(str(st.get("codec_type") or "").lower() in {"video", "audio"} for st in streams)
+        if not has_media:
+            return {"duration": 0.0, "signature": "invalid", "size": size, "valid": False, "error": "no_media_streams"}
+        duration = float((data.get("format") or {}).get("duration") or 0.0)
+        if duration <= 0.0 and size < 512 * 1024 and not _file_has_media_packets(file_path):
+            return {"duration": 0.0, "signature": "invalid", "size": size, "valid": False, "error": "no_media_packets"}
+        if duration <= 0.0:
+            duration = fallback_dur
         sig_parts = []
         for st in streams:
             c = str(st.get("codec_name") or "")
@@ -76,9 +152,9 @@ def probe_media_info(file_path: Path) -> dict[str, Any]:
             h = st.get("height")
             sig_parts.append(f"{c}:{w}x{h}" if w and h else c)
         signature = "|".join(sig_parts) or "default"
-        return {"duration": duration, "signature": signature, "size": size}
-    except Exception:
-        return {"duration": fallback_dur, "signature": "default", "size": size}
+        return {"duration": duration, "signature": signature, "size": size, "valid": True}
+    except Exception as exc:
+        return {"duration": 0.0, "signature": "invalid", "size": size, "valid": False, "error": str(exc)[:200]}
 
 
 def _run_ffmpeg_checked(cmd: list[str], step_label: str = "FFmpeg") -> None:
@@ -128,7 +204,83 @@ def _probe_stream_details(file_path: Path) -> dict[str, Any]:
     info["has_audio"] = has_audio
     info["width"] = width
     info["height"] = height
+    info["readable"] = bool(info.get("valid", True)) and (
+        not shutil.which("ffprobe") or has_video or has_audio
+    )
     return info
+
+
+def _ffmpeg_can_open_media(file_path: Path) -> tuple[bool, str]:
+    """Confirm whether ffmpeg can demux at least one packet from a damaged container."""
+    if not shutil.which("ffmpeg"):
+        return True, ""
+    try:
+        res = subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-loglevel",
+                "error",
+                "-err_detect",
+                "ignore_err",
+                "-fflags",
+                "+genpts+discardcorrupt",
+                "-i",
+                str(file_path),
+                "-t",
+                "0.5",
+                "-c",
+                "copy",
+                "-f",
+                "null",
+                "-",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=15,
+        )
+        if res.returncode == 0:
+            return True, ""
+        lines = [ln.strip() for ln in (res.stderr or "").splitlines() if ln.strip()]
+        return False, (lines[-1] if lines else f"exit code {res.returncode}")[:200]
+    except Exception as exc:
+        return False, str(exc)[:200]
+
+
+def _filter_readable_media_files(valid: list[Path]) -> list[Path]:
+    """
+    Validate candidate part files before running FFmpeg concat.
+    Unreadable/corrupt stubs (e.g. EBML-header-only End of file) are skipped when at
+    least one healthy part exists, preventing a single dead stub from aborting the
+    entire multi-part merge. If all parts are unreadable, raise a clear error.
+    """
+    if not shutil.which("ffprobe"):
+        return valid
+
+    readable: list[Path] = []
+    bad: list[tuple[Path, str]] = []
+    for p in valid:
+        details = _probe_stream_details(p)
+        if details.get("readable"):
+            readable.append(p)
+            continue
+        ok_open, open_err = _ffmpeg_can_open_media(p)
+        if ok_open:
+            readable.append(p)
+            continue
+        reason = str(details.get("error") or open_err or "Error opening input")
+        bad.append((p, reason))
+
+    if bad and not readable:
+        first_p, first_reason = bad[0]
+        label = first_p.name if len(bad) == 1 else f"{first_p.name} (+{len(bad) - 1} file khác)"
+        raise RuntimeError(f"File đầu vào bị hỏng hoặc không đọc được ({label}: {first_reason})")
+
+    for bad_p, reason in bad:
+        _record_skipped_part(bad_p, reason)
+
+    return readable
 
 
 def _normalize_parts_and_concat_mp4(valid_paths: list[Path], output_path: Path) -> Path:
@@ -158,9 +310,17 @@ def _normalize_parts_and_concat_mp4(valid_paths: list[Path], output_path: Path) 
             f"scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,"
             f"pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p"
         )
+        failed_errors: list[str] = []
         for idx, (src_p, d) in enumerate(zip(valid_paths, details), start=1):
+            if len(valid_paths) > 1 and not d.get("readable", True):
+                _record_skipped_part(src_p, str(d.get("error") or "unreadable_stream"))
+                continue
+            if len(valid_paths) > 1 and shutil.which("ffprobe") and not d.get("has_video", False):
+                _record_skipped_part(src_p, "no_video_stream")
+                continue
             ts_out = norm_dir / f"norm_{idx:03d}.ts"
             has_audio = bool(d.get("has_audio", True))
+            has_video = bool(d.get("has_video", True))
             cmd = [
                 "ffmpeg",
                 "-y",
@@ -201,12 +361,24 @@ def _normalize_parts_and_concat_mp4(valid_paths: list[Path], output_path: Path) 
             ])
             if not has_audio:
                 cmd.extend(["-map", "0:v:0", "-map", "1:a:0", "-shortest"])
+            elif has_video:
+                cmd.extend(["-map", "0:v:0", "-map", "0:a:0"])
             cmd.extend(["-f", "mpegts", str(ts_out)])
-            _run_ffmpeg_checked(cmd, f"Chuẩn hóa part {idx}/{len(valid_paths)} ({src_p.name})")
+            try:
+                _run_ffmpeg_checked(cmd, f"Chuẩn hóa part {idx}/{len(valid_paths)} ({src_p.name})")
+            except Exception as part_exc:
+                ts_out.unlink(missing_ok=True)
+                if len(valid_paths) == 1:
+                    raise
+                failed_errors.append(str(part_exc))
+                _record_skipped_part(src_p, str(part_exc))
+                continue
             if ts_out.is_file() and ts_out.stat().st_size > 0:
                 ts_parts.append(ts_out)
 
         if not ts_parts:
+            if failed_errors:
+                raise RuntimeError(failed_errors[0])
             raise RuntimeError("Không chuẩn hóa được part nào hợp lệ để ghép MP4.")
 
         lines = [f"file '{p.resolve().as_posix().replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39))}'" for p in ts_parts]
@@ -246,6 +418,7 @@ def concat_media_files(input_paths: list[Path], output_path: Path) -> Path:
     valid = [p for p in input_paths if p.is_file() and p.stat().st_size > 0]
     if not valid:
         raise RuntimeError("Không có file hợp lệ để ghép.")
+    valid = _filter_readable_media_files(valid)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     if len(valid) == 1:
         if valid[0].resolve() != output_path.resolve():
@@ -328,6 +501,7 @@ def concat_to_mp4(input_paths: list[Path], output_path: Path) -> Path:
         raise RuntimeError("Không có file hợp lệ để ghép MP4.")
     if not shutil.which("ffmpeg"):
         raise RuntimeError("Không tìm thấy ffmpeg trên hệ thống.")
+    valid = _filter_readable_media_files(valid)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     concat_list = output_path.parent / f".concat_{output_path.stem}.txt"

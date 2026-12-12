@@ -983,15 +983,18 @@ class DriveUploader:
             else {"alt": "media", "supportsAllDrives": "true"}
         )
 
+        need_refresh = False
         for attempt in range(4):
             headers = (
                 self._web_headers(acc)
                 if acc.authMode == "web_session"
-                else {"Authorization": f"Bearer {await self._ensure_valid_token(acc, force=(attempt > 0))}"}
+                else {"Authorization": f"Bearer {await self._ensure_valid_token(acc, force=need_refresh)}"}
             )
+            need_refresh = False
             try:
                 async with self._client.stream("GET", url, params=params, headers=headers) as resp:
                     if resp.status_code == 401 and acc.authMode != "web_session" and attempt == 0:
+                        need_refresh = True
                         continue
                     if resp.status_code in (429, 500, 502, 503, 504) and attempt < 3:
                         await asyncio.sleep(min(2 ** attempt, 8))
@@ -1000,16 +1003,38 @@ class DriveUploader:
                         body = (await resp.aread()).decode("utf-8", errors="ignore")
                         raise RuntimeError(f"Drive download HTTP {resp.status_code}: {body[:250]}")
 
+                    ctype = str(resp.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+                    is_media_ext = dest_path.suffix.lower() in {".mkv", ".mp4", ".ts", ".webm", ".flv", ".mov", ".m4v"}
+                    if is_media_ext and ctype in {"text/html", "application/json", "text/plain", "application/xhtml+xml"}:
+                        body = (await resp.aread()).decode("utf-8", errors="ignore")
+                        raise RuntimeError(f"Drive download returned non-media {ctype}: {body[:200]}")
+
                     total = int(resp.headers.get("content-length") or 0)
                     done = 0
+                    first_chunk_checked = False
                     with tmp_path.open("wb") as fh:
                         async for chunk in resp.aiter_bytes(chunk_size=1024 * 1024):
                             if not chunk:
                                 continue
+                            if is_media_ext and not first_chunk_checked:
+                                first_chunk_checked = True
+                                head = chunk.lstrip()[:64].lower()
+                                if (
+                                    head.startswith(b"<!doctype html")
+                                    or head.startswith(b"<html")
+                                    or head.startswith(b")]}'")
+                                    or (head.startswith(b"{") and b'"error"' in chunk[:512].lower())
+                                ):
+                                    snippet = chunk[:200].decode("utf-8", errors="ignore")
+                                    raise RuntimeError(f"Drive download returned HTML/JSON instead of media: {snippet}")
                             fh.write(chunk)
                             done += len(chunk)
                             if progress_cb:
                                 await progress_cb(done, total)
+                    if done <= 0:
+                        raise RuntimeError(f"Drive download returned empty 0-byte response ({file_id})")
+                    if total > 0 and done < total:
+                        raise RuntimeError(f"Drive download truncated ({done}/{total} bytes) for {file_id}")
                     tmp_path.replace(dest_path)
                     return dest_path
             except Exception:

@@ -19,6 +19,7 @@ from ..merger import (
     _run_ffmpeg_checked,
     async_concat_media_files,
     async_concat_to_mp4,
+    collect_skipped_parts,
     get_disk_free,
     probe_media_info,
     should_skip_merge_due_to_space,
@@ -58,6 +59,14 @@ def _get_ffmpeg_hls_extra_args() -> list[str]:
             pass
     _FFMPEG_HLS_CAPS_CACHE = extra
     return list(extra)
+
+
+def _should_keep_sources_on_skip(skipped_parts: list[dict[str, Any]], total_bytes: int) -> bool:
+    if not skipped_parts:
+        return False
+    sizable = [sp for sp in skipped_parts if int(sp.get("size") or 0) >= 5 * 1024 * 1024]
+    skipped_bytes = sum(int(sp.get("size") or 0) for sp in skipped_parts)
+    return bool(sizable and skipped_bytes >= max(5 * 1024 * 1024, int(total_bytes * 0.05)))
 
 
 def _is_benign_ffmpeg_stderr_noise(line: str) -> bool:
@@ -556,6 +565,25 @@ class RecordJobManager:
             task.cancel()
         return True
 
+    async def _checked_download_file(
+        self,
+        acc: DriveAccount,
+        fid: str,
+        dest: Path,
+        expected_size: int = 0,
+        progress_cb: Callable[[int, int], Awaitable[None]] | None = None,
+    ) -> None:
+        is_real_downloader = getattr(self.drive_uploader.download_file, "__func__", None) is DriveUploader.download_file
+        await self.drive_uploader.download_file(acc, fid, dest, progress_cb=progress_cb)
+        if not dest.is_file() or dest.stat().st_size == 0:
+            dest.unlink(missing_ok=True)
+            raise RuntimeError(f"Downloaded file {dest.name} is empty (0 bytes)")
+        if is_real_downloader and expected_size > 0:
+            actual = dest.stat().st_size
+            if actual < int(expected_size * 0.98):
+                dest.unlink(missing_ok=True)
+                raise RuntimeError(f"Downloaded file {dest.name} truncated ({actual}/{expected_size} bytes)")
+
     async def _download_part_from_any_account(
         self,
         part: dict[str, Any],
@@ -566,12 +594,13 @@ class RecordJobManager:
     ) -> DriveAccount:
         fname = str(part.get("fileName") or dest.name).strip()
         fid = str(part.get("fileId") or "").strip()
+        expected_size = int(part.get("size") or 0)
         acc_id = str(part.get("driveAccountId") or preferred_acc_id or "").strip()
         acc = self.drive_pool.accounts.get(acc_id) if acc_id else None
 
         if acc and fid:
             try:
-                await self.drive_uploader.download_file(acc, fid, dest, progress_cb=progress_cb)
+                await self._checked_download_file(acc, fid, dest, expected_size, progress_cb=progress_cb)
                 return acc
             except Exception:
                 pass
@@ -590,7 +619,8 @@ class RecordJobManager:
                 part["driveAccountEmail"] = f_acc.email
                 if f_meta.get("driveFolderId"):
                     part["driveFolderId"] = str(f_meta["driveFolderId"])
-                await self.drive_uploader.download_file(f_acc, str(f_meta["id"]), dest, progress_cb=progress_cb)
+                meta_sz = int(f_meta.get("size") or expected_size or 0)
+                await self._checked_download_file(f_acc, str(f_meta["id"]), dest, meta_sz, progress_cb=progress_cb)
                 return f_acc
 
         if fid:
@@ -598,7 +628,7 @@ class RecordJobManager:
                 if cand_acc.status == "RELOGIN_REQUIRED" or (acc and cand_acc.id == acc.id):
                     continue
                 try:
-                    await self.drive_uploader.download_file(cand_acc, fid, dest, progress_cb=progress_cb)
+                    await self._checked_download_file(cand_acc, fid, dest, expected_size, progress_cb=progress_cb)
                     part["driveAccountId"] = cand_acc.id
                     part["driveAccountEmail"] = cand_acc.email
                     return cand_acc
@@ -768,19 +798,30 @@ class RecordJobManager:
                                     job.log(f"[Phase 2 Auto-MP4] Đang ghép & chuyển sang MP4 ({len(ordered_inputs)} phần) -> {parent_rel}/{full_video_name}...")
                                     await self._emit("progress", job)
 
-                                if want_mp4:
-                                    try:
-                                        async with self._concat_sem:
-                                            await async_concat_to_mp4(ordered_inputs, full_path)
-                                    except Exception:
-                                        full_video_name = f"{base_folder_name}.mkv"
-                                        full_path = merge_work_dir / full_video_name
+                                skipped_parts: list[dict[str, Any]] = []
+                                with collect_skipped_parts() as _skipped_bucket:
+                                    if want_mp4:
+                                        try:
+                                            async with self._concat_sem:
+                                                await async_concat_to_mp4(ordered_inputs, full_path)
+                                        except Exception:
+                                            full_video_name = f"{base_folder_name}.mkv"
+                                            full_path = merge_work_dir / full_video_name
+                                            async with self._concat_sem:
+                                                await async_concat_media_files(ordered_inputs, full_path)
+                                    else:
                                         async with self._concat_sem:
                                             await async_concat_media_files(ordered_inputs, full_path)
-                                else:
-                                    async with self._concat_sem:
-                                        await async_concat_media_files(ordered_inputs, full_path)
+                                    skipped_parts = list(_skipped_bucket)
                                 merged_output_name = full_video_name
+                                keep_sources = _should_keep_sources_on_skip(skipped_parts, total_est_bytes)
+                                if skipped_parts and job:
+                                    skipped_desc = ", ".join(
+                                        f"{sp.get('fileName')} ({sp.get('size', 0)}B)" for sp in skipped_parts[:3]
+                                    )
+                                    job.log(f"[Merge] ⚠ Đã tự động bỏ qua {len(skipped_parts)} part hỏng/rỗng: {skipped_desc}")
+                                    if keep_sources:
+                                        job.log("[Cleanup Guard] Giữ nguyên folder part gốc trên Drive vì có part dung lượng lớn (>=5MB) bị bỏ qua.")
 
                                 # Free downloaded temp part copies before uploading merged video
                                 for inp in ordered_inputs:
@@ -822,9 +863,10 @@ class RecordJobManager:
                                         sess.drive_folders_by_account[str(up_res["driveAccountId"])] = str(up_res["driveFolderId"])
                                     if job:
                                         job.log(f"[Drive ✓] Đã upload video hoàn chỉnh {parent_rel}/{full_video_name} lên {up_res.get('driveAccountEmail')}.")
-                                    await self._delete_merged_part_folders_and_files(part_folders, parts_records, job)
-                                    sess.uploaded_parts = []
-                                    merged_and_cleaned = True
+                                    if not keep_sources:
+                                        await self._delete_merged_part_folders_and_files(part_folders, parts_records, job)
+                                        sess.uploaded_parts = []
+                                        merged_and_cleaned = True
                     except Exception as m_err:
                         if job:
                             job.log(f"[Merge] Lỗi ghép tổng (các part gốc trên Drive vẫn được giữ an toàn): {m_err}")
@@ -1220,6 +1262,11 @@ class RecordJobManager:
                             processed_raw.add(str(closed_file))
                             async with self._concat_sem:
                                 info = await asyncio.to_thread(probe_media_info, closed_file)
+                            if info.get("valid") is False:
+                                closed_file.unlink(missing_ok=True)
+                                if int(info.get("size") or 0) > 0:
+                                    job.log(f"[Smart Filter] Bỏ qua mảnh lỗi/không đọc được ({closed_file.name}, {info.get('error', 'invalid')}).")
+                                continue
                             frag = PendingFragment(
                                 path=closed_file,
                                 duration=info["duration"],
@@ -1303,6 +1350,11 @@ class RecordJobManager:
                         continue
                     async with self._concat_sem:
                         info = await asyncio.to_thread(probe_media_info, remaining)
+                    if info.get("valid") is False:
+                        remaining.unlink(missing_ok=True)
+                        if int(info.get("size") or 0) > 0:
+                            job.log(f"[Smart Filter] Bỏ qua mảnh lỗi/không đọc được ({remaining.name}, {info.get('error', 'invalid')}).")
+                        continue
                     frag = PendingFragment(
                         path=remaining,
                         duration=info["duration"],
@@ -1859,23 +1911,37 @@ class RecordJobManager:
             job.log(f"[Phase 2] Đang ghép {len(downloaded)} phần -> {parent_rel}/{mp4_name}...")
             await self._emit("progress", job)
 
-            if want_mkv:
-                async with self._concat_sem:
-                    await async_concat_media_files(downloaded, mp4_path)
-            else:
-                try:
+            skipped_parts: list[dict[str, Any]] = []
+            with collect_skipped_parts() as _skipped_bucket:
+                if want_mkv:
                     async with self._concat_sem:
-                        await async_concat_to_mp4(downloaded, mp4_path)
-                except Exception as mp4_exc:
-                    mp4_name = f"{base_out_name}.mkv"
-                    mp4_path = merge_dir / mp4_name
+                        await async_concat_media_files(downloaded, mp4_path)
+                else:
                     try:
                         async with self._concat_sem:
-                            await async_concat_media_files(downloaded, mp4_path)
-                    except Exception as mkv_exc:
-                        raise RuntimeError(
-                            f"Lỗi ghép FFmpeg (đã giữ nguyên file gốc trên Drive, không xóa): {mp4_exc}"
-                        ) from mkv_exc
+                            await async_concat_to_mp4(downloaded, mp4_path)
+                    except Exception as mp4_exc:
+                        mp4_name = f"{base_out_name}.mkv"
+                        mp4_path = merge_dir / mp4_name
+                        try:
+                            async with self._concat_sem:
+                                await async_concat_media_files(downloaded, mp4_path)
+                        except Exception as mkv_exc:
+                            raise RuntimeError(
+                                f"Lỗi ghép FFmpeg (đã giữ nguyên file gốc trên Drive, không xóa): {mp4_exc}"
+                            ) from mkv_exc
+                skipped_parts = list(_skipped_bucket)
+
+            if skipped_parts:
+                skipped_desc = ", ".join(
+                    f"{sp.get('fileName')} ({sp.get('size', 0)}B)" for sp in skipped_parts[:3]
+                )
+                job.log(f"[Phase 2] ⚠ Đã tự động bỏ qua {len(skipped_parts)} part hỏng/rỗng khi ghép: {skipped_desc}")
+                if _should_keep_sources_on_skip(skipped_parts, bytes_acc):
+                    delete_source_parts = False
+                    job.log(
+                        "[Cleanup Guard] Giữ nguyên folder part gốc trên Drive vì có part dung lượng lớn (>=5MB) bị bỏ qua khi ghép."
+                    )
 
             if not mp4_path.is_file() or mp4_path.stat().st_size == 0 or (bytes_acc >= 102400 and mp4_path.stat().st_size < 4096):
                 raise RuntimeError("File ghép sau FFmpeg bị rỗng hoặc hỏng — giữ nguyên toàn bộ file gốc trên Drive, không xóa.")
