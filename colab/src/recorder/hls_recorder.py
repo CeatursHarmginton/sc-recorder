@@ -16,6 +16,7 @@ from ..config import BASE_DIR, DEFAULT_SPLIT_MINUTES, ENV_NAME, IS_COLAB, IS_KAG
 from ..merger import (
     PartCoalescer,
     PendingFragment,
+    _run_ffmpeg_checked,
     async_concat_media_files,
     async_concat_to_mp4,
     get_disk_free,
@@ -209,7 +210,7 @@ class RecordJobManager:
         self._active_procs: dict[str, subprocess.Popen] = {}
         self._concat_sem = asyncio.Semaphore(2)
         self._upload_sem = asyncio.Semaphore(5)
-        self._drive_merge_sem = asyncio.Semaphore(1)
+        self._drive_merge_sem = asyncio.Semaphore(4)
         self.request_fresh_url_cb: Callable[[str, str, str, str], Awaitable[dict[str, Any] | None]] | None = None
         self.local_resolve_fn: Callable[[str, str, str], Awaitable[dict[str, Any] | None]] | None = None
         self.notify_cb: Callable[[str, dict[str, Any]], Awaitable[None]] | None = None
@@ -1559,12 +1560,16 @@ class RecordJobManager:
             except Exception:
                 async with self._concat_sem:
                     await asyncio.to_thread(
-                        subprocess.check_call,
+                        _run_ffmpeg_checked,
                         [
                             "ffmpeg",
                             "-y",
                             "-loglevel",
                             "error",
+                            "-err_detect",
+                            "ignore_err",
+                            "-fflags",
+                            "+genpts+discardcorrupt",
                             "-i",
                             str(local_src),
                             "-c:v",
@@ -1581,11 +1586,12 @@ class RecordJobManager:
                             "+faststart",
                             str(mp4_path),
                         ],
+                        "Convert MP4",
                     )
 
+            if not mp4_path.is_file() or mp4_path.stat().st_size == 0 or (src_size >= 102400 and mp4_path.stat().st_size < 4096):
+                raise RuntimeError("File MP4 sau khi convert bị rỗng hoặc lỗi — giữ nguyên file gốc trên Drive, không xóa.")
             local_src.unlink(missing_ok=True)
-            if not mp4_path.is_file() or mp4_path.stat().st_size == 0:
-                raise RuntimeError("File MP4 sau khi convert bị rỗng.")
 
             mp4_size = mp4_path.stat().st_size
             job.status = "uploading"
@@ -1680,8 +1686,8 @@ class RecordJobManager:
         except Exception as exc:
             job.status = "failed"
             job.step = "error"
-            job.error = str(exc)
-            job.log(f"[Convert MP4] Lỗi: {exc}")
+            job.error = f"{exc} (giữ nguyên file gốc trên Drive, không xóa)" if "giữ nguyên" not in str(exc).lower() else str(exc)
+            job.log(f"[Convert MP4] Lỗi (giữ nguyên file gốc trên Drive, không xóa): {exc}")
             await self._emit("error", job)
         finally:
             shutil.rmtree(conv_dir, ignore_errors=True)
@@ -1753,59 +1759,86 @@ class RecordJobManager:
                     f"Đĩa Colab trống {free_bytes / (1024**3):.2f} GB, cần khoảng {needed_bytes / (1024**3):.2f} GB để tải về & ghép MP4."
                 )
 
-            downloaded: list[Path] = []
-            downloaded_records: list[tuple[dict[str, Any], Any]] = []
-            bytes_acc = 0
+            part_count = len(valid_parts)
+            dl_concurrency = min(6, max(1, part_count))
+            dl_sem = asyncio.Semaphore(dl_concurrency)
+            part_dl_bytes: list[int] = [0] * part_count
+            ordered_dests: list[Path | None] = [None] * part_count
+            ordered_records: list[tuple[dict[str, Any], Any] | None] = [None] * part_count
+            completed_parts = 0
             last_dl_emit = time.monotonic()
-            for idx, part in enumerate(valid_parts, start=1):
-                fname = str(part.get("fileName") or f"part{idx:03d}.mkv")
-                dest = merge_dir / f"{idx:03d}_{safe_name(fname)}"
-                job.step = "downloading_parts"
-                job.current_file = fname
-                dl_pct_start = 5.0 + 50.0 * (bytes_acc / max(total_bytes, 1))
-                job.extra_view.update({
-                    "progressPct": round(dl_pct_start, 1),
-                    "totalBytes": total_bytes,
-                    "stageLabel": f"Đang tải part {idx}/{len(valid_parts)}",
-                    "partCurrent": idx,
-                    "partTotal": len(valid_parts),
-                })
-                hint_email = part.get("driveAccountEmail") or part.get("driveAccountId") or "Drive Pool"
-                job.log(f"[Phase 2] Đang tải ({idx}/{len(valid_parts)}) {fname} từ {hint_email}...")
-                await self._emit("progress", job)
 
-                base_done = bytes_acc
+            job.step = "downloading_parts"
+            job.current_file = str(valid_parts[0].get("fileName") or "part001.mkv")
+            job.extra_view.update({
+                "progressPct": 5.0,
+                "totalBytes": total_bytes,
+                "stageLabel": f"Đang tải song song {part_count} part (luồng x{dl_concurrency})",
+                "partCurrent": 0,
+                "partTotal": part_count,
+            })
+            job.log(f"[Phase 2] Bắt đầu tải song song {part_count} part (tối đa {dl_concurrency} luồng đồng thời) từ Drive Pool...")
+            await self._emit("progress", job)
+
+            async def download_one_part(pos: int, part_item: dict[str, Any]) -> None:
+                nonlocal completed_parts, last_dl_emit
+                idx = pos + 1
+                fname = str(part_item.get("fileName") or f"part{idx:03d}.mkv")
+                dest = merge_dir / f"{idx:03d}_{safe_name(fname)}"
 
                 async def on_dl_prog(done_b: int, _tot: int) -> None:
                     nonlocal last_dl_emit
-                    cur_total = base_done + done_b
+                    part_dl_bytes[pos] = max(part_dl_bytes[pos], int(done_b or 0))
+                    cur_total = sum(part_dl_bytes)
                     job.bytes_done = cur_total
                     pct = 5.0 + 50.0 * min(1.0, cur_total / max(total_bytes, 1))
                     job.extra_view.update({
                         "progressPct": round(pct, 1),
-                        "totalBytes": total_bytes,
-                        "stageLabel": f"Đang tải part {idx}/{len(valid_parts)}",
-                        "partCurrent": idx,
-                        "partTotal": len(valid_parts),
+                        "totalBytes": max(total_bytes, cur_total),
+                        "stageLabel": f"Đang tải song song ({completed_parts}/{part_count} part xong)",
+                        "partCurrent": completed_parts,
+                        "partTotal": part_count,
                     })
                     now_t = time.monotonic()
-                    if now_t - last_dl_emit >= 1.2:
+                    if now_t - last_dl_emit >= 1.0:
                         last_dl_emit = now_t
                         await self._emit("progress", job)
 
-                used_acc = await self._download_part_from_any_account(
-                    part,
-                    dest,
-                    preferred_acc_id=primary_acc_id,
-                    progress_cb=on_dl_prog,
-                )
-                if part.get("driveFolderId"):
-                    if not any(a.id == used_acc.id and fid == part["driveFolderId"] for a, fid in part_folders):
-                        part_folders.append((used_acc, str(part["driveFolderId"])))
-                bytes_acc += dest.stat().st_size if dest.is_file() else int(part.get("size") or 0)
-                job.bytes_done = bytes_acc
-                downloaded.append(dest)
-                downloaded_records.append((part, used_acc))
+                async with dl_sem:
+                    used_acc = await self._download_part_from_any_account(
+                        part_item,
+                        dest,
+                        preferred_acc_id=primary_acc_id,
+                        progress_cb=on_dl_prog,
+                    )
+                    if part_item.get("driveFolderId"):
+                        if not any(a.id == used_acc.id and fid == part_item["driveFolderId"] for a, fid in part_folders):
+                            part_folders.append((used_acc, str(part_item["driveFolderId"])))
+                    actual_sz = dest.stat().st_size if dest.is_file() else int(part_item.get("size") or 0)
+                    part_dl_bytes[pos] = max(part_dl_bytes[pos], actual_sz)
+                    completed_parts += 1
+                    cur_total = sum(part_dl_bytes)
+                    job.bytes_done = cur_total
+                    ordered_dests[pos] = dest
+                    ordered_records[pos] = (part_item, used_acc)
+                    pct = 5.0 + 50.0 * min(1.0, cur_total / max(total_bytes, 1))
+                    job.extra_view.update({
+                        "progressPct": round(pct, 1),
+                        "totalBytes": max(total_bytes, cur_total),
+                        "stageLabel": f"Đang tải song song ({completed_parts}/{part_count} part xong)",
+                        "partCurrent": completed_parts,
+                        "partTotal": part_count,
+                    })
+                    now_t = time.monotonic()
+                    if completed_parts == part_count or now_t - last_dl_emit >= 0.8:
+                        last_dl_emit = now_t
+                        await self._emit("progress", job)
+
+            await asyncio.gather(*(download_one_part(pos, p) for pos, p in enumerate(valid_parts)))
+            downloaded: list[Path] = [d for d in ordered_dests if d is not None]
+            downloaded_records: list[tuple[dict[str, Any], Any]] = [r for r in ordered_records if r is not None]
+            bytes_acc = sum(part_dl_bytes)
+            job.bytes_done = bytes_acc
 
             ts_str = datetime.now(VN_TZ).strftime("%Y%m%d%H%M%S")
             base_out_name = safe_name(resolved_folder_name) if resolved_folder_name else f"{safe_name(job.username)}_{ts_str}"
@@ -1833,11 +1866,19 @@ class RecordJobManager:
                 try:
                     async with self._concat_sem:
                         await async_concat_to_mp4(downloaded, mp4_path)
-                except Exception:
+                except Exception as mp4_exc:
                     mp4_name = f"{base_out_name}.mkv"
                     mp4_path = merge_dir / mp4_name
-                    async with self._concat_sem:
-                        await async_concat_media_files(downloaded, mp4_path)
+                    try:
+                        async with self._concat_sem:
+                            await async_concat_media_files(downloaded, mp4_path)
+                    except Exception as mkv_exc:
+                        raise RuntimeError(
+                            f"Lỗi ghép FFmpeg (đã giữ nguyên file gốc trên Drive, không xóa): {mp4_exc}"
+                        ) from mkv_exc
+
+            if not mp4_path.is_file() or mp4_path.stat().st_size == 0 or (bytes_acc >= 102400 and mp4_path.stat().st_size < 4096):
+                raise RuntimeError("File ghép sau FFmpeg bị rỗng hoặc hỏng — giữ nguyên toàn bộ file gốc trên Drive, không xóa.")
 
             # Remove downloaded source files immediately to free disk before upload
             for dpath in downloaded:
@@ -1894,8 +1935,8 @@ class RecordJobManager:
                 progress_cb=on_up_prog,
             )
 
-            if not up_res.get("fileId") or int(up_res.get("size") or 0) <= 0:
-                raise RuntimeError("Upload MP4 lên Drive không trả về fileId hợp lệ, hủy xóa folder part gốc.")
+            if not up_res.get("fileId") or int(up_res.get("size") or 0) <= 0 or (mp4_size >= 4096 and int(up_res.get("size") or 0) < 4096):
+                raise RuntimeError("Upload MP4 lên Drive không hợp lệ, giữ nguyên folder part gốc (không xóa).")
 
             job.bytes_done = mp4_size
             job.current_file = mp4_name
@@ -1971,8 +2012,8 @@ class RecordJobManager:
         except Exception as exc:
             job.status = "failed"
             job.step = "error"
-            job.error = str(exc)
-            job.log(f"[Phase 2] Lỗi gộp MP4: {exc}")
+            job.error = f"{exc} (giữ nguyên file gốc trên Drive, không xóa)" if "giữ nguyên" not in str(exc).lower() else str(exc)
+            job.log(f"[Phase 2] Lỗi gộp MP4 (giữ nguyên toàn bộ file gốc trên Drive, không xóa): {exc}")
             await self._emit("error", job)
         finally:
             shutil.rmtree(merge_dir, ignore_errors=True)

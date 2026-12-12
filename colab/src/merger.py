@@ -81,6 +81,166 @@ def probe_media_info(file_path: Path) -> dict[str, Any]:
         return {"duration": fallback_dur, "signature": "default", "size": size}
 
 
+def _run_ffmpeg_checked(cmd: list[str], step_label: str = "FFmpeg") -> None:
+    """Run ffmpeg and raise a concise RuntimeError with real stderr on failure."""
+    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if res.returncode != 0:
+        err_lines = [ln.strip() for ln in (res.stderr or "").splitlines() if ln.strip()]
+        tail = " | ".join(err_lines[-3:]) if err_lines else f"exit code {res.returncode}"
+        raise RuntimeError(f"{step_label} thất bại ({tail[:240]})")
+
+
+def _probe_stream_details(file_path: Path) -> dict[str, Any]:
+    """Probe resolution, audio presence, duration and readability with ffprobe."""
+    info = probe_media_info(file_path)
+    has_audio = False
+    has_video = False
+    width = 0
+    height = 0
+    if shutil.which("ffprobe") and file_path.is_file():
+        try:
+            cmd = [
+                "ffprobe",
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_type,width,height",
+                "-of",
+                "json",
+                str(file_path),
+            ]
+            out = subprocess.check_output(cmd, text=True, timeout=15)
+            data = json.loads(out or "{}")
+            for st in data.get("streams") or []:
+                ctype = str(st.get("codec_type") or "").lower()
+                if ctype == "video":
+                    has_video = True
+                    w = int(st.get("width") or 0)
+                    h = int(st.get("height") or 0)
+                    if w > 0 and h > 0:
+                        width = max(width, w)
+                        height = max(height, h)
+                elif ctype == "audio":
+                    has_audio = True
+        except Exception:
+            pass
+    info["has_video"] = has_video
+    info["has_audio"] = has_audio
+    info["width"] = width
+    info["height"] = height
+    return info
+
+
+def _normalize_parts_and_concat_mp4(valid_paths: list[Path], output_path: Path) -> Path:
+    """
+    Tier 4 fallback when lossless concat fails (e.g. resolution/codec switch mid-stream
+    or corrupt timestamps/packets): normalize each part cleanly to uniform H.264/AAC MPEG-TS
+    then concatenate losslessly into +faststart MP4.
+    """
+    details = [_probe_stream_details(p) for p in valid_paths]
+    max_w = max((int(d.get("width") or 0) for d in details), default=0)
+    max_h = max((int(d.get("height") or 0) for d in details), default=0)
+    target_w = max(2, (max_w // 2) * 2) if max_w > 0 else 1280
+    target_h = max(2, (max_h // 2) * 2) if max_h > 0 else 720
+    # Cap at 1920x1080 on CPU Colab to avoid OOM/timeout during emergency normalization
+    if target_w > 1920 or target_h > 1080:
+        scale_ratio = min(1920 / target_w, 1080 / target_h)
+        target_w = max(2, (int(target_w * scale_ratio) // 2) * 2)
+        target_h = max(2, (int(target_h * scale_ratio) // 2) * 2)
+
+    norm_dir = output_path.parent / f".norm_{output_path.stem}"
+    norm_dir.mkdir(parents=True, exist_ok=True)
+    ts_parts: list[Path] = []
+    concat_ts_list = output_path.parent / f".concat_norm_{output_path.stem}.txt"
+
+    try:
+        vf_expr = (
+            f"scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,"
+            f"pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p"
+        )
+        for idx, (src_p, d) in enumerate(zip(valid_paths, details), start=1):
+            ts_out = norm_dir / f"norm_{idx:03d}.ts"
+            has_audio = bool(d.get("has_audio", True))
+            cmd = [
+                "ffmpeg",
+                "-y",
+                "-loglevel",
+                "error",
+                "-threads",
+                "2",
+                "-err_detect",
+                "ignore_err",
+                "-fflags",
+                "+genpts+discardcorrupt",
+                "-i",
+                str(src_p),
+            ]
+            if not has_audio:
+                cmd.extend(["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"])
+            cmd.extend([
+                "-vf",
+                vf_expr,
+                "-r",
+                "30",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "22",
+                "-g",
+                "60",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+            ])
+            if not has_audio:
+                cmd.extend(["-map", "0:v:0", "-map", "1:a:0", "-shortest"])
+            cmd.extend(["-f", "mpegts", str(ts_out)])
+            _run_ffmpeg_checked(cmd, f"Chuẩn hóa part {idx}/{len(valid_paths)} ({src_p.name})")
+            if ts_out.is_file() and ts_out.stat().st_size > 0:
+                ts_parts.append(ts_out)
+
+        if not ts_parts:
+            raise RuntimeError("Không chuẩn hóa được part nào hợp lệ để ghép MP4.")
+
+        lines = [f"file '{p.resolve().as_posix().replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39))}'" for p in ts_parts]
+        concat_ts_list.write_text("\n".join(lines), encoding="utf-8")
+        final_cmd = [
+            "ffmpeg",
+            "-y",
+            "-loglevel",
+            "error",
+            "-threads",
+            "1",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            str(concat_ts_list),
+            "-c",
+            "copy",
+            "-bsf:a",
+            "aac_adtstoasc",
+            "-movflags",
+            "+faststart",
+            str(output_path),
+        ]
+        _run_ffmpeg_checked(final_cmd, "Ghép MP4 sau chuẩn hóa")
+        if not output_path.is_file() or output_path.stat().st_size == 0:
+            raise RuntimeError("FFmpeg tạo file MP4 sau chuẩn hóa bị rỗng.")
+        return output_path
+    finally:
+        concat_ts_list.unlink(missing_ok=True)
+        shutil.rmtree(norm_dir, ignore_errors=True)
+
+
 def concat_media_files(input_paths: list[Path], output_path: Path) -> Path:
     """Concatenate media files losslessly with ffmpeg -c copy (or rename if single file)."""
     valid = [p for p in input_paths if p.is_file() and p.stat().st_size > 0]
@@ -123,7 +283,33 @@ def concat_media_files(input_paths: list[Path], output_path: Path) -> Path:
             "copy",
             str(output_path),
         ]
-        subprocess.check_call(cmd)
+        try:
+            _run_ffmpeg_checked(cmd, "FFmpeg concat")
+        except Exception:
+            retry_cmd = [
+                "ffmpeg",
+                "-y",
+                "-loglevel",
+                "error",
+                "-threads",
+                "1",
+                "-err_detect",
+                "ignore_err",
+                "-fflags",
+                "+genpts+igndts+discardcorrupt",
+                "-f",
+                "concat",
+                "-safe",
+                "0",
+                "-i",
+                str(concat_list),
+                "-avoid_negative_ts",
+                "make_zero",
+                "-c",
+                "copy",
+                str(output_path),
+            ]
+            _run_ffmpeg_checked(retry_cmd, "FFmpeg concat")
         if not output_path.is_file() or output_path.stat().st_size == 0:
             raise RuntimeError("FFmpeg concat tạo ra file rỗng.")
         return output_path
@@ -136,7 +322,7 @@ async def async_concat_media_files(input_paths: list[Path], output_path: Path) -
 
 
 def concat_to_mp4(input_paths: list[Path], output_path: Path) -> Path:
-    """Losslessly concatenate and remux MKV/TS parts into a faststart MP4 file."""
+    """Losslessly concatenate and remux MKV/TS parts into a faststart MP4 file (with Tier 4 normalize fallback)."""
     valid = [p for p in input_paths if p.is_file() and p.stat().st_size > 0]
     if not valid:
         raise RuntimeError("Không có file hợp lệ để ghép MP4.")
@@ -172,8 +358,8 @@ def concat_to_mp4(input_paths: list[Path], output_path: Path) -> Path:
             str(output_path),
         ]
         try:
-            subprocess.check_call(base_cmd)
-        except subprocess.CalledProcessError:
+            _run_ffmpeg_checked(base_cmd, "FFmpeg concat MP4")
+        except Exception:
             retry_cmd = [
                 "ffmpeg",
                 "-y",
@@ -181,8 +367,10 @@ def concat_to_mp4(input_paths: list[Path], output_path: Path) -> Path:
                 "error",
                 "-threads",
                 "1",
+                "-err_detect",
+                "ignore_err",
                 "-fflags",
-                "+genpts+igndts",
+                "+genpts+igndts+discardcorrupt",
                 "-f",
                 "concat",
                 "-safe",
@@ -200,9 +388,9 @@ def concat_to_mp4(input_paths: list[Path], output_path: Path) -> Path:
                 str(output_path),
             ]
             try:
-                subprocess.check_call(retry_cmd)
-            except subprocess.CalledProcessError:
-                # Tier 3: keep 100% lossless video (-c:v copy) and convert audio to AAC if audio codec blocked MP4 muxing
+                _run_ffmpeg_checked(retry_cmd, "FFmpeg concat MP4 (remux)")
+            except Exception:
+                # Tier 3: keep lossless video (-c:v copy) and convert audio to AAC if audio codec blocked MP4 muxing
                 audio_compat_cmd = [
                     "ffmpeg",
                     "-y",
@@ -210,8 +398,10 @@ def concat_to_mp4(input_paths: list[Path], output_path: Path) -> Path:
                     "error",
                     "-threads",
                     "2",
+                    "-err_detect",
+                    "ignore_err",
                     "-fflags",
-                    "+genpts",
+                    "+genpts+discardcorrupt",
                     "-f",
                     "concat",
                     "-safe",
@@ -230,7 +420,11 @@ def concat_to_mp4(input_paths: list[Path], output_path: Path) -> Path:
                     "+faststart",
                     str(output_path),
                 ]
-                subprocess.check_call(audio_compat_cmd)
+                try:
+                    _run_ffmpeg_checked(audio_compat_cmd, "FFmpeg concat MP4 (AAC)")
+                except Exception:
+                    # Tier 4: normalize differing resolutions/codecs/timestamps across parts instead of failing
+                    _normalize_parts_and_concat_mp4(valid, output_path)
         if not output_path.is_file() or output_path.stat().st_size == 0:
             raise RuntimeError("FFmpeg tạo ra file MP4 rỗng.")
         return output_path

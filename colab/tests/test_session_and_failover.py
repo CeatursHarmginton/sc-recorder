@@ -834,3 +834,141 @@ def test_force_upload_single_and_all_cuts_segment_without_stopping_and_never_dea
         assert out["fileId"] == "fid_recovered"
 
     asyncio.run(check_no_sem_deadlock())
+
+
+def test_drive_merge_never_deletes_source_parts_when_ffmpeg_fails(tmp_path: Path, monkeypatch) -> None:
+    from src.recorder import hls_recorder as hr
+
+    sm = SmartSessionManager(base_sessions_dir=tmp_path / "sessions")
+    mgr = hr.RecordJobManager(session_manager=sm)
+    mgr.drive_pool.sync_accounts([
+        {"id": "acc1", "email": "acc1@gmail.com", "priority": 1, "authState": "OK", "quotaTotal": 15 * 1024**3, "quotaFree": 10 * 1024**3, "accessToken": "t1"},
+    ])
+
+    delete_calls: list[tuple[str, str]] = []
+
+    async def fake_discover(*args, **kwargs):
+        return {
+            "parts": [
+                {"index": 1, "fileId": "fid_p1", "fileName": "part001.mkv", "size": 5000, "driveAccountId": "acc1", "driveFolderId": "fld_p1"},
+                {"index": 2, "fileId": "fid_p2", "fileName": "part002.mkv", "size": 6000, "driveAccountId": "acc1", "driveFolderId": "fld_p1"},
+            ],
+            "partFolders": [(mgr.drive_pool.accounts["acc1"], "fld_p1")],
+            "parentRelativeDir": "CtbCap/sulinlin1",
+            "primaryAccountId": "acc1",
+            "primaryParentFolderId": "parent_fld",
+            "folderName": "2026-12-12_sulinlin1",
+        }
+
+    async def fake_dl(part, dest, **kwargs):
+        dest.write_bytes(b"bad-mkv-bytes" * 100)
+        return mgr.drive_pool.accounts["acc1"]
+
+    async def fake_fail_mp4(inputs, out_path):
+        raise RuntimeError("FFmpeg concat MP4 thất bại (Invalid data)")
+
+    async def fake_fail_mkv(inputs, out_path):
+        raise RuntimeError("FFmpeg concat thất bại (Invalid data)")
+
+    async def spy_delete_tree(acc, fid):
+        delete_calls.append(("tree", fid))
+        return True
+
+    async def spy_delete_file(acc, fid):
+        delete_calls.append(("file", fid))
+        return True
+
+    monkeypatch.setattr(mgr.drive_uploader, "discover_session_parts_across_accounts", fake_discover)
+    monkeypatch.setattr(mgr, "_download_part_from_any_account", fake_dl)
+    monkeypatch.setattr(hr, "async_concat_to_mp4", fake_fail_mp4)
+    monkeypatch.setattr(hr, "async_concat_media_files", fake_fail_mkv)
+    monkeypatch.setattr(mgr.drive_uploader, "delete_folder_tree", spy_delete_tree)
+    monkeypatch.setattr(mgr.drive_uploader, "delete_file", spy_delete_file)
+
+    job = hr.RecordJobState(
+        job_id="merge_fail_safe",
+        session_id="sess_fail_safe",
+        username="sulinlin1",
+        platform="stripchat",
+        quality_label="720p",
+        quality_url="",
+        status="merging",
+        step="phase2_queued",
+    )
+    asyncio.run(mgr._execute_drive_merge_job(job, {"sessionId": "sess_fail_safe", "deleteSourceParts": True}))
+
+    assert job.status == "failed"
+    assert "giữ nguyên file gốc trên Drive, không xóa" in job.error
+    assert delete_calls == [], "Failed merge MUST NEVER delete or trash source files/folders on Drive"
+
+
+def test_drive_merge_supports_4_concurrent_jobs_and_parallel_part_downloads(tmp_path: Path, monkeypatch) -> None:
+    from src.recorder import hls_recorder as hr
+
+    sm = SmartSessionManager(base_sessions_dir=tmp_path / "sessions")
+    mgr = hr.RecordJobManager(session_manager=sm)
+    mgr.drive_pool.sync_accounts([
+        {"id": "acc1", "email": "acc1@gmail.com", "priority": 1, "authState": "OK", "quotaTotal": 15 * 1024**3, "quotaFree": 10 * 1024**3, "accessToken": "t1"},
+    ])
+    assert mgr._drive_merge_sem._value == 4
+
+    in_flight = 0
+    max_in_flight = 0
+    concat_order: list[str] = []
+
+    async def fake_discover(*args, **kwargs):
+        return {
+            "parts": [
+                {"index": 1, "fileId": "fid_1", "fileName": "part001.mkv", "size": 100, "driveAccountId": "acc1", "driveFolderId": "fld_1"},
+                {"index": 2, "fileId": "fid_2", "fileName": "part002.mkv", "size": 100, "driveAccountId": "acc1", "driveFolderId": "fld_1"},
+                {"index": 3, "fileId": "fid_3", "fileName": "part003.mkv", "size": 100, "driveAccountId": "acc1", "driveFolderId": "fld_1"},
+                {"index": 4, "fileId": "fid_4", "fileName": "part004.mkv", "size": 100, "driveAccountId": "acc1", "driveFolderId": "fld_1"},
+            ],
+            "partFolders": [(mgr.drive_pool.accounts["acc1"], "fld_1")],
+            "parentRelativeDir": "CtbCap/ParallelModel",
+            "primaryAccountId": "acc1",
+            "primaryParentFolderId": "parent_fld",
+            "folderName": "2026-12-12_ParallelModel",
+        }
+
+    async def fake_dl(part, dest, **kwargs):
+        nonlocal in_flight, max_in_flight
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        await asyncio.sleep(0.03)
+        dest.write_bytes(part["fileName"].encode("utf-8"))
+        in_flight -= 1
+        return mgr.drive_pool.accounts["acc1"]
+
+    async def fake_concat_mp4(inputs, out_path):
+        concat_order.extend([p.name for p in inputs])
+        out_path.write_bytes(b"merged-mp4-data" * 10)
+        return out_path
+
+    async def fake_up(sess, local_path, remote_name, target_job=None, **kwargs):
+        return {"fileId": "fid_full", "size": local_path.stat().st_size, "driveAccountId": "acc1", "driveAccountEmail": "acc1@gmail.com"}
+
+    async def fake_del(*args, **kwargs):
+        return (1, 4)
+
+    monkeypatch.setattr(mgr.drive_uploader, "discover_session_parts_across_accounts", fake_discover)
+    monkeypatch.setattr(mgr, "_download_part_from_any_account", fake_dl)
+    monkeypatch.setattr(hr, "async_concat_to_mp4", fake_concat_mp4)
+    monkeypatch.setattr(mgr, "_upload_file_with_pool", fake_up)
+    monkeypatch.setattr(mgr, "_delete_merged_part_folders_and_files", fake_del)
+
+    job = hr.RecordJobState(
+        job_id="merge_parallel",
+        session_id="sess_parallel",
+        username="ParallelModel",
+        platform="stripchat",
+        quality_label="720p",
+        quality_url="",
+        status="merging",
+        step="phase2_queued",
+    )
+    asyncio.run(mgr._execute_drive_merge_job(job, {"sessionId": "sess_parallel", "deleteSourceParts": True}))
+
+    assert job.status == "completed"
+    assert max_in_flight >= 2, "Parts must download concurrently in parallel"
+    assert concat_order == ["001_part001.mkv", "002_part002.mkv", "003_part003.mkv", "004_part004.mkv"]
