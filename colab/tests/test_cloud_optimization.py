@@ -726,3 +726,49 @@ async def test_preview_manager_attaches_to_active_recording_and_produces_hls(tmp
         await resolver.close()
 
 
+@pytest.mark.asyncio
+async def test_relay_loop_wires_manager_notify_cb_and_emits_progress(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+    import sys
+    import types
+    import src.relay_client as relay_client
+
+    sm = SmartSessionManager(base_sessions_dir=tmp_path / "sessions")
+    mgr = RecordJobManager(session_manager=sm)
+    sent_frames: list[dict] = []
+
+    class FakeWs:
+        async def send(self, raw: str) -> None:
+            sent_frames.append(json.loads(raw))
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self) -> str:
+            # Trigger progress emit through manager.notify_cb while connected, then close loop
+            assert mgr.notify_cb is not None, "manager.notify_cb must be wired on relay connect!"
+            await mgr.notify_cb("progress", {"jobId": "rec_wiring_1", "job": {"bytesDone": 12345}})
+            raise asyncio.CancelledError()
+
+    class FakeConnectCtx:
+        async def __aenter__(self) -> FakeWs:
+            return FakeWs()
+
+        async def __aexit__(self, exc_type, exc, tb) -> None:
+            return None
+
+    fake_ws_mod = types.SimpleNamespace(connect=lambda *args, **kwargs: FakeConnectCtx())
+    monkeypatch.setitem(sys.modules, "websockets", fake_ws_mod)
+    monkeypatch.setattr(relay_client, "COLAB_RELAY_URL", "https://relay.example")
+    monkeypatch.setattr(relay_client, "COLAB_RELAY_ROOM_ID", "ctb-test-wiring")
+    monkeypatch.setattr(relay_client, "COLAB_RELAY_TOKEN", "tok_test")
+
+    with pytest.raises(asyncio.CancelledError):
+        await relay_client._relay_loop(mgr, watcher=None)
+
+    assert mgr.notify_cb is not None
+    assert any(f.get("type") == "hello" for f in sent_frames)
+    assert any(f.get("type") == "progress" and f.get("job", {}).get("bytesDone") == 12345 for f in sent_frames)
+
+
+

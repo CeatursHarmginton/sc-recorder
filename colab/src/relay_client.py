@@ -180,24 +180,24 @@ async def _relay_loop(manager: RecordJobManager, watcher: Any = None) -> None:
                     })
                     return res.get("accounts") if res else None
 
-                    async def on_preview_unblocked(uev: dict[str, Any]) -> None:
-                        uname = str(uev.get("username") or "").strip()
-                        if watcher is not None and uname:
-                            meta_map = watcher.config.setdefault("meta", {})
-                            cur_m = dict(meta_map.get(uname) if isinstance(meta_map.get(uname), dict) else {})
-                            p_url = str(uev.get("unblockedProxyUrl") or "").strip()
-                            reg = str(uev.get("unblockedRegion") or "").strip()
-                            if p_url and (cur_m.get("unblockedProxyUrl") != p_url or cur_m.get("unblockedRegion") != reg):
-                                cur_m["unblockedProxyUrl"] = p_url
-                                cur_m["unblockedProxyId"] = str(uev.get("unblockedProxyId") or "")
-                                cur_m["unblockedRegion"] = reg
-                                cur_m["unblockedProxyVerifiedAt"] = int(uev.get("verifiedAt") or time.time() * 1000)
-                                meta_map[uname] = cur_m
-                                watcher._save_local()
-                        await notify_cb("streamer_unblocked_region", uev)
+                async def on_preview_unblocked(uev: dict[str, Any]) -> None:
+                    uname = str(uev.get("username") or "").strip()
+                    if watcher is not None and uname:
+                        meta_map = watcher.config.setdefault("meta", {})
+                        cur_m = dict(meta_map.get(uname) if isinstance(meta_map.get(uname), dict) else {})
+                        p_url = str(uev.get("unblockedProxyUrl") or "").strip()
+                        reg = str(uev.get("unblockedRegion") or "").strip()
+                        if p_url and (cur_m.get("unblockedProxyUrl") != p_url or cur_m.get("unblockedRegion") != reg):
+                            cur_m["unblockedProxyUrl"] = p_url
+                            cur_m["unblockedProxyId"] = str(uev.get("unblockedProxyId") or "")
+                            cur_m["unblockedRegion"] = reg
+                            cur_m["unblockedProxyVerifiedAt"] = int(uev.get("verifiedAt") or time.time() * 1000)
+                            meta_map[uname] = cur_m
+                            watcher._save_local()
+                    await notify_cb("streamer_unblocked_region", uev)
 
-                    preview_mgr.on_unblocked_cb = on_preview_unblocked
-                    manager.notify_cb = notify_cb
+                preview_mgr.on_unblocked_cb = on_preview_unblocked
+                manager.notify_cb = notify_cb
                 manager.request_fresh_url_cb = fresh_url_cb
                 manager.drive_uploader.token_refresh_cb = token_refresh_cb
                 manager.drive_uploader.next_account_cb = next_account_cb
@@ -206,7 +206,7 @@ async def _relay_loop(manager: RecordJobManager, watcher: Any = None) -> None:
 
                 metrics = get_server_metrics(manager, watcher)
                 server_name = os.environ.get("CTBCAP_SERVER_NAME") or f"CtbCap {ENV_NAME} Worker"
-                await ws.send(json.dumps({
+                await ws_send_json({
                     "type": "hello",
                     "role": "colab",
                     "environment": ENV_NAME,
@@ -224,28 +224,28 @@ async def _relay_loop(manager: RecordJobManager, watcher: Any = None) -> None:
                         "fleetManaged": os.environ.get("CTBCAP_FLEET_MANAGED") == "1",
                     },
                     "metrics": metrics,
-                }))
+                })
                 print(f"[✓] Connected to Cloudflare Relay room '{COLAB_RELAY_ROOM_ID}' ({ENV_NAME})", flush=True)
 
                 for job in list(manager.jobs.values())[-20:]:
                     sess = manager.session_manager.get(job.session_id)
-                    await ws.send(json.dumps({
+                    await ws_send_json({
                         "type": "snapshot",
                         "jobId": job.job_id,
                         "job": job.view(sess),
                         "environment": ENV_NAME,
-                    }))
+                    })
 
                 if watcher is not None and getattr(watcher, "last_presence", None):
-                    await ws.send(json.dumps({
+                    await ws_send_json({
                         "type": "presence_snapshot",
                         "items": watcher.last_presence,
-                    }))
+                    })
 
                 async def heartbeat_loop() -> None:
                     while True:
                         await asyncio.sleep(15)
-                        await ws.send(json.dumps({
+                        await ws_send_json({
                             "type": "heartbeat",
                             "role": "colab",
                             "environment": ENV_NAME,
@@ -253,7 +253,7 @@ async def _relay_loop(manager: RecordJobManager, watcher: Any = None) -> None:
                             "activeJobs": manager.active_job_count(),
                             "metrics": get_server_metrics(manager, watcher),
                             "timestamp": time.time(),
-                        }))
+                        })
 
                 heartbeat_task = asyncio.create_task(heartbeat_loop())
 
@@ -274,12 +274,12 @@ async def _relay_loop(manager: RecordJobManager, watcher: Any = None) -> None:
                         payload = preview_mgr.hydrate_record_payload(payload)
                         job = manager.start_record(payload)
                         sess = manager.session_manager.get(job.session_id)
-                        await ws.send(json.dumps({
+                        await ws_send_json({
                             "type": "snapshot",
                             "jobId": job.job_id,
                             "job": job.view(sess),
                             "environment": ENV_NAME,
-                        }))
+                        })
                     elif typ == "stop_record":
                         target = str(msg.get("jobId") or msg.get("username") or "")
                         finalize = bool(msg.get("finalize"))
@@ -289,11 +289,11 @@ async def _relay_loop(manager: RecordJobManager, watcher: Any = None) -> None:
                         all_flag = bool(msg.get("all"))
                         res = manager.force_upload_record(target, all_active=all_flag)
                         if req_id:
-                            await ws.send(json.dumps({
+                            await ws_send_json({
                                 "type": "force_upload_ack",
                                 "requestId": req_id,
                                 **res,
-                            }))
+                            })
                     elif typ == "finalize_session":
                         sid = str(msg.get("sessionId") or "")
                         if sid:
@@ -303,21 +303,21 @@ async def _relay_loop(manager: RecordJobManager, watcher: Any = None) -> None:
                         payload["jobId"] = msg.get("jobId") or payload.get("jobId")
                         job = manager.start_drive_merge(payload)
                         sess = manager.session_manager.get(job.session_id)
-                        await ws.send(json.dumps({
+                        await ws_send_json({
                             "type": "snapshot",
                             "jobId": job.job_id,
                             "job": job.view(sess),
                             "environment": ENV_NAME,
-                        }))
+                        })
                     elif typ == "scan_drive_sessions":
                         if msg.get("drivePool"):
                             manager.sync_drive_pool(msg["drivePool"])
                         sessions = await manager.scan_drive_sessions()
-                        await ws.send(json.dumps({
+                        await ws_send_json({
                             "type": "drive_sessions_result",
                             "requestId": req_id,
                             "sessions": sessions,
-                        }))
+                        })
                     elif typ == "sync_drive_credentials":
                         manager.sync_drive_pool(msg.get("drivePool") or msg)
                     elif typ == "sync_drive_token":
@@ -343,11 +343,11 @@ async def _relay_loop(manager: RecordJobManager, watcher: Any = None) -> None:
                             replacement_room_id=str(msg.get("replacementRoomId") or ""),
                             max_wait_sec=float(msg.get("maxWaitSec") or (42 * 60.0)),
                         )
-                        await ws.send(json.dumps({
+                        await ws_send_json({
                             "type": "drain_ack",
                             **drain_res,
                             "metrics": get_server_metrics(manager, watcher),
-                        }))
+                        })
                     elif typ == "import_session":
                         sess_data = msg.get("session")
                         if isinstance(sess_data, dict):
