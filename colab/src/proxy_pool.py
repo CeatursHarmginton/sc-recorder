@@ -15,6 +15,48 @@ BAD_PROXY_COOLDOWN_SEC = 180.0
 MAX_PUBLIC_PROXY_CANDIDATES = 64
 FIRST_WINNER_RACE_COUNTRIES: tuple[str, ...] = ("NL", "DE", "SG", "JP", "GB", "CA", "FR", "AU")
 
+REGION_FULL_NAMES_VI: dict[str, str] = {
+    "NL": "Hà Lan",
+    "DE": "Đức",
+    "SG": "Singapore",
+    "JP": "Nhật Bản",
+    "GB": "Anh",
+    "UK": "Anh",
+    "CA": "Canada",
+    "FR": "Pháp",
+    "AU": "Úc",
+    "KR": "Hàn Quốc",
+    "TW": "Đài Loan",
+    "HK": "Hồng Kông",
+    "PL": "Ba Lan",
+    "BR": "Brazil",
+    "US": "Mỹ",
+    "VN": "Việt Nam",
+    "TH": "Thái Lan",
+    "ID": "Indonesia",
+    "MY": "Malaysia",
+    "PH": "Philippines",
+    "IN": "Ấn Độ",
+    "CH": "Thụy Sĩ",
+    "SE": "Thụy Điển",
+    "NO": "Na Uy",
+    "FI": "Phần Lan",
+    "ES": "Tây Ban Nha",
+    "IT": "Ý",
+    "RO": "Romania",
+    "TR": "Thổ Nhĩ Kỳ",
+}
+
+
+def format_region_name(region: str) -> str:
+    raw = str(region or "").strip()
+    if not raw:
+        return ""
+    up = raw.upper()
+    if up in REGION_FULL_NAMES_VI:
+        return REGION_FULL_NAMES_VI[up]
+    return raw
+
 
 def normalize_proxy_url(raw_url: str, *, protocol_hint: str = "") -> str:
     s = str(raw_url or "").strip()

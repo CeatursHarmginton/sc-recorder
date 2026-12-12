@@ -563,7 +563,17 @@ class DriveUploader:
         parent_id = str(target_folder_id).strip() or await self.ensure_folder_path(acc, drive_relative_dir)
         name = remote_name or local_path.name
         size = local_path.stat().st_size
-        mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
+        ext = Path(name).suffix.lower()
+        explicit_video_mimes = {
+            ".mkv": "video/x-matroska",
+            ".mp4": "video/mp4",
+            ".m4v": "video/x-m4v",
+            ".ts": "video/mp2t",
+            ".webm": "video/webm",
+            ".flv": "video/x-flv",
+            ".mov": "video/quicktime",
+        }
+        mime = explicit_video_mimes.get(ext) or mimetypes.guess_type(name)[0] or "application/octet-stream"
 
         if acc.authMode == "web_session":
             return await self._web_upload_file(acc, local_path, parent_id, name, mime, size, progress_cb)

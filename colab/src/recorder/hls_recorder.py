@@ -29,7 +29,7 @@ from ..providers.drive_uploader import (
     DriveAccountPool,
     DriveUploader,
 )
-from ..proxy_pool import LocalHttpToSocksBridge
+from ..proxy_pool import LocalHttpToSocksBridge, format_region_name
 from ..session_manager import VN_TZ, SmartSessionManager, StreamSession, safe_name, sanitize_quality_for_filename
 
 
@@ -1441,7 +1441,8 @@ class RecordJobManager:
                 fallback_unblocked_proxy = str(job.options.get("unblockedProxyUrl") or "").strip()
                 if not healthy_burst and run_produced_bytes == 0 and not raw_proxy and fallback_unblocked_proxy:
                     job.options["proxyUrl"] = fallback_unblocked_proxy
-                    reg_lbl = str(job.options.get("unblockedRegion") or "Proxy")
+                    reg_raw = str(job.options.get("unblockedRegion") or "")
+                    reg_lbl = format_region_name(reg_raw) or "Proxy"
                     job.log(f"[Geo-Bypass] CDN chặn tải segment trực tiếp -> tự chuyển luồng FFmpeg của {job.username} qua IP vùng {reg_lbl}...")
                     await self._emit("progress", job)
                     await asyncio.sleep(0.3)
