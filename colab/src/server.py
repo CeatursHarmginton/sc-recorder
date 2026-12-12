@@ -181,7 +181,8 @@ async def list_sessions() -> dict[str, Any]:
 
 @app.post("/record/start", dependencies=[Depends(require_token)])
 async def api_start_record(body: StartRecordBody) -> dict[str, Any]:
-    job = manager.start_record(body.model_dump())
+    hydrated = preview_manager.hydrate_record_payload(body.model_dump())
+    job = manager.start_record(hydrated)
     return {"ok": True, "job": job.view(manager.session_manager.get(job.session_id))}
 
 

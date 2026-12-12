@@ -183,6 +183,17 @@ class GeoProxyPool:
             return None
         return info
 
+    def rotate_away_from_sticky(self, username: str, cooldown_sec: float = 120.0) -> bool:
+        """Temporarily cool down and clear a streamer's sticky proxy so the next resolve picks a fresh proxy/region."""
+        ul = str(username or "").strip().lower()
+        info = self._sticky_by_user.pop(ul, None)
+        if not info:
+            return False
+        u = str(info.get("proxyUrl") or "").strip()
+        if u:
+            self.mark_bad(u, cooldown_sec=cooldown_sec)
+        return True
+
     def is_bad(self, proxy_url: str) -> bool:
         return time.monotonic() < self._bad_until.get(proxy_url, 0.0)
 
@@ -233,26 +244,34 @@ class GeoProxyPool:
                     )
                 )
 
-            # 1. ProxyScrape (per target country so region labels stay accurate!)
+            # 1. ProxyScrape (concurrent per target country so region labels stay accurate & fast!)
             country_batches = ["US", "DE", "NL", "CA", "JP", "GB", "SG"]
-            for cc in country_batches:
-                try:
-                    api_url = (
-                        "https://api.proxyscrape.com/v2/?request=displayproxies"
-                        f"&protocol=http&timeout=3500&country={cc}&ssl=yes&anonymity=elite,anonymous"
-                    )
-                    st, body = await fetch_text_fn(api_url)
-                    if 200 <= st < 300 and body:
-                        count_for_cc = 0
-                        for ln in body.splitlines():
-                            hp = ln.strip()
-                            if re.match(r"^\d{1,3}(?:\.\d{1,3}){3}:\d{2,5}$", hp):
-                                _add(f"http://{hp}", cc)
-                                count_for_cc += 1
-                                if count_for_cc >= 4:
-                                    break
-                except Exception:
+
+            async def _fetch_country(cc: str) -> tuple[str, int, str]:
+                api_url = (
+                    "https://api.proxyscrape.com/v2/?request=displayproxies"
+                    f"&protocol=http&timeout=3500&country={cc}&ssl=yes&anonymity=elite,anonymous"
+                )
+                st, body = await fetch_text_fn(api_url)
+                return cc, st, body
+
+            cc_results = await asyncio.gather(
+                *(_fetch_country(cc) for cc in country_batches),
+                return_exceptions=True,
+            )
+            for res in cc_results:
+                if not isinstance(res, tuple) or len(res) != 3:
                     continue
+                cc, st, body = res
+                if 200 <= st < 300 and body:
+                    count_for_cc = 0
+                    for ln in body.splitlines():
+                        hp = ln.strip()
+                        if re.match(r"^\d{1,3}(?:\.\d{1,3}){3}:\d{2,5}$", hp):
+                            _add(f"http://{hp}", cc)
+                            count_for_cc += 1
+                            if count_for_cc >= 4:
+                                break
 
             # 2. Geonode JSON fallback (includes country & protocols http/socks5)
             if len(collected) < 12:
@@ -381,12 +400,17 @@ class LocalHttpToSocksBridge:
                 if status != 0:
                     raise RuntimeError("SOCKS5 authentication failed")
 
-            host_bytes = target_host.encode("utf-8")
+            clean_host = target_host.strip("[]")
+            host_bytes = clean_host.encode("utf-8")
             try:
-                ip_bytes = socket.inet_aton(target_host)
+                ip_bytes = socket.inet_aton(clean_host)
                 addr_part = b"\x01" + ip_bytes
             except OSError:
-                addr_part = b"\x03" + struct.pack("!B", len(host_bytes)) + host_bytes
+                try:
+                    ip6_bytes = socket.inet_pton(socket.AF_INET6, clean_host)
+                    addr_part = b"\x04" + ip6_bytes
+                except OSError:
+                    addr_part = b"\x03" + struct.pack("!B", len(host_bytes)) + host_bytes
 
             req = b"\x05\x01\x00" + addr_part + struct.pack("!H", int(target_port))
             writer.write(req)
@@ -438,7 +462,7 @@ class LocalHttpToSocksBridge:
             method, target = first[0].upper(), first[1]
             if method == "CONNECT":
                 host, _, port_s = target.rpartition(":")
-                r_reader, r_writer = await self._socks5_connect(host, int(port_s or 443))
+                r_reader, r_writer = await self._socks5_connect(host.strip("[]"), int(port_s or 443))
                 c_writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 await c_writer.drain()
             else:

@@ -197,6 +197,9 @@ async def test_part_boundary_drain_waits_for_part_upload_then_emits_handoff_and_
     monkeypatch.setattr(hr, "probe_media_info", lambda p: {"duration": 360.0, "size": p.stat().st_size, "signature": "h264:1920x1080"})
     monkeypatch.setattr(mgr.drive_uploader, "upload_file", fake_upload)
 
+    # Warm FFmpeg HLS capability cache before monkeypatching subprocess.Popen so check_output never hits FakePopen
+    hr._get_ffmpeg_hls_extra_args()
+
     # Fake Popen simulating mid-part recording at 8h00, then segment rollover completing part001!
     class FakePopen:
         def __init__(self, cmd, **kwargs):
@@ -207,7 +210,8 @@ async def test_part_boundary_drain_waits_for_part_upload_then_emits_handoff_and_
             self.terminated = False
             self.polls = 0
             # Start writing part 001 (halfway done when drain is called)
-            (self.raw_dir / f"{self.prefix}001.mkv").write_bytes(b"x" * 4096)
+            if "%03d.mkv" in self.raw_pattern.name:
+                (self.raw_dir / f"{self.prefix}001.mkv").write_bytes(b"x" * 4096)
 
         def poll(self):
             if self.terminated:
@@ -580,6 +584,9 @@ async def test_geoban_sticky_proxy_unlock_and_cdn_direct_optimization(tmp_path: 
         assert watcher.config["meta"]["Embes-Damdang"]["unblockedRegion"] == "US"
         assert any(ev == "streamer_unblocked_region" and d.get("unblockedRegion") == "US" for ev, d in emitted)
 
+        # Proxy DE returned valid Stripchat HTML (only geoBanned for Embes-Damdang) -> MUST NOT be marked globally dead!
+        assert resolver.proxy_pool.is_bad("http://10.0.0.1:8080") is False
+
         # Next check jumps directly to sticky US proxy (does not re-hit DE)
         proxy_calls.clear()
         resolved = await resolver.resolve_stream_url("Embes-Damdang", "stripchat", "best")
@@ -588,6 +595,10 @@ async def test_geoban_sticky_proxy_unlock_and_cdn_direct_optimization(tmp_path: 
         # Direct CDN succeeded -> proxyUrl for FFmpeg is empty (0 proxy video bandwidth!)
         assert resolved["proxyUrl"] == ""
         assert proxy_calls == ["http://10.0.0.2:8080"]
+
+        # Rotating away from sticky cools down US so next probe can switch region
+        assert resolver.proxy_pool.rotate_away_from_sticky("Embes-Damdang") is True
+        assert resolver.proxy_pool.get_sticky("Embes-Damdang") is None
     finally:
         await resolver.close()
 
@@ -676,6 +687,36 @@ async def test_preview_manager_attaches_to_active_recording_and_produces_hls(tmp
         seg_bytes, seg_ctype = await preview_mgr.fetch_asset(ps.preview_id, seg_name, wait_sec=5.0)
         assert len(seg_bytes) > 500
         assert seg_ctype == "video/mp2t"
+
+        # Simulate FFmpeg rolling over to part002.mkv with reset timestamps -> must append with #EXT-X-DISCONTINUITY
+        raw_mkv_2 = raw_dir / "Embes-Damdang_1080p_20261212_part002.mkv"
+        subprocess.run(
+            ["ffmpeg", "-y", "-f", "lavfi", "-i", "testsrc=duration=4:size=320x240", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t", "4", "-c:v", "libx264", "-g", "25", "-c:a", "aac", str(raw_mkv_2)],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        rolled_m3u8 = ""
+        for _ in range(25):
+            await asyncio.sleep(0.25)
+            b_now, _ = await preview_mgr.fetch_asset(ps.preview_id, "index.m3u8", wait_sec=3.0)
+            rolled_m3u8 = b_now.decode("utf-8")
+            if "#EXT-X-DISCONTINUITY" in rolled_m3u8:
+                break
+        assert "#EXT-X-DISCONTINUITY" in rolled_m3u8
+
+        # Also verify hydrate_record_payload reuses cached resolved_stream from a live_proxy preview
+        ps.resolved_stream = {
+            "qualityUrl": "https://cdn.example/resolved_1080p.m3u8",
+            "qualityLabel": "1080p (nguồn)",
+            "headers": {"Origin": "https://stripchat.com"},
+            "proxyUrl": "http://10.0.0.2:8080",
+            "unblockedRegion": "US",
+        }
+        hydrated = preview_mgr.hydrate_record_payload({"username": "Embes-Damdang", "platform": "stripchat"})
+        assert hydrated["qualityUrl"] == "https://cdn.example/resolved_1080p.m3u8"
+        assert hydrated["options"]["proxyUrl"] == "http://10.0.0.2:8080"
+        assert hydrated["options"]["unblockedRegion"] == "US"
 
         stopped = await preview_mgr.stop_preview(ps.preview_id)
         assert stopped is True

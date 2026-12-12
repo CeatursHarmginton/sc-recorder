@@ -180,7 +180,24 @@ async def _relay_loop(manager: RecordJobManager, watcher: Any = None) -> None:
                     })
                     return res.get("accounts") if res else None
 
-                manager.notify_cb = notify_cb
+                    async def on_preview_unblocked(uev: dict[str, Any]) -> None:
+                        uname = str(uev.get("username") or "").strip()
+                        if watcher is not None and uname:
+                            meta_map = watcher.config.setdefault("meta", {})
+                            cur_m = dict(meta_map.get(uname) if isinstance(meta_map.get(uname), dict) else {})
+                            p_url = str(uev.get("unblockedProxyUrl") or "").strip()
+                            reg = str(uev.get("unblockedRegion") or "").strip()
+                            if p_url and (cur_m.get("unblockedProxyUrl") != p_url or cur_m.get("unblockedRegion") != reg):
+                                cur_m["unblockedProxyUrl"] = p_url
+                                cur_m["unblockedProxyId"] = str(uev.get("unblockedProxyId") or "")
+                                cur_m["unblockedRegion"] = reg
+                                cur_m["unblockedProxyVerifiedAt"] = int(uev.get("verifiedAt") or time.time() * 1000)
+                                meta_map[uname] = cur_m
+                                watcher._save_local()
+                        await notify_cb("streamer_unblocked_region", uev)
+
+                    preview_mgr.on_unblocked_cb = on_preview_unblocked
+                    manager.notify_cb = notify_cb
                 manager.request_fresh_url_cb = fresh_url_cb
                 manager.drive_uploader.token_refresh_cb = token_refresh_cb
                 manager.drive_uploader.next_account_cb = next_account_cb
@@ -254,6 +271,7 @@ async def _relay_loop(manager: RecordJobManager, watcher: Any = None) -> None:
                     if typ == "start_record":
                         payload = dict(msg.get("payload") or {})
                         payload["jobId"] = msg.get("jobId") or payload.get("jobId")
+                        payload = preview_mgr.hydrate_record_payload(payload)
                         job = manager.start_record(payload)
                         sess = manager.session_manager.get(job.session_id)
                         await ws.send(json.dumps({

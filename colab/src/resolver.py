@@ -441,6 +441,7 @@ class StreamResolver:
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             "Accept-Language": "en-US,en;q=0.9",
         }
+        saw_valid_geobanned_html = False
         for domain in ("https://stripchat.com", "https://vi.stripchat.global"):
             try:
                 st, html, fin = await self._http_get_via_proxy(
@@ -454,12 +455,14 @@ class StreamResolver:
                     parsed = self._parse_stripchat_html(html, fin, clean_req_user, st)
                     if not parsed.get("isGeoBanned") and (parsed.get("modelId") or parsed.get("streamName")):
                         return proxy_entry, parsed
-                    # Proxy worked at HTTP level, but that proxy's region is ALSO geoBanned
+                    # Proxy worked cleanly at HTTP/Cloudflare level, only this proxy's country is also geoBanned for this model
                     if parsed.get("isGeoBanned"):
+                        saw_valid_geobanned_html = True
                         break
             except Exception:
                 continue
-        self.proxy_pool.mark_bad(proxy_entry.url)
+        if not saw_valid_geobanned_html:
+            self.proxy_pool.mark_bad(proxy_entry.url)
         return None
 
     async def _unlock_stripchat_geoban(

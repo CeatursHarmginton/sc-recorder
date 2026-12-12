@@ -514,8 +514,9 @@ class RecordJobManager:
                     j.drain_requested_at = now_m
                     j.drain_max_wait_sec = max(60.0, float(max_wait_sec or 42 * 60.0))
                     j.replacement_room_id = self.replacement_room_id
+                    drain_tag = "Force Xoay vòng" if "manual" in self.draining_reason else "Xoay vòng 8h"
                     j.log(
-                        f"[Xoay vòng 8h] Server mới ({self.replacement_room_id or 'ready'}) đã sẵn sàng. "
+                        f"[{drain_tag}] Server mới ({self.replacement_room_id or 'ready'}) đã sẵn sàng. "
                         f"Đang tải nốt & upload xong part hiện tại rồi bàn giao ngay không gián đoạn..."
                     )
                     asyncio.create_task(self._emit("progress", j))
@@ -1323,7 +1324,8 @@ class RecordJobManager:
                                     newest_stub.unlink(missing_ok=True)
                             except OSError:
                                 pass
-                            job.log("[Xoay vòng 8h] Đã tải xong trọn vẹn part hiện tại. Đang hoàn tất upload lên Drive trước khi chuyển sang server mới...")
+                            drain_tag = "Force Xoay vòng" if "manual" in self.draining_reason else "Xoay vòng 8h"
+                            job.log(f"[{drain_tag}] Đã tải xong trọn vẹn part hiện tại. Đang hoàn tất upload lên Drive trước khi chuyển sang server mới...")
                             await self._emit("progress", job)
                             break
 
@@ -1334,7 +1336,8 @@ class RecordJobManager:
                     ):
                         job.handed_off = True
                         job.stop_requested = True
-                        job.log("[Xoay vòng 8h] Đạt ngưỡng an toàn trước mốc 9h -> đóng & upload part hiện tại để chuyển sang server mới.")
+                        drain_tag = "Force Xoay vòng" if "manual" in self.draining_reason else "Xoay vòng 8h"
+                        job.log(f"[{drain_tag}] Đạt ngưỡng an toàn -> đóng & upload part hiện tại để chuyển sang server mới.")
                         proc.terminate()
                         break
 
