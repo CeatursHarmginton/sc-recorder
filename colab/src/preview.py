@@ -639,10 +639,21 @@ class ColabPreviewManager:
                         return
                     ps.status = "error"
                     ps.stage = "error"
-                    ps.error = (
-                        "Streamer đang offline hoặc chưa tìm được proxy mở khóa vùng Geo-Ban. "
-                        "Thử bấm 'Đổi vùng / Tải lại' hoặc thêm HTTP/SOCKS5 proxy trong Cài đặt."
-                    )
+                    reason = str(resolved.get("reason") or "")
+                    r_status = str(resolved.get("roomStatus") or "off")
+                    mid = str(resolved.get("modelId") or "")
+                    if reason == "offline":
+                        id_note = f" (đã xác nhận qua Model ID {mid})" if mid else ""
+                        ps.error = f"{ps.username} hiện đang Offline thật{id_note} — không phải lỗi thiếu Proxy."
+                    elif reason == "private_show":
+                        ps.error = f"{ps.username} đang ở chế độ phòng riêng ({r_status}) nên chưa phát luồng Public."
+                    elif reason == "geoban_locked":
+                        ps.error = (
+                            f"{ps.username} đang Online nhưng bị chặn Geo-Ban cả trang lẫn CDN và chưa tìm được Proxy mở khóa. "
+                            "Hãy bấm 'Đổi IP vùng khác' hoặc thêm HTTP/SOCKS5 proxy trong Cài đặt."
+                        )
+                    else:
+                        ps.error = f"{ps.username} hiện đang Offline hoặc không lấy được luồng phát."
                     return
 
                 ps.resolved_stream = resolved

@@ -167,6 +167,7 @@ class StreamResolver:
         self.proxy_pool = GeoProxyPool()
         self._geo_retry_until: dict[str, float] = {}
         self._resolved_hls_proxy: dict[str, dict[str, Any]] = {}
+        self._last_resolve_diag: dict[str, dict[str, Any]] = {}
 
     async def close(self) -> None:
         await self._client.aclose()
@@ -620,6 +621,29 @@ class StreamResolver:
                             )
 
                     if parsed.get("isGeoBanned"):
+                        # 1. Fast 80ms unblocked API lookup by permanent numeric modelId FIRST:
+                        #    Accurately distinguishes truly OFFLINE models from LIVE Geo-Banned models without wasting 40 proxy probes!
+                        lookup_id = model_id or clean_known_id
+                        by_id: dict[str, Any] = {}
+                        if lookup_id.isdigit():
+                            by_id = await self.fetch_stripchat_model_by_id(lookup_id)
+                            if by_id.get("ok"):
+                                parsed["modelId"] = lookup_id
+                                parsed["canonicalUsername"] = by_id.get("canonicalUsername") or parsed["canonicalUsername"]
+                                parsed["isOnline"] = bool(by_id.get("isOnline"))
+                                parsed["isLive"] = bool(by_id.get("isLive"))
+                                parsed["roomStatus"] = str(by_id.get("roomStatus") or parsed["roomStatus"])
+                                parsed["isTicketShow"] = bool(parsed["isLive"] and parsed["roomStatus"] in {"ticketShow", "groupShow"})
+                                if not parsed.get("avatarUrl") and by_id.get("avatarUrl"):
+                                    parsed["avatarUrl"] = by_id["avatarUrl"]
+                                if not parsed.get("statusChangedAt") and by_id.get("statusChangedAt"):
+                                    parsed["statusChangedAt"] = by_id["statusChangedAt"]
+                                # Confirmed truly offline -> return immediately (0 proxy overhead!)
+                                if not parsed["isOnline"] and not parsed["isLive"]:
+                                    parsed["confirmedOffline"] = True
+                                    return parsed
+
+                        # 2. Model IS live (or ID lookup unavailable) -> unlock room page via Sticky / Custom / Public Proxy Pool
                         unlocked = await self._unlock_stripchat_geoban(
                             clean_req_user,
                             encoded,
@@ -629,19 +653,10 @@ class StreamResolver:
                         if unlocked:
                             return unlocked
 
-                        # Still geoBanned on direct + no proxy unlocked yet -> pull real live status & avatar from models/{id}
-                        lookup_id = model_id or clean_known_id
-                        if lookup_id.isdigit():
-                            by_id = await self.fetch_stripchat_model_by_id(lookup_id)
-                            if by_id.get("ok"):
-                                parsed["canonicalUsername"] = by_id.get("canonicalUsername") or parsed["canonicalUsername"]
-                                parsed["isOnline"] = bool(by_id.get("isOnline"))
-                                parsed["isLive"] = bool(by_id.get("isLive"))
-                                parsed["roomStatus"] = str(by_id.get("roomStatus") or parsed["roomStatus"])
-                                if not parsed.get("avatarUrl") and by_id.get("avatarUrl"):
-                                    parsed["avatarUrl"] = by_id["avatarUrl"]
-                                if not parsed.get("statusChangedAt") and by_id.get("statusChangedAt"):
-                                    parsed["statusChangedAt"] = by_id["statusChangedAt"]
+                        # 3. Direct CDN fallback by numeric modelId (on Stripchat streamName === modelId, and doppiocdn is rarely geo-fenced!)
+                        if parsed.get("isOnline") and lookup_id.isdigit():
+                            parsed["streamName"] = lookup_id
+                            parsed["directCdnByModelId"] = True
                         return parsed
 
                     return parsed
@@ -673,22 +688,51 @@ class StreamResolver:
         *,
         refresh_proxies: bool = False,
     ) -> list[dict[str, Any]]:
-        self._resolved_hls_proxy.pop(str(username or "").strip().lower(), None)
+        ul_key = str(username or "").strip().lower()
+        self._resolved_hls_proxy.pop(ul_key, None)
+        self._last_resolve_diag.pop(ul_key, None)
         info = await self.fetch_stripchat_model_info(
             username,
             force_proxy_probe=True,
             refresh_proxies=refresh_proxies,
         )
-        if not info.get("ok") or not info.get("isOnline") or not info.get("streamName"):
+        if not info.get("ok"):
+            self._last_resolve_diag[ul_key] = {"reason": "network_error", "httpStatus": info.get("httpStatus", 0)}
+            return []
+        if not info.get("isOnline"):
+            r_status = str(info.get("roomStatus") or "off")
+            is_live_non_pub = bool(info.get("isLive")) and r_status not in {"off", "public"}
+            self._last_resolve_diag[ul_key] = {
+                "reason": "private_show" if is_live_non_pub else "offline",
+                "roomStatus": r_status,
+                "geoBanned": bool(info.get("isGeoBanned") or info.get("geoBanned")),
+                "confirmedOffline": bool(info.get("confirmedOffline") or not info.get("isLive")),
+                "modelId": str(info.get("modelId") or ""),
+            }
+            return []
+        if not info.get("streamName"):
+            self._last_resolve_diag[ul_key] = {
+                "reason": "geoban_locked" if (info.get("isGeoBanned") or info.get("geoBanned")) else "no_stream",
+                "roomStatus": str(info.get("roomStatus") or "public"),
+                "geoBanned": bool(info.get("isGeoBanned") or info.get("geoBanned")),
+                "modelId": str(info.get("modelId") or ""),
+            }
             return []
 
         via_proxy_url = str(info.get("viaProxyUrl") or "").strip()
         ffmpeg_proxy_url = ""
         if via_proxy_url:
-            self._resolved_hls_proxy[str(username or "").strip().lower()] = {
+            self._resolved_hls_proxy[ul_key] = {
                 "viaProxyUrl": via_proxy_url,
                 "unblockedProxyId": info.get("unblockedProxyId") or "",
                 "unblockedRegion": info.get("unblockedRegion") or "",
+                "ffmpegProxyUrl": "",
+            }
+        elif info.get("directCdnByModelId"):
+            self._resolved_hls_proxy[ul_key] = {
+                "viaProxyUrl": "",
+                "unblockedProxyId": "direct_cdn_id",
+                "unblockedRegion": "Direct-CDN",
                 "ffmpegProxyUrl": "",
             }
 
@@ -875,8 +919,15 @@ class StreamResolver:
                 "actualQuality": best["qualityStr"],
             })
         if via_proxy_url:
-            entry = self._resolved_hls_proxy.setdefault(str(username or "").strip().lower(), {})
+            entry = self._resolved_hls_proxy.setdefault(ul_key, {})
             entry["ffmpegProxyUrl"] = ffmpeg_proxy_url
+        if not qualities and (info.get("isGeoBanned") or info.get("geoBanned") or info.get("directCdnByModelId")):
+            self._last_resolve_diag[ul_key] = {
+                "reason": "geoban_locked",
+                "roomStatus": str(info.get("roomStatus") or "public"),
+                "geoBanned": True,
+                "modelId": str(info.get("modelId") or ""),
+            }
         return qualities
 
     async def fetch_chaturbate_info(self, username: str) -> dict[str, Any]:
@@ -1010,7 +1061,8 @@ class StreamResolver:
             "avatarUrl": info.get("avatarUrl") or None,
             "coverUrl": info.get("coverUrl") or None,
             "geoBanned": bool(info.get("geoBanned") or info.get("isGeoBanned")),
-            "unblockedRegion": str(info.get("unblockedRegion") or ""),
+            "confirmedOffline": bool(info.get("confirmedOffline")),
+            "unblockedRegion": str(info.get("unblockedRegion") or ("Direct-CDN" if info.get("directCdnByModelId") else "")),
             "unblockedProxyId": str(info.get("unblockedProxyId") or ""),
             "unblockedProxyUrl": str(info.get("viaProxyUrl") or ""),
             "wasGeoBannedDirect": bool(info.get("wasGeoBannedDirect")),
@@ -1032,7 +1084,8 @@ class StreamResolver:
             else await self.get_stripchat_qualities(username, refresh_proxies=refresh_proxies)
         )
         if not qualities:
-            return {"online": False}
+            diag = self._last_resolve_diag.get(str(username or "").strip().lower(), {})
+            return {"online": False, **diag}
         chosen = find_matching_quality(qualities, quality_label, "") or qualities[0]
         proxy_meta = self._resolved_hls_proxy.get(str(username or "").strip().lower(), {})
         return {

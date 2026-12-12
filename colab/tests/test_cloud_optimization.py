@@ -633,6 +633,66 @@ async def test_geoban_without_working_proxy_falls_back_to_models_api() -> None:
 
 
 @pytest.mark.asyncio
+async def test_geoban_confirmed_offline_skips_proxy_scan_and_live_falls_back_to_direct_cdn_by_model_id() -> None:
+    from src.resolver import StreamResolver
+
+    resolver = StreamResolver()
+    resolver.proxy_pool.auto_public_enabled = False
+    resolver.proxy_pool.sync_from_config({
+        "settings": {
+            "autoPublicProxyEnabled": False,
+            "geoProxyPool": [{"id": "p_dead", "url": "http://10.9.9.9:8080", "region": "DE", "enabled": True}],
+        }
+    })
+    geo_html = (
+        '<script>window.__PRELOADED_STATE__ = '
+        '{"viewCamBase":{"model":null,"error":{"type":"geoBanned","model":{"id":275415382,"username":"Embes-Damdang"}}},'
+        '"viewCam":{"isCamAvailable":false,"model":null}};</script>'
+    )
+
+    is_model_live = False
+    proxy_attempts = 0
+
+    async def fake_direct(url: str, headers=None, *, prefer_curl=False):
+        if "/api/front/models/275415382" in url:
+            if not is_model_live:
+                return 200, '{"id":275415382,"username":"Embes-Damdang","status":"off","isLive":false,"isOnline":false}', url
+            return 200, '{"id":275415382,"username":"Embes-Damdang","status":"public","isLive":true,"isOnline":true}', url
+        if "master/275415382" in url and is_model_live:
+            return (
+                200,
+                '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=6800000,RESOLUTION=1920x1080,NAME="source"\n'
+                "https://media-hls.doppiocdn.org/b-hls-29/275415382/275415382.m3u8\n",
+                url,
+            )
+        return 200, geo_html, url
+
+    async def fake_proxy(url: str, proxy_url: str, headers=None, *, prefer_curl=False, timeout_sec=8.0):
+        nonlocal proxy_attempts
+        proxy_attempts += 1
+        return 502, "", url
+
+    resolver._http_get_with_url = fake_direct  # type: ignore[method-assign]
+    resolver._http_get_via_proxy = fake_proxy  # type: ignore[method-assign]
+    try:
+        # 1. Truly OFFLINE geoBanned model -> skips proxy scan completely (0 proxy calls!) & reports reason="offline"
+        res_off = await resolver.resolve_stream_url("Embes-Damdang", "stripchat", "best")
+        assert res_off["online"] is False
+        assert res_off["reason"] == "offline"
+        assert res_off["confirmedOffline"] is True
+        assert proxy_attempts == 0
+
+        # 2. LIVE geoBanned model when all proxies fail -> still resolves 1080p stream directly from doppiocdn via modelId!
+        is_model_live = True
+        res_live = await resolver.resolve_stream_url("Embes-Damdang", "stripchat", "best")
+        assert res_live["online"] is True
+        assert "275415382.m3u8" in res_live["qualityUrl"]
+        assert res_live["unblockedRegion"] == "Direct-CDN"
+    finally:
+        await resolver.close()
+
+
+@pytest.mark.asyncio
 async def test_preview_manager_attaches_to_active_recording_and_produces_hls(tmp_path: Path) -> None:
     import shutil
     import subprocess
