@@ -178,6 +178,11 @@ class StreamResolver:
             return {"proxy": proxy_url}
         return {"proxies": proxy_url}
 
+    def clear_geo_cooldown(self, username: str) -> None:
+        ul = str(username or "").strip().lower()
+        if ul:
+            self._geo_retry_until.pop(ul, None)
+
     async def _http_get_via_proxy(
         self,
         url: str,
@@ -185,21 +190,18 @@ class StreamResolver:
         headers: dict[str, str] | None = None,
         *,
         prefer_curl: bool = False,
-        timeout_sec: float = 8.0,
+        timeout_sec: float = 5.0,
     ) -> tuple[int, str, str]:
         req_headers = {"User-Agent": CHROME_UA, **(headers or {})}
         clean_proxy = str(proxy_url or "").strip()
         if not clean_proxy:
             return await self._http_get_with_url(url, headers, prefer_curl=prefer_curl)
         if prefer_curl and _CurlAsyncSession is not None:
-            try:
-                async with _CurlAsyncSession(impersonate="chrome", timeout=timeout_sec) as sess:
-                    r = await sess.get(url, headers=req_headers, proxy=clean_proxy, allow_redirects=True)
-                    return int(r.status_code), str(r.text or ""), str(getattr(r, "url", "") or url)
-            except Exception:
-                pass
+            async with _CurlAsyncSession(impersonate="chrome", timeout=timeout_sec) as sess:
+                r = await sess.get(url, headers=req_headers, proxy=clean_proxy, allow_redirects=True)
+                return int(r.status_code), str(r.text or ""), str(getattr(r, "url", "") or url)
         async with httpx.AsyncClient(
-            timeout=httpx.Timeout(connect=min(6.0, timeout_sec), read=timeout_sec, write=6.0, pool=6.0),
+            timeout=httpx.Timeout(connect=min(4.0, timeout_sec), read=timeout_sec, write=4.0, pool=4.0),
             follow_redirects=True,
             headers={"User-Agent": CHROME_UA},
             **self._httpx_proxy_kwarg(clean_proxy),
@@ -442,25 +444,23 @@ class StreamResolver:
             "Accept-Language": "en-US,en;q=0.9",
         }
         saw_valid_geobanned_html = False
-        for domain in ("https://stripchat.com", "https://vi.stripchat.global"):
-            try:
-                st, html, fin = await self._http_get_via_proxy(
-                    f"{domain}/{encoded_user}",
-                    proxy_entry.url,
-                    hdrs,
-                    prefer_curl=True,
-                    timeout_sec=7.5,
-                )
-                if 200 <= st < 300 and html and ("__PRELOADED_STATE__" in html or "viewCamBase" in html):
-                    parsed = self._parse_stripchat_html(html, fin, clean_req_user, st)
-                    if not parsed.get("isGeoBanned") and (parsed.get("modelId") or parsed.get("streamName")):
-                        return proxy_entry, parsed
-                    # Proxy worked cleanly at HTTP/Cloudflare level, only this proxy's country is also geoBanned for this model
-                    if parsed.get("isGeoBanned"):
-                        saw_valid_geobanned_html = True
-                        break
-            except Exception:
-                continue
+        try:
+            st, html, fin = await self._http_get_via_proxy(
+                f"https://stripchat.com/{encoded_user}",
+                proxy_entry.url,
+                hdrs,
+                prefer_curl=True,
+                timeout_sec=4.5,
+            )
+            if 200 <= st < 300 and html and ("__PRELOADED_STATE__" in html or "viewCamBase" in html):
+                parsed = self._parse_stripchat_html(html, fin, clean_req_user, st)
+                if not parsed.get("isGeoBanned") and (parsed.get("modelId") or parsed.get("streamName")):
+                    return proxy_entry, parsed
+                # Proxy worked cleanly at HTTP/Cloudflare level, only this proxy's country is also geoBanned for this model
+                if parsed.get("isGeoBanned"):
+                    saw_valid_geobanned_html = True
+        except Exception:
+            pass
         if not saw_valid_geobanned_html:
             self.proxy_pool.mark_bad(proxy_entry.url)
         return None
@@ -471,6 +471,7 @@ class StreamResolver:
         encoded_user: str,
         *,
         force_probe: bool = False,
+        refresh_proxies: bool = False,
     ) -> dict[str, Any] | None:
         ul = clean_req_user.lower()
         now_m = time.monotonic()
@@ -481,9 +482,17 @@ class StreamResolver:
             clean_req_user,
             self._http_get,
             include_public=self.proxy_pool.auto_public_enabled,
+            force_refresh=refresh_proxies,
         )
+        if not candidates and self.proxy_pool.auto_public_enabled:
+            candidates = await self.proxy_pool.get_candidates(
+                clean_req_user,
+                self._http_get,
+                include_public=True,
+                force_refresh=True,
+            )
         if not candidates:
-            self._geo_retry_until[ul] = now_m + 120.0
+            self._geo_retry_until[ul] = now_m + 60.0
             return None
 
         # Test sticky/custom candidates sequentially first so a saved sticky region succeeds in 1 request
@@ -511,9 +520,9 @@ class StreamResolver:
                     "wasGeoBannedDirect": True,
                 }
 
-        # Probe public proxies in small concurrent batches (6 at a time, up to 18)
-        batch_size = 6
-        for i in range(0, min(len(public_cands), 18), batch_size):
+        # Probe diverse-country public proxies in concurrent batches of 10 (up to 40)
+        batch_size = 10
+        for i in range(0, min(len(public_cands), 40), batch_size):
             batch = public_cands[i : i + batch_size]
             results = await asyncio.gather(
                 *(self._probe_single_proxy_stripchat(c, encoded_user, clean_req_user) for c in batch),
@@ -539,7 +548,7 @@ class StreamResolver:
                         "wasGeoBannedDirect": True,
                     }
 
-        self._geo_retry_until[ul] = time.monotonic() + 180.0
+        self._geo_retry_until[ul] = time.monotonic() + 90.0
         return None
 
     async def fetch_stripchat_model_info(
@@ -549,6 +558,7 @@ class StreamResolver:
         known_model_id: str = "",
         _allow_id_fallback: bool = True,
         force_proxy_probe: bool = False,
+        refresh_proxies: bool = False,
     ) -> dict[str, Any]:
         clean_req_user = str(username).strip()
         clean_known_id = str(known_model_id or "").strip()
@@ -614,6 +624,7 @@ class StreamResolver:
                             clean_req_user,
                             encoded,
                             force_probe=force_proxy_probe,
+                            refresh_proxies=refresh_proxies,
                         )
                         if unlocked:
                             return unlocked
@@ -656,9 +667,18 @@ class StreamResolver:
                 pass
         return st, txt, False
 
-    async def get_stripchat_qualities(self, username: str) -> list[dict[str, Any]]:
+    async def get_stripchat_qualities(
+        self,
+        username: str,
+        *,
+        refresh_proxies: bool = False,
+    ) -> list[dict[str, Any]]:
         self._resolved_hls_proxy.pop(str(username or "").strip().lower(), None)
-        info = await self.fetch_stripchat_model_info(username, force_proxy_probe=True)
+        info = await self.fetch_stripchat_model_info(
+            username,
+            force_proxy_probe=True,
+            refresh_proxies=refresh_proxies,
+        )
         if not info.get("ok") or not info.get("isOnline") or not info.get("streamName"):
             return []
 
@@ -950,12 +970,23 @@ class StreamResolver:
         except Exception:
             return []
 
-    async def fetch_presence(self, username: str, platform: str, *, known_model_id: str = "") -> dict[str, Any]:
+    async def fetch_presence(
+        self,
+        username: str,
+        platform: str,
+        *,
+        known_model_id: str = "",
+        force_proxy_probe: bool = False,
+    ) -> dict[str, Any]:
         plat = str(platform or "stripchat").strip().lower()
         if plat == "chaturbate":
             info = await self.fetch_chaturbate_info(username)
         else:
-            info = await self.fetch_stripchat_model_info(username, known_model_id=known_model_id)
+            info = await self.fetch_stripchat_model_info(
+                username,
+                known_model_id=known_model_id,
+                force_proxy_probe=force_proxy_probe,
+            )
         if not info.get("ok"):
             return {"ok": False, "rateLimited": bool(info.get("rateLimited"))}
         canonical_u = str(info.get("canonicalUsername") or username).strip() or username
@@ -986,12 +1017,19 @@ class StreamResolver:
             "checkedAt": int(time.time() * 1000),
         }
 
-    async def resolve_stream_url(self, username: str, platform: str, quality_label: str = "Auto") -> dict[str, Any]:
+    async def resolve_stream_url(
+        self,
+        username: str,
+        platform: str,
+        quality_label: str = "Auto",
+        *,
+        refresh_proxies: bool = False,
+    ) -> dict[str, Any]:
         plat = str(platform or "stripchat").strip().lower()
         qualities = (
             await self.get_chaturbate_qualities(username)
             if plat == "chaturbate"
-            else await self.get_stripchat_qualities(username)
+            else await self.get_stripchat_qualities(username, refresh_proxies=refresh_proxies)
         )
         if not qualities:
             return {"online": False}

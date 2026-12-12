@@ -10,9 +10,9 @@ from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 from urllib.parse import unquote, urlparse
 
-PUBLIC_PROXY_CACHE_TTL = 600.0
-BAD_PROXY_COOLDOWN_SEC = 300.0
-MAX_PUBLIC_PROXY_CANDIDATES = 24
+PUBLIC_PROXY_CACHE_TTL = 420.0
+BAD_PROXY_COOLDOWN_SEC = 180.0
+MAX_PUBLIC_PROXY_CANDIDATES = 60
 
 
 def normalize_proxy_url(raw_url: str, *, protocol_hint: str = "") -> str:
@@ -244,13 +244,14 @@ class GeoProxyPool:
                     )
                 )
 
-            # 1. ProxyScrape (concurrent per target country so region labels stay accurate & fast!)
-            country_batches = ["US", "DE", "NL", "CA", "JP", "GB", "SG"]
+            # 1. ProxyScrape (diverse non-US countries first; Colab VMs run in US)
+            country_batches = ["JP", "DE", "GB", "NL", "CA", "SG", "FR", "AU", "KR", "TW", "BR", "PL", "US"]
+            by_country: dict[str, list[ProxyEntry]] = {cc: [] for cc in country_batches}
 
             async def _fetch_country(cc: str) -> tuple[str, int, str]:
                 api_url = (
                     "https://api.proxyscrape.com/v2/?request=displayproxies"
-                    f"&protocol=http&timeout=3500&country={cc}&ssl=yes&anonymity=elite,anonymous"
+                    f"&protocol=http&timeout=4000&country={cc}&ssl=yes&anonymity=elite,anonymous"
                 )
                 st, body = await fetch_text_fn(api_url)
                 return cc, st, body
@@ -264,22 +265,45 @@ class GeoProxyPool:
                     continue
                 cc, st, body = res
                 if 200 <= st < 300 and body:
-                    count_for_cc = 0
+                    bucket = by_country.setdefault(cc, [])
                     for ln in body.splitlines():
                         hp = ln.strip()
                         if re.match(r"^\d{1,3}(?:\.\d{1,3}){3}:\d{2,5}$", hp):
-                            _add(f"http://{hp}", cc)
-                            count_for_cc += 1
-                            if count_for_cc >= 4:
-                                break
+                            clean = normalize_proxy_url(f"http://{hp}")
+                            if clean and clean not in seen_urls and not self.is_bad(clean):
+                                seen_urls.add(clean)
+                                bucket.append(
+                                    ProxyEntry(
+                                        id=f"auto_{cc.lower()}_{len(bucket) + 1}",
+                                        url=clean,
+                                        region=cc,
+                                        label=f"Auto-{cc}",
+                                        source="public",
+                                        enabled=True,
+                                    )
+                                )
+                                if len(bucket) >= 5:
+                                    break
 
-            # 2. Geonode JSON fallback (includes country & protocols http/socks5)
-            if len(collected) < 12:
+            # Round-robin interleave across countries so batch 1 immediately probes distinct regions
+            max_depth = max((len(v) for v in by_country.values()), default=0)
+            for depth in range(max_depth):
+                for cc in country_batches:
+                    bucket = by_country.get(cc) or []
+                    if depth < len(bucket):
+                        collected.append(bucket[depth])
+                        if len(collected) >= MAX_PUBLIC_PROXY_CANDIDATES:
+                            break
+                if len(collected) >= MAX_PUBLIC_PROXY_CANDIDATES:
+                    break
+
+            # 2. Geonode JSON fallback (diverse http & socks5 across multiple regions)
+            if len(collected) < 24:
                 try:
                     geo_url = (
                         "https://proxylist.geonode.com/api/proxy-list"
-                        "?limit=30&page=1&sort_by=lastChecked&sort_type=desc"
-                        "&protocols=http%2Csocks5&country=US,DE,NL,CA,JP,GB"
+                        "?limit=50&page=1&sort_by=lastChecked&sort_type=desc"
+                        "&protocols=http%2Csocks5&country=JP,DE,GB,NL,CA,SG,FR,AU,BR,PL,US"
                     )
                     st, body = await fetch_text_fn(geo_url)
                     if 200 <= st < 300 and body:
@@ -297,6 +321,24 @@ class GeoProxyPool:
                 except Exception:
                     pass
 
+            # 3. ProxyScrape SOCKS5 multi-country fallback if still scarce
+            if len(collected) < 20:
+                try:
+                    s5_url = (
+                        "https://api.proxyscrape.com/v2/?request=displayproxies"
+                        "&protocol=socks5&timeout=4000&country=JP,DE,GB,NL,CA,SG,FR,AU"
+                    )
+                    st, body = await fetch_text_fn(s5_url)
+                    if 200 <= st < 300 and body:
+                        for ln in body.splitlines():
+                            hp = ln.strip()
+                            if re.match(r"^\d{1,3}(?:\.\d{1,3}){3}:\d{2,5}$", hp):
+                                _add(f"socks5://{hp}", "GL")
+                            if len(collected) >= MAX_PUBLIC_PROXY_CANDIDATES:
+                                break
+                except Exception:
+                    pass
+
             if collected:
                 self.public_proxies = collected[:MAX_PUBLIC_PROXY_CANDIDATES]
                 self._last_public_fetch_at = time.monotonic()
@@ -308,6 +350,7 @@ class GeoProxyPool:
         fetch_text_fn: Callable[[str], Awaitable[tuple[int, str]]] | None = None,
         *,
         include_public: bool = True,
+        force_refresh: bool = False,
     ) -> list[ProxyEntry]:
         out: list[ProxyEntry] = []
         seen: set[str] = set()
@@ -334,7 +377,7 @@ class GeoProxyPool:
             out.append(entry)
 
         if include_public and self.auto_public_enabled and fetch_text_fn is not None:
-            pubs = await self.refresh_public_proxies(fetch_text_fn)
+            pubs = await self.refresh_public_proxies(fetch_text_fn, force=force_refresh)
             for entry in pubs:
                 if entry.url in seen or self.is_bad(entry.url):
                     continue

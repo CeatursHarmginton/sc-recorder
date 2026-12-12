@@ -108,6 +108,7 @@ class PreviewSessionState:
     created_at: float = field(default_factory=time.time)
     last_accessed_at: float = field(default_factory=time.monotonic)
     status: str = "starting"  # starting | live | error | stopped
+    stage: str = "starting"  # starting | resolving_region | attaching_recording | buffering_segment | live | error | stopped
     error: str = ""
     playlist_ready: bool = False
     resolved_stream: dict[str, Any] = field(default_factory=dict)
@@ -118,6 +119,19 @@ class PreviewSessionState:
 
     def touch(self) -> None:
         self.last_accessed_at = time.monotonic()
+
+    def is_playlist_ready(self) -> bool:
+        if not self.work_dir:
+            return False
+        pl = self.work_dir / "index.m3u8"
+        if pl.is_file():
+            try:
+                if b"#EXTINF:" in pl.read_bytes():
+                    self.playlist_ready = True
+                    return True
+            except OSError:
+                pass
+        return False
 
     def to_public_dict(self) -> dict[str, Any]:
         return {
@@ -131,6 +145,8 @@ class PreviewSessionState:
             "attachedJobId": self.attached_job_id,
             "attachedSessionId": self.attached_session_id,
             "status": self.status,
+            "stage": self.stage,
+            "playlistReady": self.is_playlist_ready(),
             "error": self.error,
             "createdAt": int(self.created_at * 1000),
         }
@@ -281,8 +297,10 @@ class ColabPreviewManager:
 
         active_rec = self._find_active_recording(clean_u, plat) if prefer_attach else None
         if force_new and not active_rec:
-            # User clicked "Switch Region / Reload" -> cool down current sticky proxy to try a fresh proxy/region
+            # User clicked "Switch Region / Reload" -> cool down current sticky proxy & force fresh region harvest
             self.resolver.proxy_pool.rotate_away_from_sticky(clean_u)
+            if hasattr(self.resolver, "clear_geo_cooldown"):
+                self.resolver.clear_geo_cooldown(clean_u)
 
         preview_id = f"prv_{uuid.uuid4().hex[:10]}"
         work_dir = self.root_dir / preview_id
@@ -295,6 +313,7 @@ class ColabPreviewManager:
                 username=rec_job.username or clean_u,
                 platform=plat,
                 source_mode="attach_recording",
+                stage="attaching_recording",
                 quality_label=rec_job.quality_label or "Recording",
                 unblocked_region=str(rec_job.options.get("unblockedRegion") or ""),
                 proxy_masked=mask_proxy_url(str(rec_job.options.get("proxyUrl") or "")),
@@ -311,12 +330,22 @@ class ColabPreviewManager:
             username=clean_u,
             platform=plat,
             source_mode="live_proxy",
+            stage="resolving_region",
             quality_label=preferred_quality or "Auto",
             work_dir=work_dir,
         )
         self.previews[preview_id] = ps
-        ps.task = asyncio.create_task(self._run_live_proxy(ps, preferred_quality or "best"))
+        ps.task = asyncio.create_task(
+            self._run_live_proxy(ps, preferred_quality or "best", refresh_proxies=bool(force_new))
+        )
         return ps
+
+    def get_preview_status(self, preview_id: str) -> dict[str, Any] | None:
+        ps = self.previews.get(str(preview_id or "").strip())
+        if not ps:
+            return None
+        ps.touch()
+        return ps.to_public_dict()
 
     async def stop_preview(self, preview_id: str) -> bool:
         ps = self.previews.pop(preview_id, None)
@@ -507,19 +536,35 @@ class ColabPreviewManager:
             ps.status = "error"
             ps.error = str(exc)
 
-    async def _run_live_proxy(self, ps: PreviewSessionState, preferred_quality: str = "best") -> None:
+    async def _run_live_proxy(
+        self,
+        ps: PreviewSessionState,
+        preferred_quality: str = "best",
+        *,
+        refresh_proxies: bool = False,
+    ) -> None:
         playlist_path = ps.work_dir / "index.m3u8"
         seg_pattern = (ps.work_dir / "seg_%05d.ts").as_posix()
         stderr_task: asyncio.Task | None = None
         switched_to_attach: tuple[Any, Any] | None = None
         try:
-            resolved = await self.resolver.resolve_stream_url(ps.username, ps.platform, preferred_quality)
+            ps.stage = "resolving_region"
+            resolved = await self.resolver.resolve_stream_url(
+                ps.username,
+                ps.platform,
+                preferred_quality,
+                refresh_proxies=refresh_proxies,
+            )
             if not resolved.get("online") or not resolved.get("qualityUrl"):
-                if playlist_path.is_file() and ps.playlist_ready:
+                if playlist_path.is_file() and ps.is_playlist_ready():
                     # Stream just went offline after grace_period playback; keep existing buffered tail playable briefly
                     return
                 ps.status = "error"
-                ps.error = "Streamer đang offline hoặc bị Geo-Ban chưa mở khóa được."
+                ps.stage = "error"
+                ps.error = (
+                    "Streamer đang offline hoặc chưa tìm được proxy mở khóa vùng Geo-Ban. "
+                    "Thử bấm 'Đổi vùng / Tải lại' hoặc thêm HTTP/SOCKS5 proxy trong Cài đặt."
+                )
                 return
 
             ps.resolved_stream = resolved
@@ -540,94 +585,122 @@ class ColabPreviewManager:
                         "verifiedAt": int(time.time() * 1000),
                     })
 
-            ffmpeg_http_proxy = ""
-            if raw_proxy:
-                if raw_proxy.lower().startswith("socks5"):
-                    ps.socks_bridge = LocalHttpToSocksBridge(raw_proxy)
-                    ffmpeg_http_proxy = await ps.socks_bridge.start()
-                elif raw_proxy.lower().startswith(("http://", "https://")):
-                    ffmpeg_http_proxy = raw_proxy
-
             headers = dict(resolved.get("headers") or {})
             ua = headers.get("User-Agent") or CHROME_UA
             hdr_lines = "".join(f"{k}: {v}\r\n" for k, v in headers.items() if k.lower() != "user-agent")
-            append_mode = playlist_path.is_file()
 
-            cmd = [
-                "ffmpeg",
-                "-y",
-                "-loglevel", "warning",
-                "-nostdin",
-                "-user_agent", ua,
-                *(["-headers", hdr_lines] if hdr_lines else []),
-                *(["-http_proxy", ffmpeg_http_proxy] if ffmpeg_http_proxy else []),
-                "-reconnect", "1",
-                "-reconnect_on_network_error", "1",
-                "-reconnect_on_http_error", "5xx",
-                "-reconnect_streamed", "1",
-                "-reconnect_delay_max", "4",
-                "-rw_timeout", "15000000",
-                "-fflags", "+genpts+discardcorrupt",
-                "-i", str(resolved["qualityUrl"]),
-                *self._hls_output_args(ps.work_dir, playlist_path, seg_pattern, append_list=append_mode),
-            ]
-            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-            stderr_ring: deque[str] = deque(maxlen=15)
-            stderr_task = _start_stderr_drain(proc, stderr_ring)
-            ps.active_proc = proc
-            ps.status = "live"
-            ps.playlist_ready = True
+            proxy_candidates = [raw_proxy]
+            if not raw_proxy and unblocked_proxy_url:
+                proxy_candidates.append(unblocked_proxy_url)
 
-            while not ps.stop_requested and proc.poll() is None:
-                # If a recording job starts for this streamer while watching live_proxy, switch seamlessly to attach_recording!
-                active_rec = self._find_active_recording(ps.username, ps.platform, allow_grace=False)
-                if active_rec:
-                    r_job, r_sess = active_rec
-                    r_raw = Path(r_sess.local_dir) / "raw"
-                    if r_raw.is_dir() and any(f.stat().st_size > 1024 for f in r_raw.glob("*.mkv") if f.is_file()):
-                        switched_to_attach = (r_job, r_sess)
-                        with contextlib.suppress(Exception):
-                            proc.terminate()
-                        break
-                await asyncio.sleep(0.5)
-
-            if switched_to_attach is not None:
-                with contextlib.suppress(Exception):
-                    await asyncio.to_thread(proc.wait, timeout=3.0)
-                ps.active_proc = None
+            for attempt_idx, attempt_proxy in enumerate(proxy_candidates):
+                if ps.stop_requested:
+                    return
                 if ps.socks_bridge is not None:
                     with contextlib.suppress(Exception):
                         await ps.socks_bridge.close()
                     ps.socks_bridge = None
+
+                ffmpeg_http_proxy = ""
+                if attempt_proxy:
+                    if attempt_proxy.lower().startswith("socks5"):
+                        ps.socks_bridge = LocalHttpToSocksBridge(attempt_proxy)
+                        ffmpeg_http_proxy = await ps.socks_bridge.start()
+                    elif attempt_proxy.lower().startswith(("http://", "https://")):
+                        ffmpeg_http_proxy = attempt_proxy
+
+                append_mode = playlist_path.is_file()
+                ps.stage = "buffering_segment"
+                cmd = [
+                    "ffmpeg",
+                    "-y",
+                    "-loglevel", "warning",
+                    "-nostdin",
+                    "-user_agent", ua,
+                    *(["-headers", hdr_lines] if hdr_lines else []),
+                    *(["-http_proxy", ffmpeg_http_proxy] if ffmpeg_http_proxy else []),
+                    "-reconnect", "1",
+                    "-reconnect_on_network_error", "1",
+                    "-reconnect_on_http_error", "5xx",
+                    "-reconnect_streamed", "1",
+                    "-reconnect_delay_max", "4",
+                    "-rw_timeout", "15000000",
+                    "-fflags", "+genpts+discardcorrupt",
+                    "-i", str(resolved["qualityUrl"]),
+                    *self._hls_output_args(ps.work_dir, playlist_path, seg_pattern, append_list=append_mode),
+                ]
+                proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+                stderr_ring: deque[str] = deque(maxlen=15)
+                stderr_task = _start_stderr_drain(proc, stderr_ring)
+                ps.active_proc = proc
+                ps.status = "live"
+                started_at_m = time.monotonic()
+
+                while not ps.stop_requested and proc.poll() is None:
+                    if ps.stage != "live" and ps.is_playlist_ready():
+                        ps.stage = "live"
+                    # If a recording job starts for this streamer while watching live_proxy, switch seamlessly to attach_recording!
+                    active_rec = self._find_active_recording(ps.username, ps.platform, allow_grace=False)
+                    if active_rec:
+                        r_job, r_sess = active_rec
+                        r_raw = Path(r_sess.local_dir) / "raw"
+                        if r_raw.is_dir() and any(f.stat().st_size > 1024 for f in r_raw.glob("*.mkv") if f.is_file()):
+                            switched_to_attach = (r_job, r_sess)
+                            with contextlib.suppress(Exception):
+                                proc.terminate()
+                            break
+                    await asyncio.sleep(0.35)
+
+                if switched_to_attach is not None:
+                    with contextlib.suppress(Exception):
+                        await asyncio.to_thread(proc.wait, timeout=3.0)
+                    ps.active_proc = None
+                    if ps.socks_bridge is not None:
+                        with contextlib.suppress(Exception):
+                            await ps.socks_bridge.close()
+                        ps.socks_bridge = None
+                    if stderr_task is not None:
+                        with contextlib.suppress(Exception):
+                            await asyncio.wait_for(stderr_task, timeout=1.0)
+                    if not ps.stop_requested:
+                        r_job, r_sess = switched_to_attach
+                        ps.source_mode = "attach_recording"
+                        ps.stage = "attaching_recording"
+                        ps.attached_job_id = r_job.job_id
+                        ps.attached_session_id = r_sess.session_id
+                        await self._run_attach_recording(ps, r_job, r_sess)
+                    return
+
                 if stderr_task is not None:
                     with contextlib.suppress(Exception):
-                        await asyncio.wait_for(stderr_task, timeout=1.0)
-                if not ps.stop_requested:
-                    r_job, r_sess = switched_to_attach
-                    ps.source_mode = "attach_recording"
-                    ps.attached_job_id = r_job.job_id
-                    ps.attached_session_id = r_sess.session_id
-                    await self._run_attach_recording(ps, r_job, r_sess)
-                return
+                        await asyncio.wait_for(stderr_task, timeout=1.5)
 
-            if stderr_task is not None:
-                with contextlib.suppress(Exception):
-                    await asyncio.wait_for(stderr_task, timeout=1.5)
-
-            if not ps.stop_requested and proc.returncode not in (0, None):
-                err_tail = " | ".join(list(stderr_ring)[-2:])[-240:] if stderr_ring else ""
-                ps.status = "error"
-                ps.error = err_tail or f"Preview FFmpeg exited ({proc.returncode})"
+                if not ps.stop_requested and proc.returncode not in (0, None):
+                    if (
+                        attempt_idx + 1 < len(proxy_candidates)
+                        and not ps.is_playlist_ready()
+                        and (time.monotonic() - started_at_m) < 15.0
+                    ):
+                        # Direct CDN HLS segments likely blocked -> retry FFmpeg via unblocked_proxy_url
+                        ps.proxy_masked = mask_proxy_url(proxy_candidates[attempt_idx + 1])
+                        continue
+                    err_tail = " | ".join(list(stderr_ring)[-2:])[-240:] if stderr_ring else ""
+                    ps.status = "error"
+                    ps.stage = "error"
+                    ps.error = err_tail or f"Preview FFmpeg exited ({proc.returncode})"
+                    return
+                break
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             ps.status = "error"
+            ps.stage = "error"
             ps.error = str(exc)
         finally:
             if stderr_task is not None and not stderr_task.done():
                 stderr_task.cancel()
 
-    async def fetch_asset(self, preview_id: str, asset_name: str, *, wait_sec: float = 8.0) -> tuple[bytes, str]:
+    async def fetch_asset(self, preview_id: str, asset_name: str, *, wait_sec: float = 12.0) -> tuple[bytes, str]:
         ps = self.previews.get(preview_id)
         if not ps:
             raise FileNotFoundError("Preview session not found")

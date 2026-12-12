@@ -117,6 +117,13 @@ class CloudPresenceWatcher:
     def update_config(self, incoming: dict[str, Any]) -> None:
         if not isinstance(incoming, dict):
             return
+        prev_draining = self.draining
+        prev_assigned = set(self.assigned_streamers) if self.assigned_streamers is not None else None
+        prev_global_rec = set(self.globally_recording_streamers)
+        prev_settings = dict(self.config.get("settings") or {})
+        prev_auto_en = bool(prev_settings.get("autoDownloadEnabled"))
+        prev_auto_set = {str(x).strip().lower() for x in (prev_settings.get("autoDownloadStreamers") or []) if str(x).strip()}
+
         if "assignedStreamers" in incoming:
             raw_assigned = incoming.get("assignedStreamers")
             if isinstance(raw_assigned, list):
@@ -146,6 +153,29 @@ class CloudPresenceWatcher:
                     if active_job.status in {"queued", "recording", "waiting_target_account"} and not active_job.job_id.startswith(("merge_", "conv_")):
                         active_job.options["mergeMode"] = new_merge_mode
             self._save_local()
+
+        # Reset check & auto-record cooldowns immediately for streamers that just became eligible to auto-record
+        cur_settings = self.config.get("settings") or {}
+        cur_auto_en = bool(cur_settings.get("autoDownloadEnabled"))
+        cur_auto_set = {str(x).strip().lower() for x in (cur_settings.get("autoDownloadStreamers") or []) if str(x).strip()}
+        unlocked_all = (prev_draining and not self.draining) or (not prev_auto_en and cur_auto_en)
+        unlocked_users = (cur_auto_set - prev_auto_set) | (prev_global_rec - self.globally_recording_streamers)
+        if prev_assigned is not None:
+            if self.assigned_streamers is None:
+                unlocked_all = True
+            else:
+                unlocked_users |= (self.assigned_streamers - prev_assigned)
+
+        if unlocked_all:
+            self._last_checked_at.clear()
+            self._last_auto_attempt_at.clear()
+        elif unlocked_users:
+            for k in list(self._last_checked_at.keys()):
+                if k.strip().lower() in unlocked_users:
+                    self._last_checked_at.pop(k, None)
+            for ul in unlocked_users:
+                self._last_auto_attempt_at.pop(ul, None)
+
         self._wake_event.set()
 
     def set_draining(self, draining: bool = True) -> None:
@@ -534,6 +564,32 @@ class CloudPresenceWatcher:
         chosen_label = str(resolved.get("qualityLabel") or "Source")
         self._save_last_quality(uname, chosen_label)
 
+        unblocked_proxy_url = str(resolved.get("unblockedProxyUrl") or "").strip()
+        unblocked_region = str(resolved.get("unblockedRegion") or "").strip()
+        unblocked_proxy_id = str(resolved.get("unblockedProxyId") or "").strip()
+        if unblocked_proxy_url and unblocked_region:
+            meta_map = self.config.setdefault("meta", {})
+            cur_m = dict(meta_map.get(uname) if isinstance(meta_map.get(uname), dict) else {})
+            if cur_m.get("unblockedProxyUrl") != unblocked_proxy_url or cur_m.get("unblockedRegion") != unblocked_region:
+                cur_m["unblockedProxyUrl"] = unblocked_proxy_url
+                cur_m["unblockedProxyId"] = unblocked_proxy_id
+                cur_m["unblockedRegion"] = unblocked_region
+                cur_m["unblockedProxyVerifiedAt"] = int(time.time() * 1000)
+                meta_map[uname] = cur_m
+                self._save_local()
+                if self.emit_cb:
+                    try:
+                        await self.emit_cb("streamer_unblocked_region", {
+                            "platform": plat,
+                            "username": uname,
+                            "unblockedProxyId": unblocked_proxy_id,
+                            "unblockedProxyUrl": unblocked_proxy_url,
+                            "unblockedRegion": unblocked_region,
+                            "verifiedAt": cur_m["unblockedProxyVerifiedAt"],
+                        })
+                    except Exception:
+                        pass
+
         job = self.manager.start_record({
             "username": uname,
             "platform": plat,
@@ -596,6 +652,8 @@ class CloudPresenceWatcher:
             interval = HOT_CHECK_INTERVAL if self._is_hot(s, auto_set) else COLD_CHECK_INTERVAL
             last_t = self._last_checked_at.get(uname, 0.0)
             if target_set or force_all or (now - last_t >= interval):
+                if target_set and hasattr(self.resolver, "clear_geo_cooldown"):
+                    self.resolver.clear_geo_cooldown(uname)
                 due.append(s)
                 self._last_checked_at[uname] = now
 

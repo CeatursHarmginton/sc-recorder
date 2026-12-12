@@ -195,6 +195,9 @@ async def _relay_loop(manager: RecordJobManager, watcher: Any = None) -> None:
                             meta_map[uname] = cur_m
                             watcher._save_local()
                     await notify_cb("streamer_unblocked_region", uev)
+                    if watcher is not None and uname:
+                        watcher._last_auto_attempt_at.pop(uname.lower(), None)
+                        asyncio.create_task(watcher.tick_once(force_all=True, target_usernames={uname.lower()}))
 
                 preview_mgr.on_unblocked_cb = on_preview_unblocked
                 manager.notify_cb = notify_cb
@@ -319,7 +322,12 @@ async def _relay_loop(manager: RecordJobManager, watcher: Any = None) -> None:
                             "sessions": sessions,
                         })
                     elif typ == "sync_drive_credentials":
+                        had_accounts = bool(manager.drive_pool.accounts)
                         manager.sync_drive_pool(msg.get("drivePool") or msg)
+                        if not had_accounts and manager.drive_pool.accounts and watcher is not None:
+                            watcher._last_auto_attempt_at.clear()
+                            watcher._last_checked_at.clear()
+                            watcher._wake_event.set()
                     elif typ == "sync_drive_token":
                         aid = str(msg.get("accountId") or "")
                         tok = str(msg.get("accessToken") or "")
@@ -395,6 +403,16 @@ async def _relay_loop(manager: RecordJobManager, watcher: Any = None) -> None:
                                 })
 
                         asyncio.create_task(_handle_preview_start(msg, str(req_id or "")))
+                    elif typ == "preview_status":
+                        pid = str(msg.get("previewId") or "")
+                        st_info = preview_mgr.get_preview_status(pid)
+                        if req_id:
+                            await ws_send_json({
+                                "type": "preview_status_response",
+                                "requestId": req_id,
+                                "ok": st_info is not None,
+                                **({"preview": st_info} if st_info is not None else {"error": "Preview session not found"}),
+                            })
                     elif typ == "preview_stop":
                         pid = str(msg.get("previewId") or "")
                         ok_stop = await preview_mgr.stop_preview(pid)

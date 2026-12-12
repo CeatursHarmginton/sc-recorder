@@ -771,4 +771,98 @@ async def test_relay_loop_wires_manager_notify_cb_and_emits_progress(tmp_path: P
     assert any(f.get("type") == "progress" and f.get("job", {}).get("bytesDone") == 12345 for f in sent_frames)
 
 
+@pytest.mark.asyncio
+async def test_proxy_pool_interleaves_diverse_countries_and_preview_status(tmp_path: Path) -> None:
+    from urllib.parse import parse_qs, urlsplit
+    from src.preview import ColabPreviewManager
+    from src.proxy_pool import GeoProxyPool
+    from src.resolver import StreamResolver
+
+    pool_geo = GeoProxyPool()
+
+    async def fake_fetch(url: str) -> tuple[int, str]:
+        if "proxyscrape.com" in url and "protocol=http" in url:
+            qs = parse_qs(urlsplit(url).query)
+            cc = (qs.get("country") or ["US"])[0]
+            base = {"JP": 1, "DE": 2, "GB": 3, "NL": 4, "CA": 5, "SG": 6, "US": 99}.get(cc)
+            if base is None:
+                return 200, ""
+            return 200, f"10.{base}.0.1:8080\n10.{base}.0.2:8080\n"
+        return 200, ""
+
+    proxies = await pool_geo.refresh_public_proxies(fake_fetch, force=True)
+    # Depth-0 must interleave distinct non-US countries first instead of dumping identical-country proxies
+    assert [p.region for p in proxies[:4]] == ["JP", "DE", "GB", "NL"]
+    assert len({p.region for p in proxies[:7]}) == 7
+
+    # Also verify get_preview_status returns truthful playlistReady & stage
+    sm = SmartSessionManager(base_sessions_dir=tmp_path / "sessions")
+    mgr = RecordJobManager(session_manager=sm)
+    resolver = StreamResolver()
+    preview_mgr = ColabPreviewManager(mgr, resolver)
+    preview_mgr.root_dir = tmp_path / "previews"
+    preview_mgr.root_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        from src.preview import PreviewSessionState
+
+        wdir = preview_mgr.root_dir / "prv_st_1"
+        wdir.mkdir(parents=True, exist_ok=True)
+        ps = PreviewSessionState(
+            preview_id="prv_st_1",
+            username="Embes-Damdang",
+            platform="stripchat",
+            source_mode="live_proxy",
+            stage="buffering_segment",
+            unblocked_region="JP",
+            work_dir=wdir,
+        )
+        preview_mgr.previews["prv_st_1"] = ps
+        st1 = preview_mgr.get_preview_status("prv_st_1")
+        assert st1 is not None
+        assert st1["playlistReady"] is False
+        assert st1["stage"] == "buffering_segment"
+        assert st1["unblockedRegion"] == "JP"
+
+        (wdir / "index.m3u8").write_text("#EXTM3U\n#EXTINF:2.0,\nseg_00000.ts\n", encoding="utf-8")
+        st2 = preview_mgr.get_preview_status("prv_st_1")
+        assert st2 is not None and st2["playlistReady"] is True
+    finally:
+        await resolver.close()
+
+
+@pytest.mark.asyncio
+async def test_watcher_update_config_clears_cooldown_when_streamer_released_from_global_rec(tmp_path: Path) -> None:
+    import time
+    from src.resolver import StreamResolver
+
+    pool = DriveAccountPool()
+    pool.sync_accounts([{"id": "drv1", "email": "a@b.c", "accessToken": "tok", "expiresAt": time.time() + 3600}])
+    sess_mgr = SmartSessionManager(base_sessions_dir=tmp_path / "sessions")
+    mgr = RecordJobManager(session_manager=sess_mgr, drive_pool=pool)
+    resolver = StreamResolver()
+    watcher = CloudPresenceWatcher(mgr, resolver, config_file=tmp_path / "cloud_unblock.json")
+
+    watcher.update_config({
+        "streamers": [{"platform": "stripchat", "username": "Bellacle", "loved": True}],
+        "settings": {"autoDownloadEnabled": True, "autoDownloadStreamers": ["Bellacle"]},
+        "assignedStreamers": [],
+        "globallyRecordingStreamers": ["bellacle"],
+        "draining": False,
+    })
+    watcher._last_checked_at["Bellacle"] = time.monotonic()
+    watcher._last_auto_attempt_at["bellacle"] = time.monotonic()
+
+    # Release Bellacle from another node -> update_config must immediately clear cooldowns for Bellacle
+    watcher.update_config({
+        "assignedStreamers": None,
+        "globallyRecordingStreamers": [],
+        "draining": False,
+    })
+    assert "Bellacle" not in watcher._last_checked_at
+    assert "bellacle" not in watcher._last_auto_attempt_at
+    await resolver.close()
+
+
+
+
 
