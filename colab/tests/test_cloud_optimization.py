@@ -456,3 +456,57 @@ async def test_stripchat_resolver_recovers_expired_redirect_404_via_model_id() -
         await resolver.close()
 
 
+@pytest.mark.asyncio
+async def test_cloud_presence_watcher_targeted_refresh_checks_only_target_and_emits_unchanged_offline(tmp_path: Path) -> None:
+    pool = DriveAccountPool()
+    sess_mgr = SmartSessionManager(base_sessions_dir=tmp_path / "sessions")
+    mgr = RecordJobManager(session_manager=sess_mgr, drive_pool=pool)
+
+    watcher = CloudPresenceWatcher(mgr, config_file=tmp_path / "cloud_config_target.json")
+    watcher.update_config({
+        "streamers": [
+            {"platform": "stripchat", "username": "Model_A", "loved": False},
+            {"platform": "stripchat", "username": "Model_B", "loved": False},
+        ],
+        "settings": {"autoDownloadEnabled": False, "autoDownloadStreamers": []},
+    })
+    watcher.last_presence["Model_A"] = {"username": "Model_A", "isOnline": False, "roomStatus": "off", "checkedAt": 100}
+    watcher.last_presence["Model_B"] = {"username": "Model_B", "isOnline": False, "roomStatus": "off", "checkedAt": 100}
+
+    checked_names: list[str] = []
+
+    async def fake_fetch_presence(uname: str, plat: str, *, known_model_id: str = ""):
+        checked_names.append(uname)
+        return {
+            "ok": True,
+            "username": uname,
+            "platform": plat,
+            "isOnline": False,
+            "isLive": False,
+            "isTicketShow": False,
+            "roomStatus": "off",
+            "ticketRate": 0,
+            "privateRate": 0,
+            "maxQuality": None,
+            "viewerCount": 0,
+            "avatarUrl": None,
+            "coverUrl": None,
+            "checkedAt": 999,
+        }
+
+    watcher.resolver.fetch_presence = fake_fetch_presence  # type: ignore[method-assign]
+    emitted: list[tuple[str, dict]] = []
+
+    async def fake_emit(ev: str, data: dict) -> None:
+        emitted.append((ev, data))
+
+    watcher.emit_cb = fake_emit
+
+    diff = await watcher.tick_once(force_all=True, target_usernames={"model_b"})
+    assert checked_names == ["Model_B"]
+    assert "Model_B" in diff
+    assert "Model_A" not in diff
+    assert diff["Model_B"]["checkedAt"] == 999
+    assert any(ev == "presence_diff" and "Model_B" in d.get("changes", {}) for ev, d in emitted)
+
+

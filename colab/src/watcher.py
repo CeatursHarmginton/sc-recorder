@@ -241,10 +241,16 @@ class CloudPresenceWatcher:
             or (uname in auto_set)
         )
 
-    def _compute_diff(self, fresh_map: dict[str, dict[str, Any]], active_usernames: set[str]) -> dict[str, Any]:
+    def _compute_diff(
+        self,
+        fresh_map: dict[str, dict[str, Any]],
+        active_usernames: set[str],
+        force_emit_users: set[str] | None = None,
+    ) -> dict[str, Any]:
         now = time.monotonic()
         changes: dict[str, Any] = {}
         has_viewers = bool(self.manager.has_active_viewers)
+        force_emit_set = {str(u).strip().lower() for u in (force_emit_users or set()) if str(u).strip()}
 
         # Removed streamers
         for old_u in list(self.last_presence.keys()):
@@ -270,7 +276,8 @@ class CloudPresenceWatcher:
                 self._last_viewer_sent_at[uname] = now
                 continue
 
-            important_changed = any(prev.get(k) != item.get(k) for k in IMPORTANT_PRESENCE_KEYS)
+            force_emit = uname.lower() in force_emit_set
+            important_changed = force_emit or any(prev.get(k) != item.get(k) for k in IMPORTANT_PRESENCE_KEYS)
             if important_changed:
                 self.last_presence[uname] = item
                 changes[uname] = item
@@ -544,7 +551,12 @@ class CloudPresenceWatcher:
             sess = self.manager.session_manager.get(job.session_id)
             await self.emit_cb("snapshot", {"jobId": job.job_id, "job": job.view(sess)})
 
-    async def tick_once(self, *, force_all: bool = False) -> dict[str, Any]:
+    async def tick_once(
+        self,
+        *,
+        force_all: bool = False,
+        target_usernames: set[str] | None = None,
+    ) -> dict[str, Any]:
         if self.draining or getattr(self.manager, "draining", False):
             return {}
         all_streamers = [c for c in (self._clean_valid_streamer(s) for s in (self.config.get("streamers") or [])) if c]
@@ -567,13 +579,17 @@ class CloudPresenceWatcher:
         settings = self.config.get("settings") or {}
         auto_set = set(settings.get("autoDownloadStreamers") or [])
         now = time.monotonic()
+        target_set = {str(u).strip().lower() for u in (target_usernames or set()) if str(u).strip()}
+        force_emit_users = set(target_set)
 
         due: list[dict[str, Any]] = []
         for s in streamers:
             uname = str(s["username"])
+            if target_set and uname.strip().lower() not in target_set:
+                continue
             interval = HOT_CHECK_INTERVAL if self._is_hot(s, auto_set) else COLD_CHECK_INTERVAL
             last_t = self._last_checked_at.get(uname, 0.0)
-            if force_all or (now - last_t >= interval):
+            if target_set or force_all or (now - last_t >= interval):
                 due.append(s)
                 self._last_checked_at[uname] = now
 
@@ -660,6 +676,8 @@ class CloudPresenceWatcher:
 
             presence["username"] = uname
             fresh_map[uname] = presence
+            if target_set:
+                force_emit_users.add(uname.lower())
 
         if meta_dirty and not rename_events:
             self._save_local()
@@ -676,7 +694,7 @@ class CloudPresenceWatcher:
                 except Exception:
                     pass
 
-        changes = self._compute_diff(fresh_map, active_usernames)
+        changes = self._compute_diff(fresh_map, active_usernames, force_emit_users=force_emit_users)
         if changes and self.emit_cb:
             await self.emit_cb("presence_diff", {"changes": changes})
 

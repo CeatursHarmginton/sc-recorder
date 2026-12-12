@@ -321,7 +321,9 @@ async def _relay_loop(manager: RecordJobManager, watcher: Any = None) -> None:
                         if isinstance(sess_data, dict):
                             manager.session_manager.import_or_resume_session(sess_data)
                     elif typ == "force_presence_refresh" and watcher is not None:
-                        asyncio.create_task(watcher.tick_once(force_all=True))
+                        target_u = str(msg.get("username") or "").strip()
+                        target_set = {target_u.lower()} if target_u else None
+                        asyncio.create_task(watcher.tick_once(force_all=True, target_usernames=target_set))
                     elif typ == "delete_job":
                         target = str(msg.get("jobId") or "")
                         if target:
