@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import concurrent.futures
 import hashlib
 import json
 import mimetypes
@@ -368,22 +369,29 @@ class DriveUploader:
         self._folder_cache: dict[tuple[str, str, str], str] = {}
         self._folder_locks: dict[tuple[str, str, str], asyncio.Lock] = {}
         self._refresh_locks: dict[str, asyncio.Lock] = {}
+        self._io_executor = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="drive-io")
+        limits = httpx.Limits(max_connections=64, max_keepalive_connections=16, keepalive_expiry=20.0)
         transport: httpx.AsyncBaseTransport | None = None
         try:
-            transport = httpx.AsyncHTTPTransport(local_address="0.0.0.0", retries=2)
+            transport = httpx.AsyncHTTPTransport(local_address="0.0.0.0", retries=2, limits=limits)
         except Exception:
             transport = None
         client_kwargs: dict[str, Any] = {
             "timeout": httpx.Timeout(connect=15.0, read=45.0, write=45.0, pool=30.0),
-            "limits": httpx.Limits(max_connections=40, max_keepalive_connections=16, keepalive_expiry=20.0),
+            "limits": limits,
             "follow_redirects": True,
         }
         if transport is not None:
             client_kwargs["transport"] = transport
         self._client = httpx.AsyncClient(**client_kwargs)
 
+    async def _run_io(self, fn: Callable[..., Any], *args: Any) -> Any:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(self._io_executor, fn, *args)
+
     async def close(self) -> None:
         await self._client.aclose()
+        self._io_executor.shutdown(wait=False, cancel_futures=True)
 
     def _folder_lock(self, account_id: str, parent_id: str, name: str) -> asyncio.Lock:
         key = (account_id, parent_id, name.casefold())
@@ -430,12 +438,24 @@ class DriveUploader:
 
     async def _oauth_request(self, acc: DriveAccount, method: str, url: str, **kwargs: Any) -> httpx.Response:
         extra_headers = dict(kwargs.pop("headers", None) or {})
+        force_refresh_flag = bool(kwargs.pop("_force_refresh", False))
         is_write = method.upper() in {"POST", "PUT", "PATCH"}
         max_attempts = 3 if is_write else 4
+        last_exc: Exception | None = None
         for attempt in range(max_attempts):
-            token = await self._ensure_valid_token(acc, force=(attempt > 0 and kwargs.pop("_force_refresh", False)))
+            token = await self._ensure_valid_token(acc, force=(attempt > 0 and force_refresh_flag))
             headers = {"Authorization": f"Bearer {token}", **extra_headers}
-            resp = await self._client.request(method, url, headers=headers, **kwargs)
+            try:
+                resp = await asyncio.wait_for(
+                    self._client.request(method, url, headers=headers, **kwargs),
+                    timeout=60.0,
+                )
+            except (asyncio.TimeoutError, httpx.TransportError) as net_err:
+                last_exc = net_err
+                if attempt < max_attempts - 1:
+                    await asyncio.sleep(min(2 ** attempt, 4 if is_write else 8))
+                    continue
+                raise RuntimeError(f"Drive API network/timeout error: {net_err}") from net_err
             if resp.status_code == 401 and attempt == 0:
                 await self._ensure_valid_token(acc, force=True)
                 continue
@@ -460,7 +480,7 @@ class DriveUploader:
             if resp.status_code >= 400:
                 raise RuntimeError(f"Drive API HTTP {resp.status_code}: {resp.text[:300]}")
             return resp
-        raise RuntimeError("Drive API request failed after retries")
+        raise RuntimeError(f"Drive API request failed after retries: {last_exc}" if last_exc else "Drive API request failed after retries")
 
     def _web_headers(self, acc: DriveAccount, extra: dict[str, str] | None = None) -> dict[str, str]:
         cookie_str = "; ".join(f"{k}={v}" for k, v in (acc.cookies or {}).items() if k and v)
@@ -523,10 +543,13 @@ class DriveUploader:
     async def _web_find_or_create_folder(self, acc: DriveAccount, parent_id: str, name: str) -> str:
         key = self._web_key(acc)
         q = f"'{_q_escape(parent_id)}' in parents and title='{_q_escape(name)}' and mimeType='{FOLDER_MIME}' and trashed = false"
-        resp = await self._client.get(
-            f"{DRIVE_WEB_FILES_API}/files",
-            params={"supportsTeamDrives": "true", "includeTeamDriveItems": "true", "q": q, "fields": "items(id,title)", "key": key},
-            headers=self._web_headers(acc),
+        resp = await asyncio.wait_for(
+            self._client.get(
+                f"{DRIVE_WEB_FILES_API}/files",
+                params={"supportsTeamDrives": "true", "includeTeamDriveItems": "true", "q": q, "fields": "items(id,title)", "key": key},
+                headers=self._web_headers(acc),
+            ),
+            timeout=45.0,
         )
         if resp.status_code in (401, 403):
             if _is_quota_error(resp.status_code, resp.text):
@@ -536,11 +559,14 @@ class DriveUploader:
         match = next(iter(body.get("items") or []), None)
         if match:
             return str(match["id"])
-        created = await self._client.post(
-            f"{DRIVE_WEB_FILES_API}/files",
-            params={"supportsTeamDrives": "true", "fields": "id,title", "key": key},
-            headers=self._web_headers(acc),
-            json={"title": name, "mimeType": FOLDER_MIME, "parents": [{"id": parent_id}]},
+        created = await asyncio.wait_for(
+            self._client.post(
+                f"{DRIVE_WEB_FILES_API}/files",
+                params={"supportsTeamDrives": "true", "fields": "id,title", "key": key},
+                headers=self._web_headers(acc),
+                json={"title": name, "mimeType": FOLDER_MIME, "parents": [{"id": parent_id}]},
+            ),
+            timeout=45.0,
         )
         if created.status_code >= 400:
             raise RuntimeError(f"Drive web create folder error {created.status_code}: {created.text[:200]}")
@@ -597,7 +623,7 @@ class DriveUploader:
 
         if size <= MULTIPART_MAX:
             boundary = f"ctbcap-drv-{int(time.time() * 1000)}"
-            raw = await asyncio.to_thread(local_path.read_bytes)
+            raw = await self._run_io(local_path.read_bytes)
             body = _multipart_body(boundary, meta_dict, mime, raw)
             method = "PATCH" if existing_id else "POST"
             url = f"{DRIVE_UPLOAD_API}/files/{existing_id}" if existing_id else f"{DRIVE_UPLOAD_API}/files"
@@ -644,7 +670,7 @@ class DriveUploader:
         offset = 0
         with local_path.open("rb") as fh:
             while offset < size:
-                data = await asyncio.to_thread(_read_at, fh, offset, min(UPLOAD_CHUNK_SIZE, size - offset))
+                data = await self._run_io(_read_at, fh, offset, min(UPLOAD_CHUNK_SIZE, size - offset))
                 if not data:
                     break
                 end = offset + len(data) - 1
@@ -664,7 +690,31 @@ class DriveUploader:
                             timeout=55.0,
                         )
                     except (asyncio.TimeoutError, httpx.TransportError) as net_err:
-                        probed = await self._probe_resumable_offset(acc, session_uri, size)
+                        probed, probed_json = await self._probe_resumable_status(acc, session_uri, size)
+                        if probed_json is not None:
+                            if progress_cb:
+                                await progress_cb(size, size)
+                            return {
+                                "fileId": probed_json.get("id"),
+                                "name": probed_json.get("name") or name,
+                                "size": int(probed_json.get("size") or size),
+                                "driveFolderId": parent_id,
+                                "webViewLink": probed_json.get("webViewLink") or f"https://drive.google.com/drive/folders/{parent_id}",
+                                "driveAccountId": acc.id,
+                                "driveAccountEmail": acc.email,
+                            }
+                        if probed is not None and probed >= size:
+                            if progress_cb:
+                                await progress_cb(size, size)
+                            return {
+                                "fileId": "",
+                                "name": name,
+                                "size": size,
+                                "driveFolderId": parent_id,
+                                "webViewLink": f"https://drive.google.com/drive/folders/{parent_id}",
+                                "driveAccountId": acc.id,
+                                "driveAccountEmail": acc.email,
+                            }
                         if probed is not None and probed > offset:
                             offset = probed
                             if progress_cb:
@@ -724,7 +774,7 @@ class DriveUploader:
                     raise RuntimeError(f"Drive chunk upload error HTTP {resp.status_code}: {resp.text[:300]}")
         raise RuntimeError("Drive resumable upload ended unexpectedly")
 
-    async def _probe_resumable_offset(self, acc: DriveAccount, session_uri: str, total_size: int) -> int | None:
+    async def _probe_resumable_status(self, acc: DriveAccount, session_uri: str, total_size: int) -> tuple[int | None, dict[str, Any] | None]:
         try:
             token = await self._ensure_valid_token(acc)
             resp = await asyncio.wait_for(
@@ -739,13 +789,20 @@ class DriveUploader:
                 timeout=15.0,
             )
             if resp.status_code in (200, 201):
-                return total_size
+                try:
+                    return total_size, resp.json()
+                except Exception:
+                    return total_size, None
             if resp.status_code == 308:
                 rng = resp.headers.get("Range") or resp.headers.get("range") or ""
-                return int(rng.rsplit("-", 1)[1]) + 1 if "-" in rng else 0
+                return (int(rng.rsplit("-", 1)[1]) + 1 if "-" in rng else 0), None
         except Exception:
-            return None
-        return None
+            return None, None
+        return None, None
+
+    async def _probe_resumable_offset(self, acc: DriveAccount, session_uri: str, total_size: int) -> int | None:
+        probed, _ = await self._probe_resumable_status(acc, session_uri, total_size)
+        return probed
 
     async def _web_upload_file(
         self,
@@ -759,15 +816,18 @@ class DriveUploader:
     ) -> dict[str, Any]:
         key = self._web_key(acc)
         init_payload = json.dumps({"title": name, "mimeType": mime, "parents": [{"id": parent_id}]})
-        init = await self._client.post(
-            f"{DRIVE_WEB_UPLOAD_API}/files",
-            params={"uploadType": "resumable", "supportsTeamDrives": "true", "key": key},
-            headers=self._web_headers(acc, {
-                "content-type": "application/json",
-                "x-upload-content-type": mime,
-                "x-upload-content-length": str(size),
-            }),
-            content=init_payload,
+        init = await asyncio.wait_for(
+            self._client.post(
+                f"{DRIVE_WEB_UPLOAD_API}/files",
+                params={"uploadType": "resumable", "supportsTeamDrives": "true", "key": key},
+                headers=self._web_headers(acc, {
+                    "content-type": "application/json",
+                    "x-upload-content-type": mime,
+                    "x-upload-content-length": str(size),
+                }),
+                content=init_payload,
+            ),
+            timeout=45.0,
         )
         if _is_daily_upload_limit_immediate(init.status_code, init.text) or _is_upload_rate_limit_403(init.status_code, init.text):
             raise DriveDailyUploadLimitError(acc.id, init.text[:200])
@@ -775,6 +835,8 @@ class DriveUploader:
             raise DriveQuotaExceededError(acc.id, init.text[:200])
         if init.status_code in (401, 403):
             raise DriveAuthExpiredError(acc.id, "Drive web session expired")
+        if init.status_code >= 400:
+            raise RuntimeError(f"Drive web init error HTTP {init.status_code}: {init.text[:200]}")
         session_uri = init.headers.get("Location") or init.headers.get("location")
         if not session_uri:
             raise RuntimeError("Drive web resumable session missing")
@@ -782,43 +844,65 @@ class DriveUploader:
         offset = 0
         with local_path.open("rb") as fh:
             while offset < size:
-                data = await asyncio.to_thread(_read_at, fh, offset, min(UPLOAD_CHUNK_SIZE, size - offset))
+                data = await self._run_io(_read_at, fh, offset, min(UPLOAD_CHUNK_SIZE, size - offset))
                 if not data:
                     break
                 end = offset + len(data) - 1
-                resp = await self._client.put(
-                    session_uri,
-                    headers=self._web_headers(acc, {
-                        "content-length": str(len(data)),
-                        "content-range": f"bytes {offset}-{end}/{size}",
-                        "content-type": mime,
-                    }),
-                    content=data,
-                )
-                if resp.status_code in (200, 201):
-                    if progress_cb:
-                        await progress_cb(size, size)
-                    body = json.loads(resp.text.lstrip(")]}'\n") or "{}")
-                    return {
-                        "fileId": body.get("id") or "",
-                        "name": body.get("title") or name,
-                        "size": size,
-                        "driveFolderId": parent_id,
-                        "webViewLink": f"https://drive.google.com/drive/folders/{parent_id}",
-                        "driveAccountId": acc.id,
-                        "driveAccountEmail": acc.email,
-                    }
-                if resp.status_code == 308:
-                    rng = resp.headers.get("Range") or resp.headers.get("range") or ""
-                    offset = int(rng.rsplit("-", 1)[1]) + 1 if "-" in rng else end + 1
-                    if progress_cb:
-                        await progress_cb(offset, size)
-                    continue
-                if _is_daily_upload_limit_immediate(resp.status_code, resp.text) or _is_upload_rate_limit_403(resp.status_code, resp.text):
-                    raise DriveDailyUploadLimitError(acc.id, resp.text[:200])
-                if _is_quota_error(resp.status_code, resp.text):
-                    raise DriveQuotaExceededError(acc.id, resp.text[:200])
-                raise RuntimeError(f"Drive web upload error HTTP {resp.status_code}: {resp.text[:200]}")
+                for attempt in range(5):
+                    try:
+                        resp = await asyncio.wait_for(
+                            self._client.put(
+                                session_uri,
+                                headers=self._web_headers(acc, {
+                                    "content-length": str(len(data)),
+                                    "content-range": f"bytes {offset}-{end}/{size}",
+                                    "content-type": mime,
+                                }),
+                                content=data,
+                            ),
+                            timeout=60.0,
+                        )
+                    except (asyncio.TimeoutError, httpx.TransportError) as net_err:
+                        if attempt < 4:
+                            await asyncio.sleep(min(2 ** attempt, 4))
+                            continue
+                        raise RuntimeError(f"Drive web chunk upload timeout/network error: {net_err}") from net_err
+
+                    if resp.status_code in (200, 201):
+                        if progress_cb:
+                            await progress_cb(size, size)
+                        body = json.loads(resp.text.lstrip(")]}'\n") or "{}")
+                        return {
+                            "fileId": body.get("id") or "",
+                            "name": body.get("title") or name,
+                            "size": size,
+                            "driveFolderId": parent_id,
+                            "webViewLink": f"https://drive.google.com/drive/folders/{parent_id}",
+                            "driveAccountId": acc.id,
+                            "driveAccountEmail": acc.email,
+                        }
+                    if resp.status_code == 308:
+                        rng = resp.headers.get("Range") or resp.headers.get("range") or ""
+                        next_offset = int(rng.rsplit("-", 1)[1]) + 1 if "-" in rng else end + 1
+                        if next_offset <= offset:
+                            if attempt < 4:
+                                await asyncio.sleep(1.0)
+                                continue
+                            raise RuntimeError(f"Drive web upload offset stalled at {offset}/{size}")
+                        offset = next_offset
+                        if progress_cb:
+                            await progress_cb(offset, size)
+                        break
+                    if _is_daily_upload_limit_immediate(resp.status_code, resp.text) or _is_upload_rate_limit_403(resp.status_code, resp.text):
+                        raise DriveDailyUploadLimitError(acc.id, resp.text[:200])
+                    if _is_quota_error(resp.status_code, resp.text):
+                        raise DriveQuotaExceededError(acc.id, resp.text[:200])
+                    if resp.status_code == 401:
+                        raise DriveAuthExpiredError(acc.id, "Drive web session expired")
+                    if _is_transient_rate(resp.status_code, resp.text) and attempt < 4:
+                        await asyncio.sleep(min(2 ** attempt, 4))
+                        continue
+                    raise RuntimeError(f"Drive web upload error HTTP {resp.status_code}: {resp.text[:200]}")
         raise RuntimeError("Drive web upload ended early")
 
     async def upload_with_failover(

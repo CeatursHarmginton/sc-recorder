@@ -6,6 +6,7 @@ import contextlib
 import re
 import shutil
 import subprocess
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -78,19 +79,28 @@ def _prepare_mkv_live_tail(fh: Any, *, tail_bytes: int = MKV_LIVE_TAIL_BYTES) ->
 
 
 def _start_stderr_drain(proc: subprocess.Popen, sink: deque[str]) -> asyncio.Task:
+    loop = asyncio.get_running_loop()
+    done = asyncio.Event()
+
     def _reader() -> None:
         stream = proc.stderr
-        if stream is None:
-            return
         try:
+            if stream is None:
+                return
             for raw in stream:
                 txt = raw.decode("utf-8", errors="replace").strip() if isinstance(raw, (bytes, bytearray)) else str(raw).strip()
                 if txt:
                     sink.append(txt)
         except Exception:
             pass
+        finally:
+            try:
+                loop.call_soon_threadsafe(done.set)
+            except RuntimeError:
+                pass
 
-    return asyncio.create_task(asyncio.to_thread(_reader))
+    threading.Thread(target=_reader, name="preview-stderr-drain", daemon=True).start()
+    return asyncio.create_task(done.wait())
 
 
 def _summarize_qualities(raw_qualities: list[dict[str, Any]] | None) -> list[dict[str, Any]]:

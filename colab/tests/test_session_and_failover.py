@@ -1116,3 +1116,224 @@ def test_cleanup_guard_preserves_drive_sources_if_sizable_part_was_skipped(tmp_p
     assert job.status == "completed"
     assert delete_calls == [], "Must preserve Drive source parts when a >=5MB part was skipped during merge"
     assert any("Cleanup Guard" in lg for lg in job.logs)
+
+
+def test_drive_uploader_uses_dedicated_io_executor_when_default_pool_saturated(tmp_path: Path, monkeypatch):
+    import concurrent.futures
+    import httpx
+    from src.providers.drive_uploader import DriveAccount, DriveUploader
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        # Saturate a tiny default executor (simulating blocked threads elsewhere)
+        tiny_default = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+        loop.set_default_executor(tiny_default)
+        gate = threading.Event()
+        try:
+            f1 = loop.run_in_executor(None, gate.wait, 5.0)
+            f2 = loop.run_in_executor(None, gate.wait, 5.0)
+
+            sample = tmp_path / "chunk_test.mkv"
+            sample.write_bytes(b"A" * (6 * 1024 * 1024))
+
+            uploader = DriveUploader()
+            acc = DriveAccount(id="acc1", email="a@gmail.com", authMode="oauth", accessToken="tok-1")
+
+            async def fake_ensure_folder(*args, **kwargs):
+                return "fld_123"
+
+            async def fake_oauth_req(*args, **kwargs):
+                return httpx.Response(200, headers={"Location": "https://upload.example/sess1"})
+
+            async def fake_put(url, **kwargs):
+                return httpx.Response(200, json={"id": "file_ok_1", "name": sample.name, "size": str(sample.stat().st_size)})
+
+            monkeypatch.setattr(uploader, "ensure_folder_path", fake_ensure_folder)
+            monkeypatch.setattr(uploader, "_oauth_request", fake_oauth_req)
+            monkeypatch.setattr(uploader._client, "put", fake_put)
+
+            res = await asyncio.wait_for(
+                uploader.upload_file(acc, sample, "CtbCap/Test"),
+                timeout=2.0,
+            )
+            assert res["fileId"] == "file_ok_1"
+            await uploader.close()
+            gate.set()
+            await asyncio.gather(f1, f2)
+        finally:
+            gate.set()
+            tiny_default.shutdown(wait=False)
+
+    import threading
+    asyncio.run(scenario())
+
+
+def test_drive_uploader_oauth_probe_200_and_web_308_stall_guard(tmp_path: Path, monkeypatch):
+    import httpx
+    from src.providers.drive_uploader import DriveAccount, DriveUploader
+
+    async def scenario():
+        sample = tmp_path / "part_probe.mkv"
+        sample.write_bytes(b"B" * (6 * 1024 * 1024))
+        uploader = DriveUploader()
+        try:
+            # 1. OAuth PUT times out on final chunk, probe returns 200 with created file JSON -> must succeed!
+            acc = DriveAccount(id="acc1", email="a@gmail.com", authMode="oauth", accessToken="tok-1")
+            monkeypatch.setattr(uploader, "ensure_folder_path", lambda *a, **kw: asyncio.sleep(0, result="fld_1"))
+
+            async def fake_oauth_req(*args, **kwargs):
+                return httpx.Response(200, headers={"Location": "https://upload.example/sess_probe"})
+
+            put_calls = {"n": 0}
+
+            async def fake_put(url, headers=None, **kwargs):
+                put_calls["n"] += 1
+                cr = (headers or {}).get("Content-Range") or ""
+                if cr.startswith("bytes */"):
+                    return httpx.Response(200, json={"id": "fid_probed_ok", "name": sample.name, "size": str(sample.stat().st_size)})
+                raise httpx.ReadTimeout("simulated timeout after server received final chunk")
+
+            monkeypatch.setattr(uploader, "_oauth_request", fake_oauth_req)
+            monkeypatch.setattr(uploader._client, "put", fake_put)
+
+            res = await uploader.upload_file(acc, sample, "CtbCap/Test")
+            assert res["fileId"] == "fid_probed_ok"
+
+            # 2. Web-session 308 returning non-advancing Range must abort instead of spinning infinitely
+            web_acc = DriveAccount(id="web1", email="w@gmail.com", authMode="web_session", cookies={"SAPISID": "s"})
+
+            async def fake_web_post(*args, **kwargs):
+                return httpx.Response(200, headers={"Location": "https://upload.example/web_sess"})
+
+            async def fake_web_put(*args, **kwargs):
+                return httpx.Response(308, headers={"Range": "bytes=0-1023"})
+
+            orig_sleep = asyncio.sleep
+
+            async def fast_sleep(*_a, **_kw):
+                await orig_sleep(0)
+
+            monkeypatch.setattr(uploader._client, "post", fake_web_post)
+            monkeypatch.setattr(uploader._client, "put", fake_web_put)
+            monkeypatch.setattr(asyncio, "sleep", fast_sleep)
+
+            try:
+                await uploader._web_upload_file(web_acc, sample, "fld_1", sample.name, "video/x-matroska", sample.stat().st_size, None)
+                assert False, "Expected RuntimeError on stalled 308 web upload"
+            except RuntimeError as exc:
+                assert "stalled" in str(exc).lower()
+        finally:
+            await uploader.close()
+
+    asyncio.run(scenario())
+
+
+def test_ffmpeg_stderr_drain_does_not_hold_default_executor_and_wait_is_nonblocking(tmp_path: Path, monkeypatch):
+    import concurrent.futures
+    import os
+    import time as _time
+    import src.recorder.hls_recorder as hr
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        tiny_default = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        loop.set_default_executor(tiny_default)
+        try:
+            sm = SmartSessionManager(base_sessions_dir=tmp_path / "sessions")
+            mgr = hr.RecordJobManager(session_manager=sm)
+
+            r_fd, w_fd = os.pipe()
+            r_stream = os.fdopen(r_fd, "r", encoding="utf-8", errors="ignore")
+            w_stream = os.fdopen(w_fd, "w", encoding="utf-8")
+
+            class SlowExitPopen:
+                def __init__(self, cmd, **kwargs):
+                    self.raw_pattern = Path(cmd[-1])
+                    self.raw_dir = self.raw_pattern.parent
+                    self.prefix = self.raw_pattern.name.replace("%03d.mkv", "")
+                    self.stderr = r_stream
+                    self.terminated = False
+                    self.polls = 0
+                    (self.raw_dir / f"{self.prefix}001.mkv").write_bytes(b"v" * 2048)
+
+                def poll(self):
+                    if self.terminated:
+                        return 0
+                    self.polls += 1
+                    if self.polls >= 2:
+                        self.terminated = True
+                        return 0
+                    return None
+
+                def terminate(self):
+                    self.terminated = True
+
+                def wait(self):
+                    _time.sleep(0.05)
+                    try:
+                        w_stream.close()
+                    except Exception:
+                        pass
+                    return 0
+
+            monkeypatch.setattr(hr.subprocess, "Popen", SlowExitPopen)
+            monkeypatch.setattr(hr, "probe_media_info", lambda p: {"valid": True, "duration": 200.0, "size": p.stat().st_size, "signature": "h264"})
+
+            uploaded_seen = []
+
+            async def fake_up(*args, **kwargs):
+                uploaded_seen.append(True)
+                return {"fileId": "fid_1", "size": 2048, "driveAccountId": "acc1", "driveAccountEmail": "a@gmail.com"}
+
+            mgr.drive_pool.sync_accounts([{"id": "acc1", "email": "a@gmail.com", "priority": 1, "authState": "OK", "accessToken": "t"}])
+            monkeypatch.setattr(mgr, "_upload_file_with_pool", fake_up)
+
+            job = mgr.start_record({
+                "username": "ModelPoolFree",
+                "platform": "stripchat",
+                "qualityUrl": "https://cdn.example/live.m3u8",
+                "qualityLabel": "1080p",
+            })
+
+            # While FakePopen is running with open stderr pipe, default executor (1 thread) MUST still be completely free!
+            await asyncio.sleep(0.15)
+            probe_val = await asyncio.wait_for(asyncio.to_thread(lambda: "executor-free"), timeout=1.0)
+            assert probe_val == "executor-free"
+
+            mgr.stop_record(job.job_id, finalize=False)
+            await asyncio.wait_for(mgr._tasks[job.job_id], timeout=5.0)
+            try:
+                w_stream.close()
+            except Exception:
+                pass
+            assert len(uploaded_seen) >= 1
+        finally:
+            tiny_default.shutdown(wait=False)
+
+    asyncio.run(scenario())
+
+
+def test_finalize_session_skips_manifest_upload_when_no_parts_on_drive(tmp_path: Path, monkeypatch) -> None:
+    import src.recorder.hls_recorder as hr
+
+    sm = SmartSessionManager(base_sessions_dir=tmp_path / "sessions")
+    mgr = hr.RecordJobManager(session_manager=sm)
+    mgr.drive_pool.sync_accounts([
+        {"id": "acc1", "email": "acc1@gmail.com", "priority": 1, "authState": "OK", "quotaTotal": 15 * 1024**3, "quotaFree": 10 * 1024**3, "accessToken": "t1"},
+    ])
+    sess, _ = sm.resolve_or_create_session("stripchat", "EmptyModel", quality_label="1080p")
+    sess.status = "grace_period"
+    sess.uploaded_parts = []
+    sess.merged_full_file = None
+    sm.save_session(sess)
+
+    upload_calls = []
+
+    async def spy_upload(*args, **kwargs):
+        upload_calls.append(args)
+        return {"fileId": "should_not_exist"}
+
+    monkeypatch.setattr(mgr.drive_uploader, "upload_file", spy_upload)
+    res = asyncio.run(mgr.finalize_session(sess.session_id))
+    assert res["ok"] is True
+    assert upload_calls == [], "Must NOT create Drive folder / upload _session_manifest.json when 0 video parts exist on Drive"

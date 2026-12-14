@@ -239,6 +239,7 @@ async def _relay_loop(manager: RecordJobManager, watcher: Any = None) -> None:
 
                 for job in list(manager.jobs.values())[-20:]:
                     sess = manager.session_manager.get(job.session_id)
+                    job._emitted_log_count = len(job.logs)
                     await ws_send_json({
                         "type": "snapshot",
                         "jobId": job.job_id,
@@ -284,6 +285,7 @@ async def _relay_loop(manager: RecordJobManager, watcher: Any = None) -> None:
                         payload = preview_mgr.hydrate_record_payload(payload)
                         job = manager.start_record(payload)
                         sess = manager.session_manager.get(job.session_id)
+                        job._emitted_log_count = len(job.logs)
                         await ws_send_json({
                             "type": "snapshot",
                             "jobId": job.job_id,

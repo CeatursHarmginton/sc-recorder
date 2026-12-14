@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import subprocess
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -144,6 +145,8 @@ class RecordJobState:
             "updatedAt": self.updated_at,
             "parts": sess_pub.get("parts", []),
             "uploadedParts": sess_pub.get("uploadedParts", []),
+            "pendingUploadCount": int(self.extra_view.get("pendingUploadCount", 0) or 0),
+            "partsCount": len(sess_pub.get("parts", [])),
             "driveRelativeDir": sess_pub.get("driveRelativeDir") or self.extra_view.get("driveRelativeDir", ""),
             "driveAccountEmail": sess_pub.get("activeDriveEmail") or self.extra_view.get("driveAccountEmail", ""),
             "driveFolderUrl": (
@@ -182,6 +185,8 @@ class RecordJobState:
             "updatedAt": self.updated_at,
             "parts": sess_pub.get("parts", []),
             "uploadedParts": sess_pub.get("uploadedParts", []),
+            "pendingUploadCount": int(self.extra_view.get("pendingUploadCount", 0) or 0),
+            "partsCount": len(sess_pub.get("parts", [])),
             "driveRelativeDir": sess_pub.get("driveRelativeDir") or self.extra_view.get("driveRelativeDir", ""),
             "driveAccountEmail": sess_pub.get("activeDriveEmail") or self.extra_view.get("driveAccountEmail", ""),
             "driveFolderUrl": (
@@ -219,6 +224,7 @@ class RecordJobManager:
         self._finalizing_sessions: set[str] = set()
         self._active_procs: dict[str, subprocess.Popen] = {}
         self._concat_sem = asyncio.Semaphore(2)
+        self._probe_sem = asyncio.Semaphore(4)
         self._upload_sem = asyncio.Semaphore(5)
         self._drive_merge_sem = asyncio.Semaphore(4)
         self.request_fresh_url_cb: Callable[[str, str, str, str], Awaitable[dict[str, Any] | None]] | None = None
@@ -272,6 +278,10 @@ class RecordJobManager:
     def pending_upload_parts_count(self) -> int:
         return sum(q.qsize() for q in self._upload_queues.values())
 
+    def job_pending_upload_count(self, job_id: str) -> int:
+        q = self._upload_queues.get(job_id)
+        return q.qsize() if q is not None else 0
+
     def total_speed_bps(self) -> float:
         return round(
             sum(float(j.speed or 0.0) for j in self.jobs.values() if j.status in {"recording", "uploading"}),
@@ -308,6 +318,7 @@ class RecordJobManager:
         return self._session_locks[session_id]
 
     async def _emit(self, event_type: str, job: RecordJobState) -> None:
+        job.extra_view["pendingUploadCount"] = self.job_pending_upload_count(job.job_id)
         if self.notify_cb:
             sess = self.session_manager.get(job.session_id)
             try:
@@ -976,6 +987,8 @@ class RecordJobManager:
     async def _sync_manifest_to_drive(self, sess: StreamSession, job: RecordJobState | None = None) -> None:
         if not sess.manifest_path().is_file() or not self.drive_pool.accounts:
             return
+        if not sess.uploaded_parts and not sess.merged_full_file:
+            return
         try:
             await self._upload_file_with_pool(
                 sess,
@@ -1050,7 +1063,48 @@ class RecordJobManager:
             job.log(f"[Drive Upload] Đang tải lên {filename} ({size / (1024*1024):.1f} MB)...")
             await self._emit("progress", job)
 
-        up_res = await self._upload_file_with_pool(sess, part_path, filename, job)
+        up_started_m = time.monotonic()
+        last_up_log_m = up_started_m
+
+        async def _on_part_upload_progress(done_b: int, tot_b: int) -> None:
+            nonlocal last_up_log_m
+            if not job:
+                return
+            job.updated_at = time.time()
+            denom = max(int(tot_b or size or 1), 1)
+            pct = round(min(100.0, (int(done_b or 0) / denom) * 100.0), 1)
+            job.extra_view["uploadProgressPct"] = pct
+            now_m = time.monotonic()
+            if now_m - last_up_log_m >= 30.0 and done_b < denom:
+                last_up_log_m = now_m
+                job.log(f"[Drive Upload] Đang tải {filename}: {pct}% ({done_b / (1024*1024):.1f}/{denom / (1024*1024):.1f} MB)...")
+                await self._emit("progress", job)
+
+        up_res: dict[str, Any] | None = None
+        last_up_err: Exception | None = None
+        for up_attempt in range(3):
+            try:
+                up_res = await self._upload_file_with_pool(
+                    sess,
+                    part_path,
+                    filename,
+                    job,
+                    progress_cb=_on_part_upload_progress,
+                )
+                break
+            except Exception as exc:
+                last_up_err = exc
+                if job and job.stop_requested and job.finalize_on_stop:
+                    raise
+                if up_attempt < 2:
+                    wait_s = 5.0 * (up_attempt + 1)
+                    if job:
+                        job.log(f"[Drive Upload] Lỗi tạm thời khi tải {filename} ({exc}), thử lại sau {int(wait_s)}s ({up_attempt + 1}/2)...")
+                        await self._emit("progress", job)
+                    await asyncio.sleep(wait_s)
+                    continue
+                raise last_up_err
+        assert up_res is not None
         part_record = {**up_res, "fileName": filename, "index": idx, "size": int(up_res.get("size") or size)}
         self.session_manager.record_part_uploaded(sess.session_id, part_record)
 
@@ -1272,11 +1326,13 @@ class RecordJobManager:
                 )
                 self._active_procs[job.job_id] = proc
                 stderr_recent: list[str] = []
+                loop = asyncio.get_running_loop()
+                stderr_done = asyncio.Event()
 
                 def _drain_stderr() -> None:
-                    if not proc.stderr:
-                        return
                     try:
+                        if not proc.stderr:
+                            return
                         for raw_line in proc.stderr:
                             line = raw_line.strip()
                             if not line or _is_benign_ffmpeg_stderr_noise(line):
@@ -1286,8 +1342,13 @@ class RecordJobManager:
                                 del stderr_recent[:-30]
                     except Exception:
                         pass
+                    finally:
+                        try:
+                            loop.call_soon_threadsafe(stderr_done.set)
+                        except RuntimeError:
+                            pass
 
-                stderr_task = asyncio.create_task(asyncio.to_thread(_drain_stderr))
+                threading.Thread(target=_drain_stderr, name=f"ffmpeg-stderr-{job.job_id}", daemon=True).start()
 
                 proc_started_at = time.monotonic()
                 run_start_bytes = self._calc_total_bytes(sess, job, raw_dir=raw_dir)
@@ -1309,7 +1370,7 @@ class RecordJobManager:
                             if str(closed_file) in processed_raw:
                                 continue
                             processed_raw.add(str(closed_file))
-                            async with self._concat_sem:
+                            async with self._probe_sem:
                                 info = await asyncio.to_thread(probe_media_info, closed_file)
                             if info.get("valid") is False:
                                 closed_file.unlink(missing_ok=True)
@@ -1378,10 +1439,25 @@ class RecordJobManager:
                         await self._emit("progress", job)
                     await asyncio.sleep(1.0)
 
-                rc = proc.wait()
+                rc = proc.poll()
+                if rc is None:
+                    try:
+                        rc = await asyncio.wait_for(asyncio.to_thread(proc.wait), timeout=5.0)
+                    except asyncio.TimeoutError:
+                        try:
+                            if hasattr(proc, "kill"):
+                                proc.kill()
+                            else:
+                                proc.terminate()
+                        except Exception:
+                            pass
+                        try:
+                            rc = await asyncio.wait_for(asyncio.to_thread(proc.wait), timeout=3.0)
+                        except Exception:
+                            rc = -9
                 self._active_procs.pop(job.job_id, None)
                 try:
-                    await asyncio.wait_for(stderr_task, timeout=2.0)
+                    await asyncio.wait_for(stderr_done.wait(), timeout=2.0)
                 except Exception:
                     pass
                 stderr_tail = " | ".join(stderr_recent[-5:])[-400:]
@@ -1399,7 +1475,7 @@ class RecordJobManager:
                     if remaining.stat().st_size == 0:
                         remaining.unlink(missing_ok=True)
                         continue
-                    async with self._concat_sem:
+                    async with self._probe_sem:
                         info = await asyncio.to_thread(probe_media_info, remaining)
                     if info.get("valid") is False:
                         remaining.unlink(missing_ok=True)

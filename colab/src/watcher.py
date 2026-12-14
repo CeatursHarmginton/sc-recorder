@@ -622,6 +622,7 @@ class CloudPresenceWatcher:
         job.log(f"[Auto-Cloud] Tự động phát hiện {uname} online -> ghi chất lượng tốt nhất ({chosen_label})")
         if self.emit_cb:
             sess = self.manager.session_manager.get(job.session_id)
+            job._emitted_log_count = len(job.logs)
             await self.emit_cb("snapshot", {"jobId": job.job_id, "job": job.view(sess)})
 
     async def tick_once(
