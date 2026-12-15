@@ -15,6 +15,41 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from .config import MIN_PART_SECONDS, SAFETY_DISK_FREE_BYTES
+from .intro_guard import (
+    DEFAULT_INTRO_SCAN_WINDOW_SECONDS,
+    DEFAULT_MAX_INTRO_SECONDS,
+    IntroFingerprintStore,
+    Mp4SanityCheckError,
+    Mp4SanityReport,
+    compute_segment_fingerprint,
+    filter_intro_and_align_parts,
+    get_default_intro_store,
+    probe_detailed_stream_spec,
+    rebuild_mp4_ctts_from_h264_poc,
+    verify_mp4_sanity,
+    video_specs_compatible,
+)
+
+_LAST_SANITY_REPORT_CTX: contextvars.ContextVar[Mp4SanityReport | None] = contextvars.ContextVar(
+    "ctbcap_last_mp4_sanity", default=None
+)
+_INTRO_GUARD_CTX: contextvars.ContextVar[tuple[IntroFingerprintStore | None, str] | None] = contextvars.ContextVar(
+    "ctbcap_intro_guard_ctx", default=None
+)
+
+
+@contextmanager
+def intro_guard_context(
+    intro_store: IntroFingerprintStore | None = None,
+    *,
+    video_id: str = "",
+) -> Iterator[None]:
+    """Bind per-job IntroFingerprintStore and video/session ID without altering 2-arg concat call signatures."""
+    token = _INTRO_GUARD_CTX.set((intro_store, video_id))
+    try:
+        yield
+    finally:
+        _INTRO_GUARD_CTX.reset(token)
 
 _SKIPPED_PARTS_CTX: contextvars.ContextVar[list[dict[str, Any]] | None] = contextvars.ContextVar(
     "ctbcap_skipped_parts", default=None
@@ -417,7 +452,11 @@ def _run_ffmpeg_with_progress(
 
 
 def _probe_stream_details(file_path: Path) -> dict[str, Any]:
-    """Probe resolution, audio presence, duration and readability with a single ffprobe pass."""
+    """Probe resolution, codec profile/level/SPS-PPS, audio presence, duration and readability in a single ffprobe pass."""
+    if shutil.which("ffprobe") and file_path.is_file():
+        spec = probe_detailed_stream_spec(file_path)
+        if spec.get("valid") or spec.get("error"):
+            return spec
     info = probe_media_info(file_path)
     has_audio = False
     has_video = False
@@ -425,24 +464,7 @@ def _probe_stream_details(file_path: Path) -> dict[str, Any]:
     audio_codec = ""
     width = 0
     height = 0
-    streams = info.get("streams")
-    if streams is None and shutil.which("ffprobe") and file_path.is_file():
-        try:
-            cmd = [
-                "ffprobe",
-                "-v",
-                "error",
-                "-show_entries",
-                "stream=codec_type,codec_name,width,height",
-                "-of",
-                "json",
-                str(file_path),
-            ]
-            out = subprocess.check_output(cmd, text=True, timeout=15)
-            streams = (json.loads(out or "{}")).get("streams") or []
-        except Exception:
-            streams = []
-    for st in streams or []:
+    for st in info.get("streams") or []:
         ctype = str(st.get("codec_type") or "").lower()
         cname = str(st.get("codec_name") or "").lower()
         if ctype == "video":
@@ -603,15 +625,20 @@ def _filter_readable_media_files(valid: list[Path]) -> list[Path]:
 
 
 def _has_heterogeneous_video_streams(details: list[dict[str, Any]]) -> bool:
-    """Return True ONLY when video resolution or video codec genuinely changed across parts."""
-    if len(details) <= 1:
-        return False
-    video_shapes = {
-        (int(d.get("width") or 0), int(d.get("height") or 0), str(d.get("video_codec") or ""))
+    """Return True when video resolution, codec, profile/level, pix_fmt, or SPS/PPS extradata changed across parts."""
+    vid_details = [
+        d
         for d in details
         if d.get("has_video") and int(d.get("width") or 0) > 0 and int(d.get("height") or 0) > 0
-    }
-    return len(video_shapes) > 1
+    ]
+    if len(vid_details) <= 1:
+        return False
+    base = vid_details[0]
+    for other in vid_details[1:]:
+        compat, _ = video_specs_compatible(base, other)
+        if not compat:
+            return True
+    return False
 
 
 def _has_heterogeneous_audio_presence(details: list[dict[str, Any]]) -> bool:
@@ -857,32 +884,113 @@ def _normalize_parts_and_concat_mp4(
         shutil.rmtree(norm_dir, ignore_errors=True)
 
 
-def concat_media_files(input_paths: list[Path], output_path: Path) -> Path:
-    """Concatenate media files losslessly with ffmpeg -c copy (or rename if single file)."""
+def get_last_mp4_sanity_report() -> Mp4SanityReport | None:
+    return _LAST_SANITY_REPORT_CTX.get()
+
+
+def _enforce_post_merge_mp4_sanity(
+    output_path: Path,
+    *,
+    source_paths: list[Path],
+    source_details: list[dict[str, Any]],
+    auto_repair: bool = True,
+    allow_normalize_fallback: bool = True,
+) -> Mp4SanityReport:
+    """
+    Layer 3: Post-Merge Sanity Check (< 0.5s via ffprobe).
+      1. Container header resolution MUST match mid-stream decoded frame resolution.
+      2. ~30 consecutive decoded frames in mid-stream MUST have strictly increasing `pts_time` (`pts[i] > pts[i-1]`).
+      3. If `ctts` B-frame PTS is inverted, losslessly rebuild `ctts` from H.264 slice `pic_order_cnt_lsb` (POC)
+         and re-verify; if header resolution mismatches (or POC rebuild cannot fix), normalize cleanly when allowed,
+         or raise Mp4SanityCheckError so broken rubber-banding MP4 files are NEVER silently produced.
+    """
+    report = verify_mp4_sanity(output_path)
+    _LAST_SANITY_REPORT_CTX.set(report)
+    if report.ok:
+        return report
+
+    if not auto_repair:
+        raise Mp4SanityCheckError(report.error or "Post-merge MP4 sanity check failed")
+
+    # Attempt 1: Lossless H.264 POC -> MP4 `ctts` table rebuild when header resolution already matches frame resolution
+    header_matches_frame = (
+        report.header_width == report.frame_width and report.header_height == report.frame_height
+    ) or (report.frame_width == 0 and report.frame_height == 0)
+    if report.pts_inversions > 0 and header_matches_frame:
+        _emit_merge_progress(0.985, "Đang phục hồi bảng timestamp B-frame (ctts/POC)...")
+        if rebuild_mp4_ctts_from_h264_poc(output_path):
+            rechecked = verify_mp4_sanity(output_path)
+            rechecked.repaired_ctts = True
+            _LAST_SANITY_REPORT_CTX.set(rechecked)
+            if rechecked.ok:
+                return rechecked
+            report = rechecked
+
+    # Attempt 2: Full uniform normalization fallback if allowed and sources are available
+    if allow_normalize_fallback and source_paths:
+        output_path.unlink(missing_ok=True)
+        _normalize_parts_and_concat_mp4(source_paths, output_path, preprobed_details=source_details)
+        norm_report = verify_mp4_sanity(output_path)
+        _LAST_SANITY_REPORT_CTX.set(norm_report)
+        if norm_report.ok:
+            return norm_report
+        report = norm_report
+
+    output_path.unlink(missing_ok=True)
+    raise Mp4SanityCheckError(report.error or "MP4 không vượt qua kiểm tra hậu kiểm (ctts/PTS hoặc resolution header bị lỗi).")
+
+
+def concat_media_files(
+    input_paths: list[Path],
+    output_path: Path,
+    *,
+    intro_store: IntroFingerprintStore | None = None,
+    video_id: str = "",
+) -> Path:
+    """Concatenate media files losslessly with ffmpeg -c copy after filtering leading intro bumpers."""
     valid = [p for p in input_paths if p.is_file() and p.stat().st_size > 0]
     if not valid:
         raise RuntimeError("Không có file hợp lệ để ghép.")
-    valid = _filter_readable_media_files(valid)
+    valid, valid_details = _filter_readable_media_files_with_details(valid)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    if len(valid) == 1:
-        if valid[0].resolve() != output_path.resolve():
-            if valid[0].parent.resolve() == output_path.parent.resolve():
-                shutil.move(str(valid[0]), str(output_path))
-            else:
-                shutil.copy2(str(valid[0]), str(output_path))
-        return output_path
 
-    if not shutil.which("ffmpeg"):
-        raise RuntimeError("Không tìm thấy ffmpeg trên hệ thống.")
-
+    intro_scratch = output_path.parent / f".intro_guard_{output_path.stem}"
     concat_list = output_path.parent / f".concat_{output_path.stem}.txt"
-    lines = []
-    for p in valid:
-        escaped = p.resolve().as_posix().replace("'", "'\\''")
-        lines.append(f"file '{escaped}'")
-    concat_list.write_text("\n".join(lines), encoding="utf-8")
-
     try:
+        if len(valid) > 1 and valid_details:
+            ctx_pair = _INTRO_GUARD_CTX.get()
+            eff_store = intro_store or (ctx_pair[0] if ctx_pair else None)
+            eff_vid = video_id or (ctx_pair[1] if ctx_pair else "") or output_path.stem
+            filt = filter_intro_and_align_parts(
+                valid,
+                valid_details,
+                scratch_dir=intro_scratch,
+                video_id=eff_vid,
+                intro_store=eff_store,
+            )
+            for dp in filt.dropped_intro_parts:
+                _record_skipped_part(Path(dp["path"]), dp["reason"])
+            if filt.kept_paths:
+                valid = filt.kept_paths
+                valid_details = filt.kept_specs
+
+        if len(valid) == 1:
+            if valid[0].resolve() != output_path.resolve():
+                if valid[0].parent.resolve() == output_path.parent.resolve() and valid[0].parent != intro_scratch:
+                    shutil.move(str(valid[0]), str(output_path))
+                else:
+                    shutil.copy2(str(valid[0]), str(output_path))
+            return output_path
+
+        if not shutil.which("ffmpeg"):
+            raise RuntimeError("Không tìm thấy ffmpeg trên hệ thống.")
+
+        lines = []
+        for p in valid:
+            escaped = p.resolve().as_posix().replace("'", "'\\''")
+            lines.append(f"file '{escaped}'")
+        concat_list.write_text("\n".join(lines), encoding="utf-8")
+
         cmd = [
             "ffmpeg",
             "-y",
@@ -896,6 +1004,8 @@ def concat_media_files(input_paths: list[Path], output_path: Path) -> Path:
             "0",
             "-i",
             str(concat_list),
+            "-avoid_negative_ts",
+            "make_zero",
             "-c",
             "copy",
             str(output_path),
@@ -903,6 +1013,7 @@ def concat_media_files(input_paths: list[Path], output_path: Path) -> Path:
         try:
             _run_ffmpeg_checked(cmd, "FFmpeg concat")
         except Exception:
+            # Never pass +igndts on -c copy: +igndts destroys B-pyramid DTS/PTS (ctts) relationships!
             retry_cmd = [
                 "ffmpeg",
                 "-y",
@@ -913,7 +1024,7 @@ def concat_media_files(input_paths: list[Path], output_path: Path) -> Path:
                 "-err_detect",
                 "ignore_err",
                 "-fflags",
-                "+genpts+igndts+discardcorrupt",
+                "+discardcorrupt",
                 "-f",
                 "concat",
                 "-safe",
@@ -932,39 +1043,154 @@ def concat_media_files(input_paths: list[Path], output_path: Path) -> Path:
         return output_path
     finally:
         concat_list.unlink(missing_ok=True)
-        shutil.rmtree(audfix_dir, ignore_errors=True)
+        shutil.rmtree(intro_scratch, ignore_errors=True)
 
 
-async def async_concat_media_files(input_paths: list[Path], output_path: Path) -> Path:
-    return await asyncio.to_thread(concat_media_files, input_paths, output_path)
+async def async_concat_media_files(
+    input_paths: list[Path],
+    output_path: Path,
+    *,
+    intro_store: IntroFingerprintStore | None = None,
+    video_id: str = "",
+) -> Path:
+    return await asyncio.to_thread(
+        concat_media_files,
+        input_paths,
+        output_path,
+        intro_store=intro_store,
+        video_id=video_id,
+    )
 
 
-def concat_to_mp4(input_paths: list[Path], output_path: Path) -> Path:
-    """Losslessly concatenate and remux MKV/TS parts into a faststart MP4 file (with Tier 4 normalize fallback)."""
+def _split_parts_by_video_spec(
+    paths: list[Path],
+    details: list[dict[str, Any]],
+) -> list[tuple[list[Path], list[dict[str, Any]]]]:
+    """Group contiguous parts sharing compatible video resolution & SPS/PPS for lossless split mode."""
+    groups: list[tuple[list[Path], list[dict[str, Any]]]] = []
+    for p, d in zip(paths, details):
+        if not groups:
+            groups.append(([p], [d]))
+            continue
+        compat, _ = video_specs_compatible(groups[-1][1][-1], d)
+        if compat:
+            groups[-1][0].append(p)
+            groups[-1][1].append(d)
+        else:
+            groups.append(([p], [d]))
+    return groups
+
+
+def concat_to_mp4(
+    input_paths: list[Path],
+    output_path: Path,
+    *,
+    intro_store: IntroFingerprintStore | None = None,
+    video_id: str = "",
+    auto_repair_sanity: bool = True,
+    mid_stream_policy: str = "normalize",
+) -> Path:
+    """
+    3-Layer Safe Lossless Concat & Remux to +faststart MP4:
+      - Layer 1: Fingerprint Blacklist/Auto-learn + Probe Mismatch Gate + Surgical In-band Intro Strip
+      - Layer 2: Uniform SPS/PPS & Resolution Gate, IDR Keyframe & Audio 0.000s Alignment, Container-to-Container
+                 remux (NEVER raw `-f h264` and NEVER `+igndts`), preserving B-pyramid `ctts` (PTS) 100% intact
+      - Layer 3: Fast (<0.5s) Post-Merge Sanity Check on MP4 header vs mid-frame resolution & ~30 decoded frame PTS
+                 monotonicity, with automatic H.264 POC `ctts` rebuild recovery
+    """
     valid = [p for p in input_paths if p.is_file() and p.stat().st_size > 0]
     if not valid:
         raise RuntimeError("Không có file hợp lệ để ghép MP4.")
     if not shutil.which("ffmpeg"):
         raise RuntimeError("Không tìm thấy ffmpeg trên hệ thống.")
     valid, valid_details = _filter_readable_media_files_with_details(valid)
-    total_dur = sum((float(d.get("duration") or 0.0) for d in valid_details), 0.0)
-    total_in_bytes = sum((int(d.get("size") or 0) for d in valid_details), 0) or sum((p.stat().st_size for p in valid), 0)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    if _has_heterogeneous_video_streams(valid_details):
-        return _normalize_parts_and_concat_mp4(valid, output_path, preprobed_details=valid_details)
-
     audfix_dir = output_path.parent / f".audfix_{output_path.stem}"
-    concat_inputs = valid
+    intro_scratch_dir = output_path.parent / f".intro_guard_{output_path.stem}"
     concat_list = output_path.parent / f".concat_{output_path.stem}.txt"
 
-    part_label = f"Đang ghép {len(valid)} phần sang MP4" if len(valid) > 1 else f"Đang chuyển sang MP4 ({output_path.name})"
     try:
+        # Layer 1 + Layer 2 IDR/Audio Alignment
+        ctx_pair = _INTRO_GUARD_CTX.get()
+        eff_store = intro_store or (ctx_pair[0] if ctx_pair else None)
+        eff_vid = video_id or (ctx_pair[1] if ctx_pair else "") or output_path.stem
+        if valid_details:
+            filt = filter_intro_and_align_parts(
+                valid,
+                valid_details,
+                scratch_dir=intro_scratch_dir,
+                video_id=eff_vid,
+                intro_store=eff_store,
+            )
+            for dp in filt.dropped_intro_parts:
+                _record_skipped_part(Path(dp["path"]), dp["reason"])
+            if filt.dropped_intro_parts:
+                _emit_merge_progress(
+                    0.085,
+                    f"Đã tự động lọc bỏ {len(filt.dropped_intro_parts)} part intro khác chuẩn ở đầu...",
+                )
+            if filt.kept_paths:
+                valid = filt.kept_paths
+                valid_details = filt.kept_specs
+
+        total_dur = sum((float(d.get("duration") or 0.0) for d in valid_details), 0.0)
+        total_in_bytes = sum((int(d.get("size") or 0) for d in valid_details), 0) or sum(
+            (p.stat().st_size for p in valid if p.is_file()), 0
+        )
+
+        # Layer 2: Handle genuine mid-stream resolution / SPS-PPS switch (never blind `-c copy` into 1 MP4!)
+        if _has_heterogeneous_video_streams(valid_details):
+            if str(mid_stream_policy or "normalize").strip().lower() == "split":
+                spec_groups = _split_parts_by_video_spec(valid, valid_details)
+                produced: list[Path] = []
+                for g_idx, (g_paths, _g_specs) in enumerate(spec_groups, start=1):
+                    target_out = (
+                        output_path
+                        if g_idx == 1
+                        else output_path.with_name(f"{output_path.stem}_seg{g_idx:02d}{output_path.suffix}")
+                    )
+                    concat_to_mp4(
+                        g_paths,
+                        target_out,
+                        intro_store=intro_store,
+                        video_id=f"{video_id or output_path.stem}_seg{g_idx:02d}",
+                        auto_repair_sanity=auto_repair_sanity,
+                        mid_stream_policy="normalize",
+                    )
+                    produced.append(target_out)
+                return produced[0]
+
+            _normalize_parts_and_concat_mp4(valid, output_path, preprobed_details=valid_details)
+            _enforce_post_merge_mp4_sanity(
+                output_path,
+                source_paths=valid,
+                source_details=valid_details,
+                auto_repair=auto_repair_sanity,
+                allow_normalize_fallback=False,
+            )
+            return output_path
+
+        concat_inputs = valid
+        part_label = (
+            f"Đang ghép {len(valid)} phần sang MP4"
+            if len(valid) > 1
+            else f"Đang chuyển sang MP4 ({output_path.name})"
+        )
+
         if _has_heterogeneous_audio_presence(valid_details):
             try:
                 concat_inputs = _backfill_missing_audio_parts_in_place(valid, valid_details, audfix_dir)
             except Exception:
-                return _normalize_parts_and_concat_mp4(valid, output_path, preprobed_details=valid_details)
+                _normalize_parts_and_concat_mp4(valid, output_path, preprobed_details=valid_details)
+                _enforce_post_merge_mp4_sanity(
+                    output_path,
+                    source_paths=valid,
+                    source_details=valid_details,
+                    auto_repair=auto_repair_sanity,
+                    allow_normalize_fallback=False,
+                )
+                return output_path
 
         lines = []
         for p in concat_inputs:
@@ -986,6 +1212,10 @@ def concat_to_mp4(input_paths: list[Path], output_path: Path) -> Path:
             "0",
             "-i",
             str(concat_list),
+            "-map",
+            "0:v:0?",
+            "-map",
+            "0:a:0?",
             "-avoid_negative_ts",
             "make_zero",
             "-c",
@@ -1004,13 +1234,14 @@ def concat_to_mp4(input_paths: list[Path], output_path: Path) -> Path:
                 total_duration_sec=total_dur,
                 total_input_bytes=total_in_bytes,
                 frac_start=0.08,
-                frac_end=0.99,
+                frac_end=0.98,
                 part_current=len(valid),
                 part_total=len(valid),
                 has_faststart=True,
             )
         except Exception:
             output_path.unlink(missing_ok=True)
+            # Layer 2 Guard: NEVER use +igndts or raw -f h264 here — preserve B-pyramid PTS/DTS offsets!
             retry_cmd = [
                 "ffmpeg",
                 "-y",
@@ -1021,13 +1252,17 @@ def concat_to_mp4(input_paths: list[Path], output_path: Path) -> Path:
                 "-err_detect",
                 "ignore_err",
                 "-fflags",
-                "+genpts+igndts+discardcorrupt",
+                "+discardcorrupt",
                 "-f",
                 "concat",
                 "-safe",
                 "0",
                 "-i",
                 str(concat_list),
+                "-map",
+                "0:v:0?",
+                "-map",
+                "0:a:0?",
                 "-avoid_negative_ts",
                 "make_zero",
                 "-c",
@@ -1042,19 +1277,19 @@ def concat_to_mp4(input_paths: list[Path], output_path: Path) -> Path:
                 _run_ffmpeg_with_progress(
                     retry_cmd,
                     "FFmpeg concat MP4 (remux)",
-                    base_label=f"{part_label} (sửa timestamp)",
+                    base_label=f"{part_label} (lọc gói lỗi, giữ nguyên B-frame PTS)",
                     output_path=output_path,
                     total_duration_sec=total_dur,
                     total_input_bytes=total_in_bytes,
                     frac_start=0.08,
-                    frac_end=0.99,
+                    frac_end=0.98,
                     part_current=len(valid),
                     part_total=len(valid),
                     has_faststart=True,
                 )
             except Exception:
                 output_path.unlink(missing_ok=True)
-                # Tier 3: keep lossless video (-c:v copy) and convert audio to AAC if audio codec blocked MP4 muxing
+                # Tier 3: keep lossless video (-c:v copy, preserving B-pyramid PTS) and re-encode incompatible audio to AAC
                 audio_compat_cmd = [
                     "ffmpeg",
                     "-y",
@@ -1065,13 +1300,17 @@ def concat_to_mp4(input_paths: list[Path], output_path: Path) -> Path:
                     "-err_detect",
                     "ignore_err",
                     "-fflags",
-                    "+genpts+discardcorrupt",
+                    "+discardcorrupt",
                     "-f",
                     "concat",
                     "-safe",
                     "0",
                     "-i",
                     str(concat_list),
+                    "-map",
+                    "0:v:0?",
+                    "-map",
+                    "0:a:0?",
                     "-avoid_negative_ts",
                     "make_zero",
                     "-c:v",
@@ -1093,25 +1332,51 @@ def concat_to_mp4(input_paths: list[Path], output_path: Path) -> Path:
                         total_duration_sec=total_dur,
                         total_input_bytes=total_in_bytes,
                         frac_start=0.08,
-                        frac_end=0.99,
+                        frac_end=0.98,
                         part_current=len(valid),
                         part_total=len(valid),
                         has_faststart=True,
                     )
                 except Exception:
                     output_path.unlink(missing_ok=True)
-                    # Tier 4: normalize differing resolutions/codecs/timestamps across parts instead of failing
                     _normalize_parts_and_concat_mp4(valid, output_path, preprobed_details=valid_details)
+
         if not output_path.is_file() or output_path.stat().st_size == 0:
             raise RuntimeError("FFmpeg tạo ra file MP4 rỗng.")
+
+        # Layer 3: Automatic Post-Merge Sanity Check (<0.5s) + H.264 POC `ctts` recovery
+        _enforce_post_merge_mp4_sanity(
+            output_path,
+            source_paths=valid,
+            source_details=valid_details,
+            auto_repair=auto_repair_sanity,
+            allow_normalize_fallback=True,
+        )
         return output_path
     finally:
         concat_list.unlink(missing_ok=True)
         shutil.rmtree(audfix_dir, ignore_errors=True)
+        shutil.rmtree(intro_scratch_dir, ignore_errors=True)
 
 
-async def async_concat_to_mp4(input_paths: list[Path], output_path: Path) -> Path:
-    return await asyncio.to_thread(concat_to_mp4, input_paths, output_path)
+async def async_concat_to_mp4(
+    input_paths: list[Path],
+    output_path: Path,
+    *,
+    intro_store: IntroFingerprintStore | None = None,
+    video_id: str = "",
+    auto_repair_sanity: bool = True,
+    mid_stream_policy: str = "normalize",
+) -> Path:
+    return await asyncio.to_thread(
+        concat_to_mp4,
+        input_paths,
+        output_path,
+        intro_store=intro_store,
+        video_id=video_id,
+        auto_repair_sanity=auto_repair_sanity,
+        mid_stream_policy=mid_stream_policy,
+    )
 
 
 @dataclass
@@ -1122,6 +1387,16 @@ class PendingFragment:
     signature: str
 
 
+def _parse_sig_pixels(sig: str) -> int:
+    for token in str(sig or "").split("|"):
+        if ":" in token and "x" in token:
+            dims = token.split(":", 1)[1]
+            parts = dims.split("x", 1)
+            if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                return int(parts[0]) * int(parts[1])
+    return 0
+
+
 class PartCoalescer:
     """
     Buffer các mảnh vỡ quá ngắn (< min_part_seconds, ví dụ do rớt mạng sau 20s)
@@ -1129,10 +1404,22 @@ class PartCoalescer:
     trước khi upload lên Drive.
     """
 
-    def __init__(self, min_part_seconds: int = MIN_PART_SECONDS, target_part_seconds: int = 1800) -> None:
+    def __init__(
+        self,
+        min_part_seconds: int = MIN_PART_SECONDS,
+        target_part_seconds: int = 1800,
+        *,
+        drop_leading_intro: bool = False,
+        max_intro_seconds: float = DEFAULT_MAX_INTRO_SECONDS,
+        on_intro_dropped: Callable[[PendingFragment, str], None] | None = None,
+    ) -> None:
         self.min_part_seconds = max(10, int(min_part_seconds))
         self.target_part_seconds = max(self.min_part_seconds, int(target_part_seconds))
+        self.drop_leading_intro = bool(drop_leading_intro)
+        self.max_intro_seconds = float(max_intro_seconds)
+        self.on_intro_dropped = on_intro_dropped
         self.pending: list[PendingFragment] = []
+        self._emitted_group_count: int = 0
 
     @property
     def pending_duration(self) -> float:
@@ -1149,10 +1436,32 @@ class PartCoalescer:
         """
         ready_groups: list[list[PendingFragment]] = []
 
-        # Signature mismatch (e.g. model switched 1080p -> 720p): flush previous buffer first
+        # Signature mismatch (e.g. model switched 1080p -> 720p, OR leading 480p intro -> 1080p main stream):
         if self.pending and frag.signature and self.current_signature and frag.signature != self.current_signature:
-            ready_groups.append(self.pending)
-            self.pending = []
+            prev_px = _parse_sig_pixels(self.current_signature)
+            next_px = _parse_sig_pixels(frag.signature)
+            is_leading_lowres_bumper = (
+                self.drop_leading_intro
+                and self._emitted_group_count == 0
+                and self.pending_duration <= self.max_intro_seconds + 5.0
+                and (
+                    (prev_px > 0 and next_px > prev_px)
+                    or (frag.duration >= max(self.min_part_seconds * 0.5, self.max_intro_seconds))
+                )
+            )
+            if is_leading_lowres_bumper:
+                dropped_frags = self.pending
+                self.pending = []
+                if self.on_intro_dropped is not None:
+                    for df in dropped_frags:
+                        try:
+                            self.on_intro_dropped(df, f"leading_stream_mismatch({df.signature}->{frag.signature})")
+                        except Exception:
+                            pass
+            else:
+                ready_groups.append(self.pending)
+                self._emitted_group_count += 1
+                self.pending = []
 
         self.pending.append(frag)
 
@@ -1163,6 +1472,7 @@ class PartCoalescer:
             frag.duration >= self.min_part_seconds or self.pending_duration >= self.target_part_seconds
         ):
             ready_groups.append(self.pending)
+            self._emitted_group_count += 1
             self.pending = []
 
         return ready_groups

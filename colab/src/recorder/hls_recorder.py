@@ -14,6 +14,13 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from ..config import BASE_DIR, DEFAULT_SPLIT_MINUTES, ENV_NAME, IS_COLAB, IS_KAGGLE, MIN_PART_SECONDS, SESSION_GAP_MINUTES
+from ..intro_guard import (
+    DEFAULT_MAX_INTRO_SECONDS,
+    IntroFingerprintStore,
+    PlaylistIntroAnalysis,
+    analyze_hls_playlist_for_intro,
+    compute_segment_fingerprint,
+)
 from ..merger import (
     PartCoalescer,
     PendingFragment,
@@ -23,6 +30,7 @@ from ..merger import (
     collect_skipped_parts,
     format_eta_vi,
     get_disk_free,
+    intro_guard_context,
     merge_progress_callback,
     probe_media_info,
     should_skip_merge_due_to_space,
@@ -68,10 +76,14 @@ def _get_ffmpeg_hls_extra_args() -> list[str]:
 
 
 def _should_keep_sources_on_skip(skipped_parts: list[dict[str, Any]], total_bytes: int) -> bool:
-    if not skipped_parts:
+    # Intentionally stripped leading intro parts (`reason` starting with `intro_`) are expected cleanup, not lost data
+    unexpected = [
+        sp for sp in (skipped_parts or []) if not str(sp.get("reason") or "").startswith("intro_")
+    ]
+    if not unexpected:
         return False
-    sizable = [sp for sp in skipped_parts if int(sp.get("size") or 0) >= 5 * 1024 * 1024]
-    skipped_bytes = sum(int(sp.get("size") or 0) for sp in skipped_parts)
+    sizable = [sp for sp in unexpected if int(sp.get("size") or 0) >= 5 * 1024 * 1024]
+    skipped_bytes = sum(int(sp.get("size") or 0) for sp in unexpected)
     return bool(sizable and skipped_bytes >= max(5 * 1024 * 1024, int(total_bytes * 0.05)))
 
 
@@ -215,10 +227,15 @@ class RecordJobManager:
         session_manager: SmartSessionManager | None = None,
         drive_pool: DriveAccountPool | None = None,
         drive_uploader: DriveUploader | None = None,
+        intro_store: IntroFingerprintStore | None = None,
     ) -> None:
         self.session_manager = session_manager or SmartSessionManager()
         self.drive_pool = drive_pool or DriveAccountPool()
         self.drive_uploader = drive_uploader or DriveUploader()
+        self.intro_store = intro_store or IntroFingerprintStore(
+            db_path=self.session_manager.sessions_dir.parent / "intro_fingerprints.json"
+        )
+        self.playlist_fetch_fn: Callable[[str, dict[str, str], str], Awaitable[str | None]] | None = None
         self.jobs: dict[str, RecordJobState] = {}
         self._tasks: dict[str, asyncio.Task] = {}
         self._coalescers: dict[str, PartCoalescer] = {}
@@ -309,14 +326,92 @@ class RecordJobManager:
         for job in self.jobs.values():
             job.retry_event.set()
 
-    def _get_coalescer(self, session_id: str, options: dict[str, Any]) -> PartCoalescer:
+    def _get_coalescer(
+        self,
+        session_id: str,
+        options: dict[str, Any],
+        job: RecordJobState | None = None,
+    ) -> PartCoalescer:
         if session_id not in self._coalescers:
             min_sec = int(options.get("minPartSeconds") or MIN_PART_SECONDS)
             split_mode = str(options.get("splitMode") or "time")
             split_time_min = int(options.get("splitTime") or DEFAULT_SPLIT_MINUTES)
             target_sec = max(min_sec, split_time_min * 60) if split_mode == "time" else max(min_sec, 1800)
-            self._coalescers[session_id] = PartCoalescer(min_part_seconds=min_sec, target_part_seconds=target_sec)
+
+            def _on_intro_dropped(dropped_frag: PendingFragment, reason: str) -> None:
+                fp = compute_segment_fingerprint(dropped_frag.path)
+                if fp is not None:
+                    self.intro_store.observe_leading_segment(fp, session_id, mismatch_with_main=True)
+                dropped_frag.path.unlink(missing_ok=True)
+                if job is not None:
+                    job.log(
+                        f"[Intro Guard ✓] Đã tự động loại bỏ đoạn intro đầu luồng khác chuẩn "
+                        f"({dropped_frag.path.name}, {dropped_frag.duration:.1f}s, {reason}) và ghi nhớ fingerprint vào Blacklist."
+                    )
+
+            self._coalescers[session_id] = PartCoalescer(
+                min_part_seconds=min_sec,
+                target_part_seconds=target_sec,
+                drop_leading_intro=True,
+                on_intro_dropped=_on_intro_dropped,
+            )
         return self._coalescers[session_id]
+
+    async def _preflight_hls_playlist_intro(
+        self,
+        quality_url: str,
+        headers: dict[str, str],
+        proxy_url: str = "",
+    ) -> PlaylistIntroAnalysis | None:
+        """
+        Layer 1.1: Inspect HLS .m3u8 manifest right before launching FFmpeg to skip leading
+        #EXT-X-DISCONTINUITY / #EXT-X-MAP intro bumpers without downloading them.
+        """
+        raw_u = str(quality_url or "").strip()
+        if not raw_u:
+            return None
+        m3u8_text: str | None = None
+        if raw_u.lower().endswith(".m3u8") and Path(raw_u).is_file():
+            try:
+                m3u8_text = Path(raw_u).read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                m3u8_text = None
+        elif self.playlist_fetch_fn is not None and ".m3u8" in raw_u.lower():
+            try:
+                m3u8_text = await asyncio.wait_for(
+                    self.playlist_fetch_fn(raw_u, headers, proxy_url),
+                    timeout=3.5,
+                )
+            except Exception:
+                m3u8_text = None
+        if not m3u8_text:
+            return None
+        return analyze_hls_playlist_for_intro(m3u8_text, raw_u)
+
+    def _is_recorded_fragment_blacklisted_intro(
+        self,
+        file_path: Path,
+        probed_info: dict[str, Any],
+        session_id: str,
+        coalescer: PartCoalescer,
+    ) -> tuple[bool, str]:
+        """
+        Layer 1.2: Check leading recorded fragments (<= 30s, before first main part is emitted)
+        against the cross-video IntroFingerprintStore (Blacklist + Auto-learn).
+        """
+        if coalescer._emitted_group_count > 0:
+            return False, ""
+        dur = float(probed_info.get("duration") or 0.0)
+        if dur <= 0.0 or dur > DEFAULT_MAX_INTRO_SECONDS + 5.0:
+            return False, ""
+        is_bl, bl_reason, fp = self.intro_store.is_file_blacklisted(file_path)
+        if is_bl:
+            return True, bl_reason
+        if fp is not None and dur <= DEFAULT_MAX_INTRO_SECONDS:
+            auto_bl, auto_reason = self.intro_store.observe_leading_segment(fp, session_id, mismatch_with_main=False)
+            if auto_bl:
+                return True, auto_reason
+        return False, ""
 
     def _session_lock(self, session_id: str) -> asyncio.Lock:
         if session_id not in self._session_locks:
@@ -905,7 +1000,9 @@ class RecordJobManager:
                                     await self._emit("progress", job)
 
                                 skipped_parts: list[dict[str, Any]] = []
-                                with collect_skipped_parts() as _skipped_bucket:
+                                with collect_skipped_parts() as _skipped_bucket, intro_guard_context(
+                                    self.intro_store, video_id=sess.session_id
+                                ):
                                     if want_mp4:
                                         try:
                                             async with self._concat_sem:
@@ -921,11 +1018,16 @@ class RecordJobManager:
                                     skipped_parts = list(_skipped_bucket)
                                 merged_output_name = full_video_name
                                 keep_sources = _should_keep_sources_on_skip(skipped_parts, total_est_bytes)
-                                if skipped_parts and job:
+                                intro_dropped = [sp for sp in skipped_parts if str(sp.get("reason") or "").startswith("intro_")]
+                                corrupt_skipped = [sp for sp in skipped_parts if not str(sp.get("reason") or "").startswith("intro_")]
+                                if intro_dropped and job:
+                                    intro_desc = ", ".join(str(sp.get("fileName")) for sp in intro_dropped[:3])
+                                    job.log(f"[Intro Guard ✓] Đã tự động lọc bỏ {len(intro_dropped)} part intro ở đầu khi ghép: {intro_desc}")
+                                if corrupt_skipped and job:
                                     skipped_desc = ", ".join(
-                                        f"{sp.get('fileName')} ({sp.get('size', 0)}B)" for sp in skipped_parts[:3]
+                                        f"{sp.get('fileName')} ({sp.get('size', 0)}B)" for sp in corrupt_skipped[:3]
                                     )
-                                    job.log(f"[Merge] ⚠ Đã tự động bỏ qua {len(skipped_parts)} part hỏng/rỗng: {skipped_desc}")
+                                    job.log(f"[Merge] ⚠ Đã tự động bỏ qua {len(corrupt_skipped)} part hỏng/rỗng: {skipped_desc}")
                                     if keep_sources:
                                         job.log("[Cleanup Guard] Giữ nguyên folder part gốc trên Drive vì có part dung lượng lớn (>=5MB) bị bỏ qua.")
 
@@ -1274,7 +1376,7 @@ class RecordJobManager:
             await self._emit("error", job)
             return
 
-        coalescer = self._get_coalescer(sess.session_id, job.options)
+        coalescer = self._get_coalescer(sess.session_id, job.options, job=job)
         raw_dir = Path(sess.local_dir) / "raw"
         raw_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1379,6 +1481,30 @@ class RecordJobManager:
                 hdr_lines = "".join(f"{k}: {v}\r\n" for k, v in job.headers.items() if k.lower() != "user-agent")
 
                 hls_extra_args = _get_ffmpeg_hls_extra_args()
+                live_start_idx = "-9999"
+                pl_intro = await self._preflight_hls_playlist_intro(
+                    job.quality_url,
+                    job.headers,
+                    proxy_url=raw_proxy,
+                )
+                if pl_intro is not None and pl_intro.has_intro:
+                    if pl_intro.only_intro_present:
+                        job.log(
+                            f"[Intro Guard] Playlist hiện chỉ chứa đoạn intro ngắn ({pl_intro.intro_duration:.1f}s, "
+                            f"{pl_intro.reason}) -> tạm bỏ qua và lấy lại luồng chính..."
+                        )
+                        await self._emit("progress", job)
+                        job.quality_url = ""
+                        await asyncio.sleep(2.0)
+                        continue
+                    if pl_intro.recommended_live_start_index is not None:
+                        live_start_idx = str(pl_intro.recommended_live_start_index)
+                        job.log(
+                            f"[Intro Guard ✓] Phát hiện {pl_intro.intro_segment_count} segment intro đầu playlist "
+                            f"({pl_intro.intro_duration:.1f}s, {pl_intro.reason}) -> bỏ qua ngay từ manifest (live_start_index={live_start_idx})!"
+                        )
+                        await self._emit("progress", job)
+
                 cmd = [
                     "ffmpeg",
                     "-y",
@@ -1397,7 +1523,7 @@ class RecordJobManager:
                     "-http_persistent", "1",
                     "-rw_timeout", "25000000",
                     *hls_extra_args,
-                    "-live_start_index", "-9999",
+                    "-live_start_index", live_start_idx,
                     "-fflags", "+genpts+discardcorrupt",
                     "-i", job.quality_url,
                     "-codec", "copy",
@@ -1473,6 +1599,20 @@ class RecordJobManager:
                                 closed_file.unlink(missing_ok=True)
                                 if int(info.get("size") or 0) > 0:
                                     job.log(f"[Smart Filter] Bỏ qua mảnh lỗi/không đọc được ({closed_file.name}, {info.get('error', 'invalid')}).")
+                                continue
+                            is_intro_hit, intro_reason = await asyncio.to_thread(
+                                self._is_recorded_fragment_blacklisted_intro,
+                                closed_file,
+                                info,
+                                sess.session_id,
+                                coalescer,
+                            )
+                            if is_intro_hit:
+                                closed_file.unlink(missing_ok=True)
+                                job.log(
+                                    f"[Intro Guard ✓] Đã nhận diện & loại bỏ ngay đoạn intro ({closed_file.name}, "
+                                    f"{float(info.get('duration') or 0.0):.1f}s, {intro_reason}) — không đưa vào danh sách upload/merge!"
+                                )
                                 continue
                             frag = PendingFragment(
                                 path=closed_file,
@@ -1606,6 +1746,20 @@ class RecordJobManager:
                         remaining.unlink(missing_ok=True)
                         if int(info.get("size") or 0) > 0:
                             job.log(f"[Smart Filter] Bỏ qua mảnh lỗi/không đọc được ({remaining.name}, {info.get('error', 'invalid')}).")
+                        continue
+                    is_intro_rem, intro_rem_reason = await asyncio.to_thread(
+                        self._is_recorded_fragment_blacklisted_intro,
+                        remaining,
+                        info,
+                        sess.session_id,
+                        coalescer,
+                    )
+                    if is_intro_rem:
+                        remaining.unlink(missing_ok=True)
+                        job.log(
+                            f"[Intro Guard ✓] Đã nhận diện & loại bỏ ngay đoạn intro ({remaining.name}, "
+                            f"{float(info.get('duration') or 0.0):.1f}s, {intro_rem_reason}) — không đưa vào danh sách upload/merge!"
+                        )
                         continue
                     frag = PendingFragment(
                         path=remaining,
@@ -1946,7 +2100,9 @@ class RecordJobManager:
                 await self._emit("progress", job)
 
                 try:
-                    with merge_progress_callback(on_conv_ffmpeg_prog):
+                    with merge_progress_callback(on_conv_ffmpeg_prog), intro_guard_context(
+                        self.intro_store, video_id=job.session_id or job.job_id
+                    ):
                         await async_concat_to_mp4([local_src], mp4_path)
                 except Exception:
                     await asyncio.to_thread(
@@ -2343,7 +2499,9 @@ class RecordJobManager:
                 job.log(f"[Phase 2] Đang ghép {len(downloaded)} phần -> {parent_rel}/{mp4_name}...")
                 await self._emit("progress", job)
 
-                with collect_skipped_parts() as _skipped_bucket:
+                with collect_skipped_parts() as _skipped_bucket, intro_guard_context(
+                    self.intro_store, video_id=session_id or job.job_id
+                ):
                     if want_mkv:
                         with merge_progress_callback(on_merge_ffmpeg_prog):
                             await async_concat_media_files(downloaded, mp4_path)
@@ -2364,10 +2522,16 @@ class RecordJobManager:
                     skipped_parts = list(_skipped_bucket)
 
             if skipped_parts:
-                skipped_desc = ", ".join(
-                    f"{sp.get('fileName')} ({sp.get('size', 0)}B)" for sp in skipped_parts[:3]
-                )
-                job.log(f"[Phase 2] ⚠ Đã tự động bỏ qua {len(skipped_parts)} part hỏng/rỗng khi ghép: {skipped_desc}")
+                intro_dropped = [sp for sp in skipped_parts if str(sp.get("reason") or "").startswith("intro_")]
+                corrupt_skipped = [sp for sp in skipped_parts if not str(sp.get("reason") or "").startswith("intro_")]
+                if intro_dropped:
+                    intro_desc = ", ".join(str(sp.get("fileName")) for sp in intro_dropped[:3])
+                    job.log(f"[Intro Guard ✓] Đã tự động lọc bỏ {len(intro_dropped)} part intro khác chuẩn ở đầu: {intro_desc}")
+                if corrupt_skipped:
+                    skipped_desc = ", ".join(
+                        f"{sp.get('fileName')} ({sp.get('size', 0)}B)" for sp in corrupt_skipped[:3]
+                    )
+                    job.log(f"[Phase 2] ⚠ Đã tự động bỏ qua {len(corrupt_skipped)} part hỏng/rỗng khi ghép: {skipped_desc}")
                 if _should_keep_sources_on_skip(skipped_parts, bytes_acc):
                     delete_source_parts = False
                     job.log(

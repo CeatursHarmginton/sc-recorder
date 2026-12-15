@@ -11,6 +11,7 @@ from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlsplit, urlunsp
 
 import httpx
 
+from .intro_guard import analyze_hls_playlist_for_intro
 from .proxy_pool import FIRST_WINNER_RACE_COUNTRIES, GeoProxyPool, mask_proxy_url
 
 CHROME_UA = (
@@ -31,7 +32,7 @@ except Exception:
 
 
 def is_valid_live_hls_playlist(text: str) -> bool:
-    """Reject Stripchat Mouflon CPA VOD advert stubs (#EXT-X-MOUFLON-ADVERT / #EXT-X-ENDLIST)."""
+    """Reject Stripchat Mouflon CPA VOD advert stubs (#EXT-X-MOUFLON-ADVERT / #EXT-X-ENDLIST) and pure-intro playlists."""
     if not text or "#EXTM3U" not in text:
         return False
     if "#EXT-X-MOUFLON-ADVERT" in text or "/cpa/" in text:
@@ -40,6 +41,10 @@ def is_valid_live_hls_playlist(text: str) -> bool:
         "#EXT-X-PLAYLIST-TYPE:VOD" in text or "#EXT-X-ENDLIST" in text
     ):
         return False
+    if "#EXT-X-STREAM-INF" not in text:
+        analysis = analyze_hls_playlist_for_intro(text)
+        if analysis.only_intro_present:
+            return False
     return True
 
 

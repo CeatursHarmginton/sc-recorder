@@ -1,0 +1,618 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+COLAB_ROOT = Path(__file__).resolve().parents[1]
+if str(COLAB_ROOT) not in sys.path:
+    sys.path.insert(0, str(COLAB_ROOT))
+
+import src.merger as merger_mod  # noqa: E402
+from src.intro_guard import (  # noqa: E402
+    IntroFingerprintStore,
+    Mp4SanityCheckError,
+    analyze_hls_playlist_for_intro,
+    compute_segment_fingerprint,
+    probe_detailed_stream_spec,
+    rebuild_mp4_ctts_from_h264_poc,
+    verify_mp4_sanity,
+)
+from src.merger import (  # noqa: E402
+    PartCoalescer,
+    PendingFragment,
+    collect_skipped_parts,
+    concat_to_mp4,
+    get_last_mp4_sanity_report,
+)
+from src.providers.drive_uploader import DriveAccountPool  # noqa: E402
+from src.recorder.hls_recorder import RecordJobManager  # noqa: E402
+from src.session_manager import SmartSessionManager  # noqa: E402
+
+
+def _require_ffmpeg() -> None:
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("ffmpeg and ffprobe are required for real H.264 B-pyramid stream tests")
+
+
+def _encode_intro_clip(
+    out_path: Path,
+    *,
+    duration: float = 2.0,
+    with_jingle_audio: bool = True,
+    fmt: str = "mpegts",
+) -> Path:
+    """
+    Encode a fixed 640x480 H.264 High@L3.0 refs=1 bf=0 intro bumper
+    (either silent or with a distinct 1000 Hz CBR jingle audio track).
+    """
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        f"testsrc=duration={duration}:size=640x480:rate=30",
+    ]
+    if with_jingle_audio:
+        cmd.extend([
+            "-f",
+            "lavfi",
+            "-i",
+            f"sine=frequency=1000:sample_rate=44100:duration={duration}",
+        ])
+    cmd.extend([
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-profile:v",
+        "high",
+        "-level:v",
+        "3.0",
+        "-x264-params",
+        "ref=1:bframes=0:keyint=30:min-keyint=30",
+        "-pix_fmt",
+        "yuv420p",
+    ])
+    if with_jingle_audio:
+        cmd.extend(["-c:a", "aac", "-b:a", "96k", "-ar", "44100", "-ac", "2"])
+    cmd.extend(["-f", fmt, str(out_path)])
+    subprocess.run(cmd, check=True)
+    return out_path
+
+
+def _encode_bpyramid_main_part(
+    out_path: Path,
+    *,
+    duration: float = 3.0,
+    width: int = 1920,
+    height: int = 1080,
+    freq: int = 440,
+    fmt: str = "mpegts",
+) -> Path:
+    """
+    Encode a 1920x1080 H.264 High@L4.0 main video segment with B-pyramid compression
+    (`bframes=3:b-pyramid=normal:ref=4`, `max_num_reorder_frames=2`, decode order I0, P4, B2, b1, b3).
+    """
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        f"testsrc2=duration={duration}:size={width}x{height}:rate=30",
+        "-f",
+        "lavfi",
+        "-i",
+        f"sine=frequency={freq}:sample_rate=48000:duration={duration}",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-profile:v",
+        "high",
+        "-level:v",
+        "4.0",
+        "-x264-params",
+        "bframes=3:b-pyramid=normal:ref=4:keyint=30:min-keyint=30:open-gop=0",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        "-ar",
+        "48000",
+        "-ac",
+        "2",
+        "-f",
+        fmt,
+        str(out_path),
+    ]
+    subprocess.run(cmd, check=True)
+    return out_path
+
+
+def _decode_all_frame_pts(mp4_path: Path) -> list[float]:
+    out = subprocess.check_output(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "frame=pts_time",
+            "-of",
+            "json",
+            str(mp4_path),
+        ],
+        text=True,
+        timeout=20,
+    )
+    frames = (json.loads(out or "{}")).get("frames") or []
+    return [float(fr["pts_time"]) for fr in frames if fr.get("pts_time") is not None]
+
+
+# ==============================================================================
+# 1. Layer 1.1: HLS Playlist / Manifest Intro Detection
+# ==============================================================================
+
+
+def test_hls_manifest_detects_discontinuity_ext_x_map_and_domain_mismatch() -> None:
+    # Case A: #EXT-X-DISCONTINUITY after 12s intro bumper
+    m3u8_disc = "\n".join([
+        "#EXTM3U",
+        "#EXT-X-VERSION:3",
+        "#EXT-X-TARGETDURATION:6",
+        "#EXTINF:6.0,",
+        "https://cdn-ads.example.com/bumper/intro_00.ts",
+        "#EXTINF:6.0,",
+        "https://cdn-ads.example.com/bumper/intro_01.ts",
+        "#EXT-X-DISCONTINUITY",
+        "#EXTINF:4.0,",
+        "https://media-hls.doppiocdn.org/b-hls-12/998877/seg_100.ts",
+        "#EXTINF:4.0,",
+        "https://media-hls.doppiocdn.org/b-hls-12/998877/seg_101.ts",
+        "#EXTINF:4.0,",
+        "https://media-hls.doppiocdn.org/b-hls-12/998877/seg_102.ts",
+    ])
+    res_disc = analyze_hls_playlist_for_intro(m3u8_disc)
+    assert res_disc.is_media_playlist is True
+    assert res_disc.has_intro is True
+    assert res_disc.only_intro_present is False
+    assert res_disc.intro_segment_count == 2
+    assert res_disc.intro_duration == pytest.approx(12.0)
+    assert res_disc.main_segment_count == 3
+    assert res_disc.recommended_live_start_index == -3
+    assert "discontinuity_short_bumper" in res_disc.reason
+
+    # Case B: fMP4 #EXT-X-MAP init segment change without explicit discontinuity tag
+    m3u8_map = "\n".join([
+        "#EXTM3U",
+        "#EXT-X-VERSION:7",
+        '#EXT-X-MAP:URI="init_640x480_intro.mp4"',
+        "#EXTINF:10.5,",
+        "intro_part0.m4s",
+        '#EXT-X-MAP:URI="init_1920x1080_main.mp4"',
+        "#EXTINF:4.0,",
+        "chunk_001.m4s",
+        "#EXTINF:4.0,",
+        "chunk_002.m4s",
+    ])
+    res_map = analyze_hls_playlist_for_intro(
+        m3u8_map,
+        playlist_url="https://media-hls.doppiocdn.org/b-hls-05/12345/12345.m3u8",
+    )
+    assert res_map.has_intro is True
+    assert res_map.intro_segment_count == 1
+    assert res_map.main_segment_count == 2
+    assert res_map.recommended_live_start_index == -2
+    assert "ext_x_map_change" in res_map.reason
+
+    # Case C: Normal clean live HLS playlist -> no false positive!
+    m3u8_clean = "\n".join([
+        "#EXTM3U",
+        "#EXT-X-TARGETDURATION:4",
+        "#EXTINF:4.0,",
+        "seg_01.ts",
+        "#EXTINF:4.0,",
+        "seg_02.ts",
+        "#EXTINF:4.0,",
+        "seg_03.ts",
+    ])
+    res_clean = analyze_hls_playlist_for_intro(
+        m3u8_clean,
+        playlist_url="https://media-hls.doppiocdn.org/b-hls-05/12345/12345.m3u8",
+    )
+    assert res_clean.has_intro is False
+    assert res_clean.main_segment_count == 3
+
+
+@pytest.mark.asyncio
+async def test_recorder_preflight_skips_manifest_intro_via_live_start_index(tmp_path: Path, monkeypatch) -> None:
+    import src.recorder.hls_recorder as hr
+
+    sm = SmartSessionManager(base_sessions_dir=tmp_path / "sessions")
+    mgr = RecordJobManager(session_manager=sm)
+    hr._get_ffmpeg_hls_extra_args()
+
+    async def fake_fetch_m3u8(_url: str, _hdrs: dict, _proxy: str = "") -> str:
+        return "\n".join([
+            "#EXTM3U",
+            "#EXTINF:12.0,",
+            "https://ads.example/intro/bumper_480p.ts",
+            "#EXT-X-DISCONTINUITY",
+            "#EXTINF:4.0,",
+            "https://cdn.example/live/seg_10.ts",
+            "#EXTINF:4.0,",
+            "https://cdn.example/live/seg_11.ts",
+        ])
+
+    mgr.playlist_fetch_fn = fake_fetch_m3u8
+    captured_cmds: list[list[str]] = []
+
+    class CaptureCmdPopen:
+        def __init__(self, cmd, **kwargs):
+            captured_cmds.append(list(cmd))
+            self.stderr = None
+            mgr.stop_record("TestModel", finalize=False)
+
+        def poll(self):
+            return 0
+
+        def terminate(self):
+            pass
+
+        def wait(self):
+            return 0
+
+    monkeypatch.setattr(hr.subprocess, "Popen", CaptureCmdPopen)
+    job = mgr.start_record({
+        "username": "TestModel",
+        "platform": "stripchat",
+        "qualityUrl": "https://cdn.example/live/playlist.m3u8",
+        "qualityLabel": "1080p",
+    })
+    await asyncio.wait_for(mgr._tasks[job.job_id], timeout=5.0)
+
+    assert len(captured_cmds) == 1
+    cmd = captured_cmds[0]
+    ls_pos = cmd.index("-live_start_index")
+    # Must jump directly to -2 (the 2 main stream segments after #EXT-X-DISCONTINUITY), NOT -9999!
+    assert cmd[ls_pos + 1] == "-2"
+    assert any("Intro Guard" in ln and "live_start_index=-2" in ln for ln in job.logs)
+
+
+# ==============================================================================
+# 2. Layer 1.2 + 1.3 + Layer 2 + Layer 3: Full Integration Test
+#    [Repeated 640x480 High@L3.0 Intro] + [1920x1080 High@L4.0 B-pyramid Parts]
+# ==============================================================================
+
+
+def test_full_pipeline_strips_640x480_intro_preserves_1080p_bpyramid_ctts_and_autolearns_blacklist(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    _require_ffmpeg()
+
+    intro_ts = _encode_intro_clip(tmp_path / "000_intro_640x480.ts", duration=2.0, with_jingle_audio=True, fmt="mpegts")
+    main1_ts = _encode_bpyramid_main_part(tmp_path / "001_main_1080p.ts", duration=2.5, freq=440, fmt="mpegts")
+    main2_ts = _encode_bpyramid_main_part(tmp_path / "002_main_1080p.ts", duration=2.5, freq=554, fmt="mpegts")
+    main3_ts = _encode_bpyramid_main_part(tmp_path / "003_main_1080p.ts", duration=2.5, freq=659, fmt="mpegts")
+
+    # Sanity-check our test fixtures: main parts genuinely use H.264 High@L4.0 1920x1080 with B-pyramid (has_b_frames == 2)
+    intro_spec = probe_detailed_stream_spec(intro_ts)
+    main_spec = probe_detailed_stream_spec(main1_ts)
+    assert (intro_spec["width"], intro_spec["height"]) == (640, 480)
+    assert (main_spec["width"], main_spec["height"]) == (1920, 1080)
+    assert main_spec["has_b_frames"] == 2
+    assert intro_spec["sps_hex"] != main_spec["sps_hex"]
+
+    # Prove raw `-f concat -c copy` WITHOUT our pipeline corrupts the MP4 header to 640x480:
+    raw_list = tmp_path / "raw_broken_concat.txt"
+    raw_list.write_text("\n".join(f"file '{p.as_posix()}'" for p in (intro_ts, main1_ts, main2_ts)), encoding="utf-8")
+    raw_broken_mp4 = tmp_path / "raw_broken.mp4"
+    subprocess.run(
+        ["ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", str(raw_list), "-c", "copy", str(raw_broken_mp4)],
+        check=True,
+    )
+    broken_sanity = verify_mp4_sanity(raw_broken_mp4)
+    assert broken_sanity.ok is False
+    assert (broken_sanity.header_width, broken_sanity.header_height) == (640, 480)
+    assert (broken_sanity.frame_width, broken_sanity.frame_height) == (1920, 1080)
+
+    # Spy on _normalize_parts_and_concat_mp4 to prove our pipeline does 100% LOSSLESS `-c copy` (ZERO video re-encode!)
+    normalize_calls: list[bool] = []
+    orig_norm = merger_mod._normalize_parts_and_concat_mp4
+
+    def spy_norm(*args, **kwargs):
+        normalize_calls.append(True)
+        return orig_norm(*args, **kwargs)
+
+    monkeypatch.setattr(merger_mod, "_normalize_parts_and_concat_mp4", spy_norm)
+
+    store_db = tmp_path / "intro_fingerprints.json"
+    store = IntroFingerprintStore(db_path=store_db)
+
+    # --- VIDEO 1: First encounter with 640x480 intro + 1920x1080 B-pyramid main parts ---
+    out_video1 = tmp_path / "merged_video1_1080p.mp4"
+    with collect_skipped_parts() as skipped_v1:
+        res_path = concat_to_mp4(
+            [intro_ts, main1_ts, main2_ts, main3_ts],
+            out_video1,
+            intro_store=store,
+            video_id="session_video_1",
+            auto_repair_sanity=False,  # Must pass sanity check natively from lossless merge without needing repair!
+        )
+
+    assert res_path == out_video1
+    assert normalize_calls == [], "Must NOT re-encode 1080p main parts after stripping leading 640x480 intro!"
+    assert len(skipped_v1) == 1
+    assert skipped_v1[0]["fileName"] == "000_intro_640x480.ts"
+    assert "intro_probe_mismatch" in skipped_v1[0]["reason"]
+
+    # Verify MP4 Header is 1920x1080 High@L4.0 with has_b_frames=2 and exact main duration (~7.5s, NOT 9.5s!)
+    merged_spec = probe_detailed_stream_spec(out_video1)
+    assert (merged_spec["width"], merged_spec["height"]) == (1920, 1080)
+    assert merged_spec["has_b_frames"] == 2
+    assert merged_spec["sample_rate"] == 48000  # Intro's 44.1kHz jingle audio completely gone!
+    assert 7.2 <= merged_spec["duration"] <= 8.0
+
+    # Verify Layer 3 Post-Merge Sanity Check ran and 100% of decoded frames have strictly monotonic PTS!
+    last_report = get_last_mp4_sanity_report()
+    assert last_report is not None and last_report.ok is True
+    assert (last_report.header_width, last_report.header_height) == (1920, 1080)
+    assert last_report.pts_inversions == 0
+
+    all_pts = _decode_all_frame_pts(out_video1)
+    assert len(all_pts) >= 210  # ~7.5s * 30fps = ~225 frames
+    assert all_pts[0] == pytest.approx(0.0, abs=0.08)
+    for i in range(1, len(all_pts)):
+        assert all_pts[i] > all_pts[i - 1], f"PTS regression at frame {i}: {all_pts[i - 1]} -> {all_pts[i]}"
+
+    # --- VIDEO 2: Same intro remuxed into a DIFFERENT container (.mkv!) + MKV 1080p B-pyramid parts ---
+    # Reload store from disk to verify persistent cross-video & cross-container fingerprint blacklist!
+    reloaded_store = IntroFingerprintStore(db_path=store_db)
+    intro_mkv = tmp_path / "video2_part001_intro.mkv"
+    main1_mkv = tmp_path / "video2_part002_main.mkv"
+    main2_mkv = tmp_path / "video2_part003_main.mkv"
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(intro_ts), "-c", "copy", str(intro_mkv)], check=True)
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(main1_ts), "-c", "copy", str(main1_mkv)], check=True)
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(main2_ts), "-c", "copy", str(main2_mkv)], check=True)
+
+    is_bl, bl_reason, _ = reloaded_store.is_file_blacklisted(intro_mkv)
+    assert is_bl is True, "MKV remux of blacklisted TS intro must match container-agnostic SPS/PPS+IDR fingerprint!"
+    assert "spec_mismatch_with_main" in bl_reason
+
+    out_video2 = tmp_path / "merged_video2_from_mkv.mp4"
+    with collect_skipped_parts() as skipped_v2:
+        concat_to_mp4(
+            [intro_mkv, main1_mkv, main2_mkv],
+            out_video2,
+            intro_store=reloaded_store,
+            video_id="session_video_2",
+            auto_repair_sanity=False,
+        )
+
+    assert len(skipped_v2) == 1
+    assert "intro_fingerprint_blacklist" in skipped_v2[0]["reason"]
+    pts_v2 = _decode_all_frame_pts(out_video2)
+    assert len(pts_v2) >= 140
+    assert all(pts_v2[i] > pts_v2[i - 1] for i in range(1, len(pts_v2)))
+
+
+def test_auto_learns_same_resolution_repeated_intro_across_two_videos(tmp_path: Path) -> None:
+    """
+    Even if a short intro (<= 30s) has the EXACT SAME 1920x1080 B-pyramid codec parameters as the main video,
+    seeing that identical leading segment at the start of >= 2 distinct videos must auto-blacklist it!
+    """
+    _require_ffmpeg()
+
+    same_res_intro = _encode_bpyramid_main_part(tmp_path / "fixed_hd_intro.ts", duration=2.0, freq=880)
+    v1_body = _encode_bpyramid_main_part(tmp_path / "v1_body.ts", duration=3.5, freq=440)
+    v2_body = _encode_bpyramid_main_part(tmp_path / "v2_body.ts", duration=3.8, freq=520)
+
+    store = IntroFingerprintStore(db_path=tmp_path / "autolearn_db.json", auto_blacklist_min_videos=2)
+    fp = compute_segment_fingerprint(same_res_intro)
+    assert fp is not None
+
+    # Video 1 observes the leading segment -> not blacklisted yet (count=1)
+    concat_to_mp4([same_res_intro, v1_body], tmp_path / "v1.mp4", intro_store=store, video_id="vid_A")
+    assert store.is_blacklisted(fp)[0] is False
+
+    # Video 2 has the exact same leading segment -> auto-blacklisted immediately on sight (count=2) and stripped!
+    out_v2 = tmp_path / "v2.mp4"
+    with collect_skipped_parts() as skipped_v2:
+        concat_to_mp4([same_res_intro, v2_body], out_v2, intro_store=store, video_id="vid_B")
+
+    assert store.is_blacklisted(fp)[0] is True
+    assert len(skipped_v2) == 1
+    assert "intro_auto_learned" in skipped_v2[0]["reason"]
+    spec_v2 = probe_detailed_stream_spec(out_v2)
+    assert 3.5 <= spec_v2["duration"] <= 4.2  # Only v2_body remains!
+
+
+def test_part_coalescer_drops_leading_lowres_intro_before_drive_upload(tmp_path: Path) -> None:
+    """During live recording, PartCoalescer with drop_leading_intro=True drops a leading 480p intro when 1080p arrives."""
+    dropped_log: list[tuple[str, str]] = []
+    intro_f = tmp_path / "raw_001_intro.mkv"
+    main_f = tmp_path / "raw_002_main.mkv"
+    intro_f.write_bytes(b"intro")
+    main_f.write_bytes(b"main")
+
+    coalescer = PartCoalescer(
+        min_part_seconds=120,
+        target_part_seconds=360,
+        drop_leading_intro=True,
+        on_intro_dropped=lambda frag, reason: dropped_log.append((frag.path.name, reason)),
+    )
+    assert coalescer.push_fragment(
+        PendingFragment(path=intro_f, duration=12.0, size=500_000, signature="h264:640x480")
+    ) == []
+    ready = coalescer.push_fragment(
+        PendingFragment(path=main_f, duration=180.0, size=25_000_000, signature="h264:1920x1080|aac")
+    )
+    assert len(dropped_log) == 1
+    assert dropped_log[0][0] == "raw_001_intro.mkv"
+    # Only the 1920x1080 main fragment is emitted for Drive upload — NO bogus 640x480 part001!
+    assert len(ready) == 1
+    assert [f.path.name for f in ready[0]] == ["raw_002_main.mkv"]
+
+
+def test_surgical_inband_intro_trim_when_intro_and_main_muxed_inside_part1(tmp_path: Path) -> None:
+    """
+    Simulate an already-recorded part001.ts that has [2s 640x480 intro + 3s 1920x1080 B-pyramid main]
+    concatenated inside the SAME file, followed by part002.ts (3s 1920x1080 B-pyramid).
+    concat_to_mp4 must surgically cut part001.ts to the first 1920x1080 IDR keyframe and produce a clean 1080p MP4!
+    """
+    _require_ffmpeg()
+
+    intro_ts = _encode_intro_clip(tmp_path / "in_intro.ts", duration=2.0, with_jingle_audio=True)
+    body1_ts = _encode_bpyramid_main_part(tmp_path / "in_body1.ts", duration=3.0, freq=440)
+    body2_ts = _encode_bpyramid_main_part(tmp_path / "in_body2.ts", duration=3.0, freq=520)
+
+    # Concatenate intro_ts + body1_ts at byte level into a single spliced MPEG-TS file (part001_spliced.ts)
+    spliced_part1 = tmp_path / "part001_spliced.ts"
+    spliced_part1.write_bytes(intro_ts.read_bytes() + body1_ts.read_bytes())
+
+    out_mp4 = tmp_path / "cleaned_from_spliced.mp4"
+    concat_to_mp4(
+        [spliced_part1, body2_ts],
+        out_mp4,
+        intro_store=IntroFingerprintStore(db_path=tmp_path / "inband_db.json"),
+        auto_repair_sanity=False,
+    )
+
+    sanity = verify_mp4_sanity(out_mp4)
+    assert sanity.ok is True
+    assert (sanity.header_width, sanity.header_height) == (1920, 1080)
+    assert (sanity.frame_width, sanity.frame_height) == (1920, 1080)
+    assert sanity.pts_inversions == 0
+    all_pts = _decode_all_frame_pts(out_mp4)
+    assert all(all_pts[i] > all_pts[i - 1] for i in range(1, len(all_pts)))
+
+
+# ==============================================================================
+# 3. Layer 3: Post-Merge Sanity Check & Lossless H.264 POC -> MP4 `ctts` Rebuild
+# ==============================================================================
+
+
+def test_layer3_detects_broken_bpyramid_ctts_and_rebuilds_losslessly_from_h264_poc(tmp_path: Path) -> None:
+    _require_ffmpeg()
+
+    main_ts = _encode_bpyramid_main_part(tmp_path / "src_bpyramid.ts", duration=3.0)
+    raw_h264 = tmp_path / "corrupt_route.h264"
+    broken_mp4 = tmp_path / "broken_ctts.mp4"
+
+    # Deliberately corrupt B-pyramid `ctts` by routing through raw elementary `.h264` -> `-c copy` `.mp4`
+    subprocess.run(
+        ["ffmpeg", "-y", "-loglevel", "error", "-i", str(main_ts), "-c:v", "copy", "-f", "h264", str(raw_h264)],
+        check=True,
+    )
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-loglevel", "error",
+            "-fflags", "+genpts", "-r", "30", "-i", str(raw_h264),
+            "-c:v", "copy", "-movflags", "+faststart", str(broken_mp4),
+        ],
+        check=True,
+    )
+
+    # 1. Layer 3 verify_mp4_sanity immediately catches the rubber-banding PTS inversions (< 0.5s)
+    bad_report = verify_mp4_sanity(broken_mp4)
+    assert bad_report.ok is False
+    assert bad_report.pts_inversions > 0
+    assert "ctts/PTS" in bad_report.error
+
+    # 2. When auto_repair=False, _enforce_post_merge_mp4_sanity MUST raise Mp4SanityCheckError (never silent!)
+    unrepaired_copy = tmp_path / "broken_strict.mp4"
+    shutil.copy2(broken_mp4, unrepaired_copy)
+    with pytest.raises(Mp4SanityCheckError, match="ctts/PTS"):
+        merger_mod._enforce_post_merge_mp4_sanity(
+            unrepaired_copy,
+            source_paths=[],
+            source_details=[],
+            auto_repair=False,
+        )
+
+    # 3. Lossless H.264 POC -> MP4 `ctts` rebuild repairs 100% of frame PTS monotonicity without re-encoding!
+    assert rebuild_mp4_ctts_from_h264_poc(broken_mp4) is True
+    fixed_report = verify_mp4_sanity(broken_mp4)
+    assert fixed_report.ok is True
+    assert fixed_report.pts_inversions == 0
+
+    all_pts = _decode_all_frame_pts(broken_mp4)
+    assert len(all_pts) >= 85
+    for i in range(1, len(all_pts)):
+        assert all_pts[i] > all_pts[i - 1], f"Expected strict PTS increase after POC ctts rebuild at {i}: {all_pts[i-1]} -> {all_pts[i]}"
+
+
+def test_nodejs_telegram_merger_and_m3u8_filter_strip_intro_and_preserve_bpyramid_pts(tmp_path: Path) -> None:
+    """Verify the Node.js local/Telegram merger & M3U8 parser also enforce all 3 layers on real B-pyramid TS segments."""
+    _require_ffmpeg()
+    if not shutil.which("node"):
+        pytest.skip("node is required for JS merger verification")
+
+    intro_ts = _encode_intro_clip(tmp_path / "seg_000_intro.ts", duration=2.0, with_jingle_audio=True)
+    main1_ts = _encode_bpyramid_main_part(tmp_path / "seg_001_main.ts", duration=2.5, freq=440)
+    main2_ts = _encode_bpyramid_main_part(tmp_path / "seg_002_main.ts", duration=2.5, freq=587)
+    out_mp4 = tmp_path / "node_merged.mp4"
+    db_json = tmp_path / "node_intro_db.json"
+
+    repo_root = COLAB_ROOT.parent
+    merger_js = (repo_root / "telegram-bot" / "local" / "merger.js").as_posix()
+    utils_js = (repo_root / "telegram-bot" / "src" / "utils.js").as_posix()
+
+    js_code = f"""
+    const assert = require('assert');
+    const {{ mergeSegments, verifyMp4Sanity }} = require({json.dumps(merger_js)});
+    const {{ filterIntroFromM3U8Content }} = require({json.dumps(utils_js)});
+
+    const m3u8 = [
+      '#EXTM3U',
+      '#EXTINF:12.0,',
+      'https://ads.example/intro/bumper.ts',
+      '#EXT-X-DISCONTINUITY',
+      '#EXTINF:4.0,',
+      'https://cdn.example/live/seg1.ts',
+      '#EXTINF:4.0,',
+      'https://cdn.example/live/seg2.ts'
+    ].join('\\n');
+    const parsed = filterIntroFromM3U8Content(m3u8, 'https://cdn.example/live/index.m3u8');
+    assert.strictEqual(parsed.hasIntro, true);
+    assert.strictEqual(parsed.introSegments.length, 1);
+    assert.strictEqual(parsed.segments.length, 2);
+
+    const ok = mergeSegments(
+      [
+        {{ path: {json.dumps(str(intro_ts))}, filename: 'seg_000_intro.ts' }},
+        {{ path: {json.dumps(str(main1_ts))}, filename: 'seg_001_main.ts' }},
+        {{ path: {json.dumps(str(main2_ts))}, filename: 'seg_002_main.ts' }}
+      ],
+      {json.dumps(str(out_mp4))},
+      {{ introDbPath: {json.dumps(str(db_json))}, videoId: 'node_vid_1' }}
+    );
+    assert.strictEqual(ok, true);
+    const sanity = verifyMp4Sanity({json.dumps(str(out_mp4))});
+    assert.strictEqual(sanity.ok, true);
+    assert.strictEqual(sanity.headerWidth, 1920);
+    assert.strictEqual(sanity.headerHeight, 1080);
+    """
+    subprocess.run(["node", "-e", js_code], check=True)
+
+    py_sanity = verify_mp4_sanity(out_mp4)
+    assert py_sanity.ok is True
+    assert (py_sanity.header_width, py_sanity.header_height) == (1920, 1080)
+    all_pts = _decode_all_frame_pts(out_mp4)
+    assert all(all_pts[i] > all_pts[i - 1] for i in range(1, len(all_pts)))

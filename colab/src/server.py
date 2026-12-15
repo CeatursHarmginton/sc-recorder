@@ -31,6 +31,14 @@ app.add_middleware(
 manager = RecordJobManager()
 resolver = StreamResolver()
 manager.local_resolve_fn = resolver.resolve_stream_url
+
+
+async def _fetch_live_playlist_for_intro_guard(url: str, headers: dict[str, str], proxy_url: str = "") -> str | None:
+    st, txt, _ = await resolver._hls_get(url, headers or {}, proxy_url=proxy_url)
+    return txt if (200 <= st < 400 and txt) else None
+
+
+manager.playlist_fetch_fn = _fetch_live_playlist_for_intro_guard
 watcher = CloudPresenceWatcher(manager, resolver)
 preview_manager = ColabPreviewManager(manager, resolver)
 watcher.preview_manager = preview_manager  # type: ignore[attr-defined]
