@@ -731,6 +731,7 @@ class StreamResolver:
         _allow_id_fallback: bool = True,
         force_proxy_probe: bool = False,
         refresh_proxies: bool = False,
+        fetch_offline_meta: bool = False,
     ) -> dict[str, Any]:
         clean_req_user = str(username).strip()
         clean_known_id = str(known_model_id or "").strip()
@@ -817,8 +818,30 @@ class StreamResolver:
                                     parsed["unblockedProxyId"] = str(sticky_now.get("proxyId") or "sticky")
                                     parsed["viaProxyUrl"] = str(sticky_now.get("proxyUrl") or "")
 
-                                # 1a. Confirmed truly offline -> return immediately (watcher pre-pins region asynchronously!)
+                                # 1a. Confirmed truly offline:
+                                #     - Default polls return immediately (0 proxy requests) when statusChangedAt is already handled.
+                                #     - When statusChangedAt is missing (models/{id} omits it) and fetch_offline_meta or force_proxy_probe
+                                #       is requested, probe the pre-pinned sticky/custom proxy (1 fast hop) to read statusChangedAt from SSR.
                                 if not parsed["isOnline"] and not parsed["isLive"]:
+                                    if fetch_offline_meta and not parsed.get("statusChangedAt"):
+                                        unlocked_off = await self._unlock_stripchat_geoban(
+                                            clean_req_user,
+                                            encoded,
+                                            force_probe=force_proxy_probe,
+                                            refresh_proxies=refresh_proxies,
+                                            priority_only=True,
+                                        )
+                                        if unlocked_off:
+                                            return {**unlocked_off, "confirmedOffline": True}
+                                        if force_proxy_probe:
+                                            unlocked_off_full = await self._unlock_stripchat_geoban(
+                                                clean_req_user,
+                                                encoded,
+                                                force_probe=True,
+                                                refresh_proxies=refresh_proxies,
+                                            )
+                                            if unlocked_off_full:
+                                                return {**unlocked_off_full, "confirmedOffline": True}
                                     parsed["confirmedOffline"] = True
                                     return parsed
 
@@ -1252,6 +1275,7 @@ class StreamResolver:
         *,
         known_model_id: str = "",
         force_proxy_probe: bool = False,
+        fetch_offline_meta: bool = False,
     ) -> dict[str, Any]:
         plat = str(platform or "stripchat").strip().lower()
         if plat == "chaturbate":
@@ -1261,6 +1285,7 @@ class StreamResolver:
                 username,
                 known_model_id=known_model_id,
                 force_proxy_probe=force_proxy_probe,
+                fetch_offline_meta=fetch_offline_meta,
             )
         if not info.get("ok"):
             return {"ok": False, "rateLimited": bool(info.get("rateLimited"))}

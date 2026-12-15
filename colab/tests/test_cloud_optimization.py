@@ -1118,6 +1118,88 @@ async def test_watcher_tick_once_force_all_emits_live_progress_and_all_unchanged
     assert "user:pass" not in raw_ui
 
 
+@pytest.mark.asyncio
+async def test_geoban_sticky_offline_fetches_status_changed_at_and_persists_meta(tmp_path: Path) -> None:
+    from src.resolver import StreamResolver
+
+    pool = DriveAccountPool()
+    sess_mgr = SmartSessionManager(base_sessions_dir=tmp_path / "sessions")
+    mgr = RecordJobManager(session_manager=sess_mgr, drive_pool=pool)
+    resolver = StreamResolver()
+    watcher = CloudPresenceWatcher(mgr, resolver, config_file=tmp_path / "cloud_geoban_last.json")
+
+    watcher.update_config({
+        "streamers": [{"platform": "stripchat", "username": "Embes-Damdang", "loved": True}],
+        "settings": {"autoDownloadEnabled": False, "autoPublicProxyEnabled": True},
+        "meta": {
+            "Embes-Damdang": {
+                "modelId": "275415382",
+                "unblockedProxyUrl": "http://10.99.1.1:8080",
+                "unblockedProxyId": "auto_us_1",
+                "unblockedRegion": "US",
+            }
+        },
+    })
+
+    geo_html = (
+        '<script>window.__PRELOADED_STATE__ = '
+        '{"viewCamBase":{"model":null,"error":{"type":"geoBanned","model":{"id":275415382,"username":"Embes-Damdang"}}},'
+        '"viewCam":{"isCamAvailable":false,"model":null}};</script>'
+    )
+    unblocked_offline_html = (
+        '<script>window.__PRELOADED_STATE__ = '
+        '{"viewCamBase":{"model":{"id":275415382,"username":"Embes-Damdang","status":"off","isLive":false,"statusChangedAt":"2026-12-14T18:30:00Z"},"error":null},'
+        '"viewCam":{"isCamAvailable":false,"model":{"id":275415382,"username":"Embes-Damdang"}}};</script>'
+    )
+    newer_offline_html = (
+        '<script>window.__PRELOADED_STATE__ = '
+        '{"viewCamBase":{"model":{"id":275415382,"username":"Embes-Damdang","status":"off","isLive":false,"statusChangedAt":"2026-12-15T01:15:00Z"},"error":null},'
+        '"viewCam":{"isCamAvailable":false,"model":{"id":275415382,"username":"Embes-Damdang"}}};</script>'
+    )
+
+    proxy_hits: list[str] = []
+    use_newer = False
+
+    async def fake_direct(url: str, headers=None, *, prefer_curl=False):
+        if "/api/front/models/275415382" in url:
+            return 200, '{"id":275415382,"username":"Embes-Damdang","status":"off","isLive":false,"isOnline":false}', url
+        return 200, geo_html, url
+
+    async def fake_proxy(url: str, proxy_url: str, headers=None, *, prefer_curl=False, timeout_sec=3.8):
+        proxy_hits.append(proxy_url)
+        return 200, (newer_offline_html if use_newer else unblocked_offline_html), url
+
+    resolver._http_get_with_url = fake_direct  # type: ignore[method-assign]
+    resolver._http_get_via_proxy = fake_proxy  # type: ignore[method-assign]
+
+    try:
+        # 1. Boot check with pre-pinned sticky US proxy probes sticky ONCE (1 hop) to recover statusChangedAt
+        diff1 = await watcher.tick_once(force_all=True, emit_unchanged=True)
+        expected_ts_1 = 1797273000000  # 2026-12-14T18:30:00Z
+        assert diff1["Embes-Damdang"]["isOnline"] is False
+        assert diff1["Embes-Damdang"]["unblockedRegion"] == "US"
+        assert diff1["Embes-Damdang"]["statusChangedAt"] == expected_ts_1
+        assert watcher.config["meta"]["Embes-Damdang"]["statusChangedAt"] == expected_ts_1
+        assert proxy_hits == ["http://10.99.1.1:8080"]
+
+        # 2. Subsequent regular poll uses ZERO proxy requests while preserving statusChangedAt
+        proxy_hits.clear()
+        diff2 = await watcher.tick_once(force_all=True, emit_unchanged=True)
+        assert diff2["Embes-Damdang"]["statusChangedAt"] == expected_ts_1
+        assert proxy_hits == []
+
+        # 3. Manual single-streamer refresh (target_usernames) probes sticky proxy and refreshes statusChangedAt
+        use_newer = True
+        diff3 = await watcher.tick_once(force_all=True, target_usernames={"embes-damdang"}, emit_unchanged=True)
+        expected_ts_2 = 1797297300000  # 2026-12-15T01:15:00Z
+        assert diff3["Embes-Damdang"]["statusChangedAt"] == expected_ts_2
+        assert watcher.config["meta"]["Embes-Damdang"]["statusChangedAt"] == expected_ts_2
+        assert proxy_hits == ["http://10.99.1.1:8080"]
+    finally:
+        await resolver.close()
+
+
+
 
 
 

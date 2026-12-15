@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import random
 import re
@@ -63,6 +64,7 @@ class CloudPresenceWatcher:
         self._last_viewer_sent_at: dict[str, float] = {}
         self._last_auto_attempt_at: dict[str, float] = {}
         self._offline_prepin_cooldown: dict[str, float] = {}
+        self._offline_meta_probed_at: dict[str, float] = {}
         self._last_qualities: dict[str, str] = {}
         self._sem = asyncio.Semaphore(6)
         self._wake_event = asyncio.Event()
@@ -305,6 +307,14 @@ class CloudPresenceWatcher:
                         item["statusChangedAt"] = int(time.time() * 1000)
                     elif prev.get("statusChangedAt"):
                         item["statusChangedAt"] = prev["statusChangedAt"]
+                    else:
+                        meta_sc = self._find_meta_ci(uname).get("statusChangedAt")
+                        if meta_sc:
+                            item["statusChangedAt"] = meta_sc
+            elif item.get("statusChangedAt") is None and not item.get("isOnline"):
+                meta_sc = self._find_meta_ci(uname).get("statusChangedAt")
+                if meta_sc:
+                    item["statusChangedAt"] = meta_sc
             if not prev:
                 self.last_presence[uname] = item
                 changes[uname] = item
@@ -491,6 +501,8 @@ class CloudPresenceWatcher:
         self,
         streamer: dict[str, Any],
         on_start: Callable[[str], Awaitable[None]] | None = None,
+        *,
+        force_proxy_probe: bool = False,
     ) -> tuple[str, dict[str, Any] | None]:
         raw_uname = str(streamer.get("username") or "").strip()
         plat = str(streamer.get("platform") or "stripchat").strip().lower()
@@ -504,6 +516,21 @@ class CloudPresenceWatcher:
         if not uname:
             return "", None
         known_mid = str(self._find_meta_ci(uname).get("modelId") or "").strip()
+        ul_check = uname.lower()
+        prev_pres = self.last_presence.get(uname) or {}
+        proxy_pool = getattr(self.resolver, "proxy_pool", None)
+        has_sticky = bool(proxy_pool and hasattr(proxy_pool, "get_sticky") and proxy_pool.get_sticky(uname))
+        last_meta_probe = self._offline_meta_probed_at.get(ul_check, 0.0)
+        need_offline_meta = force_proxy_probe or (
+            plat == "stripchat"
+            and has_sticky
+            and not prev_pres.get("isOnline")
+            and not prev_pres.get("statusChangedAt")
+            and (time.monotonic() - last_meta_probe >= 300.0)
+        )
+        if need_offline_meta or force_proxy_probe:
+            self._offline_meta_probed_at[ul_check] = time.monotonic()
+
         async with self._sem:
             if on_start is not None:
                 try:
@@ -511,7 +538,17 @@ class CloudPresenceWatcher:
                 except Exception:
                     pass
             await asyncio.sleep(random.uniform(0.02, 0.18))
-            res = await self.resolver.fetch_presence(uname, plat, known_model_id=known_mid)
+            fetch_kwargs: dict[str, Any] = {"known_model_id": known_mid}
+            try:
+                sig_params = inspect.signature(self.resolver.fetch_presence).parameters
+                accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values())
+                if force_proxy_probe and (accepts_var_kw or "force_proxy_probe" in sig_params):
+                    fetch_kwargs["force_proxy_probe"] = True
+                if need_offline_meta and (accepts_var_kw or "fetch_offline_meta" in sig_params):
+                    fetch_kwargs["fetch_offline_meta"] = True
+            except Exception:
+                pass
+            res = await self.resolver.fetch_presence(uname, plat, **fetch_kwargs)
             if not res.get("ok"):
                 return uname, None
             return uname, res
@@ -715,7 +752,16 @@ class CloudPresenceWatcher:
                     except Exception:
                         pass
 
-            tasks = [asyncio.create_task(self._check_one(s, on_start=_on_start_check)) for s in due]
+            tasks = [
+                asyncio.create_task(
+                    self._check_one(
+                        s,
+                        on_start=_on_start_check,
+                        force_proxy_probe=(str(s.get("username") or "").strip().lower() in target_set),
+                    )
+                )
+                for s in due
+            ]
             results = []
             for fut in asyncio.as_completed(tasks):
                 try:
@@ -747,7 +793,16 @@ class CloudPresenceWatcher:
                     except Exception:
                         pass
         else:
-            results = await asyncio.gather(*(self._check_one(s) for s in due), return_exceptions=True)
+            results = await asyncio.gather(
+                *(
+                    self._check_one(
+                        s,
+                        force_proxy_probe=(str(s.get("username") or "").strip().lower() in target_set),
+                    )
+                    for s in due
+                ),
+                return_exceptions=True,
+            )
 
         fresh_map: dict[str, dict[str, Any]] = {}
         streamer_by_name = {str(s["username"]): s for s in due}
@@ -874,6 +929,18 @@ class CloudPresenceWatcher:
                     pass
 
         changes = self._compute_diff(fresh_map, active_usernames, force_emit_users=force_emit_users)
+        sc_meta_dirty = False
+        meta_map_sc = self.config.setdefault("meta", {})
+        for uname, item in fresh_map.items():
+            sc_val = item.get("statusChangedAt")
+            if sc_val and not item.get("isOnline"):
+                cur_m_sc = dict(meta_map_sc.get(uname) if isinstance(meta_map_sc.get(uname), dict) else {})
+                if cur_m_sc.get("statusChangedAt") != sc_val:
+                    cur_m_sc["statusChangedAt"] = sc_val
+                    meta_map_sc[uname] = cur_m_sc
+                    sc_meta_dirty = True
+        if sc_meta_dirty and not rename_events:
+            self._save_local()
         if changes and self.emit_cb:
             await self.emit_cb("presence_diff", {"changes": changes})
         if force_all and self.emit_cb:
@@ -939,6 +1006,9 @@ class CloudPresenceWatcher:
         cur_m["unblockedProxyVerifiedAt"] = verified_ms
         if mid and not cur_m.get("modelId"):
             cur_m["modelId"] = mid
+        if unlocked.get("statusChangedAt") and not unlocked.get("isOnline") and cur_m.get("statusChangedAt") != unlocked["statusChangedAt"]:
+            cur_m["statusChangedAt"] = unlocked["statusChangedAt"]
+            changed_meta = True
         meta_map[uname] = cur_m
         if changed_meta:
             self._save_local()
