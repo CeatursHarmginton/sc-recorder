@@ -426,25 +426,43 @@ class RecordJobManager:
         return job
 
     def stop_record(self, job_id_or_username: str, *, finalize: bool = False) -> bool:
-        target = None
-        if job_id_or_username in self.jobs:
-            target = self.jobs[job_id_or_username]
+        needle = str(job_id_or_username or "").strip()
+        if not needle:
+            return False
+        targets: list[RecordJobState] = []
+        if needle in self.jobs:
+            targets.append(self.jobs[needle])
         else:
+            needle_low = needle.lower()
+            stoppable = {"queued", "recording", "merging", "uploading", "waiting_target_account"}
             for j in self.jobs.values():
-                if j.username.lower() == job_id_or_username.lower() and j.status in {"queued", "recording", "waiting_target_account"}:
-                    target = j
-                    break
-        if not target:
+                if j.job_id.startswith(("merge_", "conv_")):
+                    continue
+                if j.username.lower() == needle_low and j.status in stoppable:
+                    targets.append(j)
+        if not targets:
             return False
 
-        target.stop_requested = True
-        target.finalize_on_stop = finalize
-        target.retry_event.set()
-        proc = self._active_procs.get(target.job_id)
-        if proc and proc.poll() is None:
+        for target in targets:
+            was_stopped = target.stop_requested
+            target.stop_requested = True
+            target.finalize_on_stop = target.finalize_on_stop or finalize
+            target.retry_event.set()
+            if not was_stopped:
+                target.log(
+                    "[Stop] Đã nhận lệnh dừng ghi từ người dùng"
+                    + (" (đóng phiên)..." if finalize else " — đang lưu phần vừa ghi...")
+                )
+            proc = self._active_procs.get(target.job_id)
+            if proc and proc.poll() is None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
             try:
-                proc.terminate()
-            except Exception:
+                loop = asyncio.get_running_loop()
+                loop.create_task(self._emit("progress", target))
+            except RuntimeError:
                 pass
         return True
 
@@ -1580,8 +1598,17 @@ class RecordJobManager:
                 job.speed = 0.0
                 job.log(f"FFmpeg ngắt kết nối (code {rc}, {int(run_duration)}s{err_hint}). Lấy URL mới & reconnect ({reconnect_attempts}/{max_reconnects})...")
                 await self._emit("progress", job)
-                await asyncio.sleep(1.5 if healthy_burst else min(4 * reconnect_attempts, 15))
+                wait_total = 1.5 if healthy_burst else float(min(4 * reconnect_attempts, 15))
+                slept = 0.0
+                while slept < wait_total and not job.stop_requested:
+                    step_s = min(0.5, wait_total - slept)
+                    await asyncio.sleep(step_s)
+                    slept += step_s
+                if job.stop_requested:
+                    break
                 fresh = await self._resolve_fresh_stream(job)
+                if job.stop_requested:
+                    break
                 if fresh and fresh.get("online") is False:
                     stream_went_offline = True
                     job.log(f"{job.username} đã offline. Giữ phiên ở chế độ chờ nối lại trong {SESSION_GAP_MINUTES} phút.")

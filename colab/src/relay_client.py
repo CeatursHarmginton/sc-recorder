@@ -373,15 +373,26 @@ async def _relay_loop(manager: RecordJobManager, watcher: Any = None) -> None:
         if typ == "start_record":
             payload = dict(msg.get("payload") or {})
             payload["jobId"] = msg.get("jobId") or payload.get("jobId")
+            if watcher is not None and payload.get("username"):
+                watcher.clear_manual_stop(str(payload["username"]))
             payload = preview_mgr.hydrate_record_payload(payload)
             job = manager.start_record(payload)
             sess = manager.session_manager.get(job.session_id)
             job._emitted_log_count = len(job.logs)
             await notify_cb("snapshot", {"jobId": job.job_id, "job": job.view(sess)})
         elif typ == "stop_record":
-            target = str(msg.get("jobId") or msg.get("username") or "")
+            job_id_arg = str(msg.get("jobId") or "").strip()
+            uname_arg = str(msg.get("username") or "").strip()
+            if not uname_arg and job_id_arg and job_id_arg in manager.jobs:
+                uname_arg = manager.jobs[job_id_arg].username
+            if watcher is not None and uname_arg and msg.get("manualStop", True) is not False:
+                watcher.mark_manual_stop(uname_arg)
             finalize = bool(msg.get("finalize"))
-            manager.stop_record(target, finalize=finalize)
+            stopped = False
+            if job_id_arg:
+                stopped = manager.stop_record(job_id_arg, finalize=finalize)
+            if not stopped and uname_arg:
+                manager.stop_record(uname_arg, finalize=finalize)
         elif typ == "force_upload":
             target = str(msg.get("jobId") or msg.get("username") or "")
             all_flag = bool(msg.get("all"))
@@ -450,7 +461,11 @@ async def _relay_loop(manager: RecordJobManager, watcher: Any = None) -> None:
             if target:
                 manager.delete_job(target)
         elif typ == "cancel":
-            target = str(msg.get("jobId") or "")
+            target = str(msg.get("jobId") or msg.get("username") or "")
+            if watcher is not None:
+                uname_c = str(msg.get("username") or (manager.jobs[target].username if target in manager.jobs else "")).strip()
+                if uname_c:
+                    watcher.mark_manual_stop(uname_c)
             manager.stop_record(target, finalize=False)
         elif typ == "sync_proxy_pool" and resolver_ref is not None:
             resolver_ref.proxy_pool.sync_from_config({

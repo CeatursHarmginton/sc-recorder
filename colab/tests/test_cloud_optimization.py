@@ -1548,6 +1548,74 @@ async def test_short_code0_vod_stub_does_not_reset_reconnect_budget_forever(tmp_
     assert any("(3/3)" in ln for ln in job.logs)
 
 
+@pytest.mark.asyncio
+async def test_manual_stop_suppresses_watcher_auto_record_until_streamer_goes_offline(tmp_path: Path) -> None:
+    pool = DriveAccountPool()
+    pool.accounts["acc1"] = DriveAccount(id="acc1", email="t@gmail.com", accessToken="tok", quotaTotal=10**10, quotaFree=10**10)
+    mgr = RecordJobManager(session_manager=SmartSessionManager(base_sessions_dir=tmp_path / "s"), drive_pool=pool)
+    started: list[str] = []
+
+    def fake_start(payload: dict) -> RecordJobState:
+        started.append(payload["username"])
+        j = RecordJobState(
+            job_id=f"rec_{len(started)}",
+            session_id="sess_1",
+            username=payload["username"],
+            platform="stripchat",
+            quality_label="1080p",
+            quality_url="https://cdn/1.m3u8",
+            status="recording",
+        )
+        mgr.jobs[j.job_id] = j
+        return j
+
+    mgr.start_record = fake_start  # type: ignore[method-assign]
+    watcher = CloudPresenceWatcher(mgr, config_file=tmp_path / "cfg_stop.json")
+    watcher.update_config({
+        "streamers": [{"platform": "stripchat", "username": "Embes-Damdang"}],
+        "settings": {"autoDownloadEnabled": True, "autoDownloadStreamers": ["Embes-Damdang"]},
+    })
+    watcher.resolver.resolve_stream_url = AsyncMock(return_value={
+        "online": True,
+        "qualityUrl": "https://cdn/1.m3u8",
+        "qualityLabel": "1080p",
+    })
+
+    # User manually stopped Embes-Damdang while she is STILL online -> watcher must NOT auto-restart!
+    watcher.mark_manual_stop("Embes-Damdang")
+    watcher.resolver.fetch_presence = AsyncMock(return_value={
+        "ok": True,
+        "username": "Embes-Damdang",
+        "platform": "stripchat",
+        "isOnline": True,
+        "isLive": True,
+    })
+    await watcher.tick_once(force_all=True)
+    assert started == []
+
+    # Once Embes-Damdang goes offline, manual-stop suppression resets so her next live session auto-records!
+    watcher.resolver.fetch_presence = AsyncMock(return_value={
+        "ok": True,
+        "username": "Embes-Damdang",
+        "platform": "stripchat",
+        "isOnline": False,
+        "isLive": False,
+    })
+    await watcher.tick_once(force_all=True)
+    assert "embes-damdang" not in watcher.manually_stopped_streamers
+
+    watcher.resolver.fetch_presence = AsyncMock(return_value={
+        "ok": True,
+        "username": "Embes-Damdang",
+        "platform": "stripchat",
+        "isOnline": True,
+        "isLive": True,
+    })
+    await watcher.tick_once(force_all=True)
+    assert started == ["Embes-Damdang"]
+
+
+
 
 
 

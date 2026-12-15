@@ -182,6 +182,8 @@ async def list_sessions() -> dict[str, Any]:
 
 @app.post("/record/start", dependencies=[Depends(require_token)])
 async def api_start_record(body: StartRecordBody) -> dict[str, Any]:
+    if body.username:
+        watcher.clear_manual_stop(body.username)
     hydrated = preview_manager.hydrate_record_payload(body.model_dump())
     job = manager.start_record(hydrated)
     return {"ok": True, "job": job.view(manager.session_manager.get(job.session_id))}
@@ -189,7 +191,14 @@ async def api_start_record(body: StartRecordBody) -> dict[str, Any]:
 
 @app.post("/record/stop", dependencies=[Depends(require_token)])
 async def api_stop_record(body: StopRecordBody) -> dict[str, Any]:
-    ok = manager.stop_record(body.jobId or body.username or "", finalize=body.finalize)
+    uname = body.username or (manager.jobs[body.jobId].username if body.jobId and body.jobId in manager.jobs else "")
+    if uname:
+        watcher.mark_manual_stop(uname)
+    ok = False
+    if body.jobId:
+        ok = manager.stop_record(body.jobId, finalize=body.finalize)
+    if not ok and body.username:
+        ok = manager.stop_record(body.username, finalize=body.finalize)
     return {"ok": ok}
 
 

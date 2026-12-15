@@ -72,6 +72,7 @@ class CloudPresenceWatcher:
         self.draining: bool = False
         self.assigned_streamers: set[str] | None = None
         self.globally_recording_streamers: set[str] = set()
+        self.manually_stopped_streamers: set[str] = set()
         self._last_capacity_alert_at: float = 0.0
         self._load_local()
         self.resolver.proxy_pool.sync_from_config(self.config)
@@ -137,6 +138,10 @@ class CloudPresenceWatcher:
             raw_global = incoming.get("globallyRecordingStreamers")
             if isinstance(raw_global, list):
                 self.globally_recording_streamers = {str(u).strip().lower() for u in raw_global if str(u).strip()}
+        if "manuallyStoppedStreamers" in incoming:
+            raw_stopped = incoming.get("manuallyStoppedStreamers")
+            if isinstance(raw_stopped, list):
+                self.manually_stopped_streamers = {str(u).strip().lower() for u in raw_stopped if str(u).strip()}
         if "draining" in incoming and incoming.get("draining") is not None:
             self.draining = bool(incoming.get("draining"))
 
@@ -184,6 +189,17 @@ class CloudPresenceWatcher:
     def set_draining(self, draining: bool = True) -> None:
         self.draining = bool(draining)
         self._wake_event.set()
+
+    def mark_manual_stop(self, username: str) -> None:
+        ul = str(username or "").strip().lower()
+        if ul:
+            self.manually_stopped_streamers.add(ul)
+
+    def clear_manual_stop(self, username: str) -> None:
+        ul = str(username or "").strip().lower()
+        if ul:
+            self.manually_stopped_streamers.discard(ul)
+            self._last_auto_attempt_at.pop(ul, None)
 
     @staticmethod
     def _clean_valid_streamer(raw_s: Any) -> dict[str, Any] | None:
@@ -566,6 +582,8 @@ class CloudPresenceWatcher:
         if self.assigned_streamers is not None and ul not in self.assigned_streamers:
             return
         if ul in self.globally_recording_streamers:
+            return
+        if ul in self.manually_stopped_streamers:
             return
         plat = str(streamer.get("platform") or "stripchat").strip().lower()
         auto_list = {str(x).strip().lower() for x in (settings.get("autoDownloadStreamers") or []) if str(x).strip()}
@@ -957,6 +975,8 @@ class CloudPresenceWatcher:
                 pass
 
         for uname, presence in fresh_map.items():
+            if not presence.get("isOnline") and not presence.get("isLive"):
+                self.manually_stopped_streamers.discard(uname.strip().lower())
             s_obj = streamer_by_name.get(uname)
             if s_obj:
                 await self._maybe_auto_record(s_obj, presence)
