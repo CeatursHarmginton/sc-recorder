@@ -403,6 +403,10 @@ async def _relay_loop(manager: RecordJobManager, watcher: Any = None) -> None:
             sid = str(msg.get("sessionId") or "")
             if sid:
                 asyncio.create_task(manager.finalize_session(sid))
+        elif typ == "close_grace_session":
+            sid = str(msg.get("sessionId") or "")
+            if sid and hasattr(manager, "close_grace_session"):
+                manager.close_grace_session(sid)
         elif typ == "merge_drive_session":
             payload = dict(msg.get("payload") or msg)
             payload["jobId"] = msg.get("jobId") or payload.get("jobId")

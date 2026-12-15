@@ -1697,6 +1697,67 @@ async def test_preferred_quality_caps_at_1080p_and_falls_back_720p_then_2k_befor
         await resolver.close()
 
 
+@pytest.mark.asyncio
+async def test_p2p_transition_stops_recording_without_manual_lock_and_close_grace_session_prevents_reuse(tmp_path: Path) -> None:
+    sm = SmartSessionManager(base_sessions_dir=tmp_path / "sessions")
+    pool = DriveAccountPool()
+    pool.accounts["acc1"] = DriveAccount(id="acc1", email="t@gmail.com", accessToken="tok", quotaTotal=10**10, quotaFree=10**10)
+    mgr = RecordJobManager(session_manager=sm, drive_pool=pool)
+
+    sess1, _ = sm.resolve_or_create_session("stripchat", "P2pStreamer", quality_label="1080p")
+    rec_job = RecordJobState(
+        job_id="rec_p2p_1",
+        session_id=sess1.session_id,
+        username="P2pStreamer",
+        platform="stripchat",
+        quality_label="1080p",
+        quality_url="https://cdn/1.m3u8",
+        status="recording",
+    )
+    mgr.jobs[rec_job.job_id] = rec_job
+
+    stopped_calls: list[tuple[str, bool]] = []
+
+    def spy_stop(target: str, *, finalize: bool = False) -> bool:
+        stopped_calls.append((target, finalize))
+        rec_job.status = "completed"
+        rec_job.step = "grace_period"
+        sess1.status = "grace_period"
+        sm.save_session(sess1)
+        return True
+
+    mgr.stop_record = spy_stop  # type: ignore[method-assign]
+
+    watcher = CloudPresenceWatcher(mgr, config_file=tmp_path / "cfg_p2p.json")
+    watcher.update_config({
+        "streamers": [{"platform": "stripchat", "username": "P2pStreamer"}],
+        "settings": {"autoDownloadEnabled": True, "autoDownloadStreamers": ["P2pStreamer"]},
+    })
+
+    # 1. Streamer switches from public -> P2P (isOnline: False, isLive: True, roomStatus: "p2p")
+    watcher.resolver.fetch_presence = AsyncMock(return_value={
+        "ok": True,
+        "username": "P2pStreamer",
+        "platform": "stripchat",
+        "isOnline": False,
+        "isLive": True,
+        "roomStatus": "p2p",
+    })
+    await watcher.tick_once(force_all=True)
+    assert stopped_calls == [("P2pStreamer", False)]
+    assert "p2pstreamer" not in watcher.manually_stopped_streamers
+
+    # 2. User triggers Merge while streamer is in P2P -> Relay sends close_grace_session -> marks sess1 completed!
+    assert mgr.close_grace_session(sess1.session_id) is True
+    assert sm.get(sess1.session_id).status == "completed"
+
+    # 3. Streamer returns to public 2 minutes later -> creates a brand-new session folder instead of reusing merged sess1!
+    sess2, resumed = sm.resolve_or_create_session("stripchat", "P2pStreamer", quality_label="1080p")
+    assert resumed is False
+    assert sess2.session_id != sess1.session_id
+
+
+
 
 
 

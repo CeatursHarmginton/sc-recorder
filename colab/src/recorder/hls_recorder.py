@@ -722,6 +722,29 @@ class RecordJobManager:
             )
         return folders_deleted, files_deleted
 
+    def close_grace_session(self, session_id: str) -> bool:
+        """
+        Mark an inactive/grace_period session as completed in local RAM/disk when the user
+        triggers a remote Drive Merge on it, ensuring a subsequent public return after P2P/Private
+        starts a brand-new session folder instead of appending to an already-merged folder.
+        """
+        sess = self.session_manager.get(session_id)
+        if not sess:
+            return False
+        has_active_job = any(
+            j.session_id == session_id
+            and not j.job_id.startswith(("merge_", "conv_"))
+            and j.status in {"queued", "recording", "uploading", "waiting_target_account"}
+            for j in self.jobs.values()
+        )
+        if has_active_job:
+            return False
+        if sess.status != "completed":
+            sess.status = "completed"
+            sess.ended_at = time.time()
+            self.session_manager.save_session(sess)
+        return True
+
     async def finalize_session(self, session_id: str, job: RecordJobState | None = None) -> dict[str, Any]:
         sess = self.session_manager.get(session_id)
         if not sess:
@@ -1697,6 +1720,7 @@ class RecordJobManager:
                     await self._build_and_upload_group(sess, leftover, job)
                 sess.status = "grace_period"
                 self.session_manager.save_session(sess)
+                await self._sync_manifest_to_drive(sess, job)
                 job.status = "completed"
                 job.step = "grace_period"
                 job.log(f"Tạm xong lượt ghi. Folder {sess.folder_name} giữ mở {SESSION_GAP_MINUTES}p để tự gộp nếu stream quay lại.")

@@ -974,9 +974,25 @@ class CloudPresenceWatcher:
             except Exception:
                 pass
 
+        non_public_show_statuses = {
+            "p2p",
+            "private",
+            "ticketshow",
+            "ticket",
+            "groupshow",
+            "group",
+            "hidden",
+            "password",
+            "away",
+        }
         for uname, presence in fresh_map.items():
             if not presence.get("isOnline") and not presence.get("isLive"):
                 self.manually_stopped_streamers.discard(uname.strip().lower())
+            r_stat = str(presence.get("roomStatus") or "").strip().lower()
+            if not presence.get("isOnline") and r_stat in non_public_show_statuses and self._is_recording(uname):
+                # Streamer switched from public stream to P2P / Private / Ticket / Group -> stop public recording immediately
+                # without setting manual_stop so Auto-Record resumes cleanly if she returns to public later.
+                self.manager.stop_record(uname, finalize=False)
             s_obj = streamer_by_name.get(uname)
             if s_obj:
                 await self._maybe_auto_record(s_obj, presence)
