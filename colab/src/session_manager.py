@@ -30,7 +30,7 @@ def sanitize_quality_for_filename(label: str, quality_url: str = "") -> str:
             res_m = re.search(r"_(\d+p\d*)\.m3u8", quality_url, flags=re.IGNORECASE)
             if res_m:
                 clean = res_m.group(1)
-            elif re.search(r"/(\d+)/\1\.m3u8", quality_url):
+            elif re.search(r"/([^/?#]+)/\1\.m3u8", quality_url):
                 clean = "source"
     if not clean or clean.lower() == "auto":
         return ""

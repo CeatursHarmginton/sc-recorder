@@ -332,11 +332,14 @@ class RecordJobManager:
                 pass
 
     async def _resolve_fresh_stream(self, job: RecordJobState) -> dict[str, Any] | None:
-        target_q = (
-            "best"
-            if (job.options.get("alwaysBestQuality") or str(job.quality_label or "").strip().lower() in {"best", "auto", ""})
-            else job.quality_label
+        raw_q = str(job.quality_label or "").strip().lower()
+        is_auto_or_best = (
+            bool(job.options.get("alwaysBestQuality"))
+            or raw_q in {"best", "auto", "highest", "max", ""}
+            or raw_q.startswith("auto(")
+            or raw_q.startswith("auto (")
         )
+        target_q = "best" if is_auto_or_best else job.quality_label
         if self.local_resolve_fn:
             try:
                 res = await self.local_resolve_fn(job.username, job.platform, target_q)
@@ -1547,6 +1550,9 @@ class RecordJobManager:
                     break
                 if fresh and fresh.get("qualityUrl"):
                     job.quality_url = str(fresh["qualityUrl"])
+                    if fresh.get("qualityLabel"):
+                        job.quality_label = str(fresh["qualityLabel"])
+                        sess.quality_label = job.quality_label
                     if fresh.get("headers"):
                         job.headers = dict(fresh["headers"])
                     if "proxyUrl" in fresh:

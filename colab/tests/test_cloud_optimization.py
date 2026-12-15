@@ -1258,6 +1258,139 @@ async def test_geoban_sticky_offline_fetches_status_changed_at_and_persists_meta
         await resolver.close()
 
 
+@pytest.mark.asyncio
+async def test_stripchat_recovers_720p_source_when_is_source_preset_false_and_sacdnssedge_drops_source() -> None:
+    from src.resolver import StreamResolver
+
+    resolver = StreamResolver()
+    html = (
+        '<script>window.__PRELOADED_STATE__ = '
+        '{"viewCamBase":{"model":{"id":189387750,"username":"Yuyouwei-","status":"public","isLive":true,"streamName":"189387750"},'
+        '"broadcastSettings":{"fps":30,"width":1280,"height":720,"isSourcePreset":false,"presets":["480p","240p","160p_blurred"]}},'
+        '"viewCam":{"isCamAvailable":true,"model":{"id":189387750,"username":"Yuyouwei-"}}};</script>'
+    )
+
+    async def fake_direct(url: str, headers=None, *, prefer_curl=False):
+        if "stripchat.com/Yuyouwei-" in url or "stripchat.global/Yuyouwei-" in url:
+            return 200, html, url
+        # Simulate edge-hls.doppiocdn.org/.com master playlists failing transiently while sacdnssedge returns 480p+240p only
+        if "edge-hls.doppiocdn." in url:
+            return 502, "", url
+        if "edge-hls.sacdnssedge.com" in url:
+            return (
+                200,
+                "#EXTM3U\n"
+                '#EXT-X-STREAM-INF:BANDWIDTH=1373081,RESOLUTION=854x480,FRAME-RATE=30.000,NAME="480p"\n'
+                "https://media-hls.sacdnssedge.com/b-hls-15/189387750/189387750_480p.m3u8\n"
+                '#EXT-X-STREAM-INF:BANDWIDTH=634163,RESOLUTION=426x240,FRAME-RATE=30.000,NAME="240p"\n'
+                "https://media-hls.sacdnssedge.com/b-hls-15/189387750/189387750_240p.m3u8\n",
+                url,
+            )
+        # sacdnssedge omits source (404), whereas media-hls.doppiocdn.org/b-hls-15/.../189387750.m3u8 serves 720p source!
+        if "media-hls.sacdnssedge.com/b-hls-15/189387750/189387750.m3u8" in url:
+            return 404, "", url
+        if "media-hls.doppiocdn.org/b-hls-15/189387750/189387750.m3u8" in url:
+            return 200, "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\nseg0.ts\n", url
+        return 404, "", url
+
+    resolver._http_get_with_url = fake_direct  # type: ignore[method-assign]
+    try:
+        pres = await resolver.fetch_presence("Yuyouwei-", "stripchat")
+        assert pres["ok"] is True
+        assert pres["maxQuality"] == "720p"
+
+        resolved = await resolver.resolve_stream_url("Yuyouwei-", "stripchat", "best")
+        assert resolved["online"] is True
+        assert resolved["qualityLabel"] == "720p (nguồn)"
+        assert "media-hls.doppiocdn.org/b-hls-15/189387750/189387750.m3u8" in resolved["qualityUrl"]
+    finally:
+        await resolver.close()
+
+
+@pytest.mark.asyncio
+async def test_stripchat_retries_warmup_when_master_initially_omits_source_below_broadcast_height() -> None:
+    from src.resolver import StreamResolver
+
+    resolver = StreamResolver()
+    html = (
+        '<script>window.__PRELOADED_STATE__ = '
+        '{"viewCamBase":{"model":{"id":189387750,"username":"Yuyouwei-","status":"public","isLive":true,"streamName":"189387750"},'
+        '"broadcastSettings":{"fps":30,"width":1280,"height":720,"isSourcePreset":false,"presets":["480p","240p"]}},'
+        '"viewCam":{"isCamAvailable":true,"model":{"id":189387750,"username":"Yuyouwei-"}}};</script>'
+    )
+    doppio_master_hits = 0
+
+    async def fake_direct(url: str, headers=None, *, prefer_curl=False):
+        nonlocal doppio_master_hits
+        if "stripchat.com/Yuyouwei-" in url:
+            return 200, html, url
+        if "edge-hls.doppiocdn.org/hls/189387750/master/189387750_auto.m3u8" in url:
+            doppio_master_hits += 1
+            if doppio_master_hits == 1:
+                return (
+                    200,
+                    "#EXTM3U\n"
+                    '#EXT-X-STREAM-INF:BANDWIDTH=1373081,RESOLUTION=854x480,NAME="480p"\n'
+                    "https://media-hls.doppiocdn.org/b-hls-15/189387750/189387750_480p.m3u8\n",
+                    url,
+                )
+            return (
+                200,
+                "#EXTM3U\n"
+                '#EXT-X-STREAM-INF:BANDWIDTH=2952294,RESOLUTION=1280x720,NAME="source"\n'
+                "https://media-hls.doppiocdn.org/b-hls-15/189387750/189387750.m3u8\n"
+                '#EXT-X-STREAM-INF:BANDWIDTH=1373081,RESOLUTION=854x480,NAME="480p"\n'
+                "https://media-hls.doppiocdn.org/b-hls-15/189387750/189387750_480p.m3u8\n",
+                url,
+            )
+        if "edge-hls.doppiocdn." in url or "edge-hls.sacdnssedge.com" in url:
+            return 404, "", url
+        if "media-hls.doppiocdn.org/b-hls-15/189387750/189387750.m3u8" in url:
+            if doppio_master_hits == 1:
+                return 404, "", url
+            return 200, "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\nseg0.ts\n", url
+        return 404, "", url
+
+    resolver._http_get_with_url = fake_direct  # type: ignore[method-assign]
+    try:
+        resolved = await resolver.resolve_stream_url("Yuyouwei-", "stripchat", "Auto")
+        assert resolved["online"] is True
+        assert resolved["qualityLabel"] == "Auto (720p (nguồn))"
+        assert "189387750.m3u8" in resolved["qualityUrl"]
+        assert "480p" not in resolved["qualityUrl"]
+    finally:
+        await resolver.close()
+
+
+@pytest.mark.asyncio
+async def test_resolve_fresh_stream_treats_nested_auto_label_as_best(tmp_path: Path) -> None:
+    sess_mgr = SmartSessionManager(base_sessions_dir=tmp_path / "sessions")
+    mgr = RecordJobManager(session_manager=sess_mgr)
+    seen_targets: list[str] = []
+
+    async def fake_resolve(username: str, platform: str, quality_label: str) -> dict:
+        seen_targets.append(quality_label)
+        return {
+            "online": True,
+            "qualityUrl": "https://media-hls.doppiocdn.org/b-hls-15/189387750/189387750.m3u8",
+            "qualityLabel": "720p (nguồn)",
+        }
+
+    mgr.local_resolve_fn = fake_resolve
+    job = RecordJobState(
+        job_id="rec_auto_nested",
+        session_id="sess_auto_nested",
+        username="Yuyouwei-",
+        platform="stripchat",
+        quality_label="Auto (480p)",
+        quality_url="",
+        options={},
+    )
+    res = await mgr._resolve_fresh_stream(job)
+    assert res is not None
+    assert seen_targets == ["best"]
+
+
 
 
 

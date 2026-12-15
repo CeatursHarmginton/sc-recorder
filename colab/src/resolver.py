@@ -423,9 +423,18 @@ class StreamResolver:
             avatar_url = cover_url
 
         clean_presets = [p for p in broadcast_settings.get("presets", []) if "blurred" not in str(p)]
-        max_quality = clean_presets[0] if clean_presets else (
-            f"{broadcast_settings['height']}p" if broadcast_settings.get("height") else None
+        bs_h = int(broadcast_settings.get("height") or 0)
+        bs_fps = int(broadcast_settings.get("fps") or 0)
+        preset_max_h = max(
+            (int(m.group(1)) for p in clean_presets if (m := re.match(r"^(\d+)", str(p).strip()))),
+            default=0,
         )
+        if bs_h > preset_max_h:
+            max_quality = f"{bs_h}p{' 60fps' if bs_fps >= 50 else ''}"
+        else:
+            max_quality = clean_presets[0] if clean_presets else (
+                f"{bs_h}p" if bs_h else None
+            )
         return {
             "ok": True,
             "rateLimited": False,
@@ -885,20 +894,33 @@ class StreamResolver:
         return {"ok": False, "rateLimited": False, "httpStatus": last_status, "isOnline": False}
 
     async def _hls_get(self, url: str, headers: dict[str, str], proxy_url: str = "") -> tuple[int, str, bool]:
-        """Fetch HLS playlist trying direct IP first; only use proxy if direct is blocked/failed."""
-        try:
-            st, txt = await self._http_get(url, headers)
-            if 200 <= st < 400 and "#EXTM3U" in txt:
-                return st, txt, False
-        except Exception:
-            st, txt = 0, ""
-        if proxy_url:
+        """Fetch HLS playlist trying direct IP first (with curl_cffi fallback); only use proxy if direct is blocked/failed."""
+        st, txt = 0, ""
+        for use_curl in (False, True):
+            if use_curl and _CurlAsyncSession is None:
+                continue
             try:
-                p_st, p_txt, _ = await self._http_get_via_proxy(url, proxy_url, headers, timeout_sec=7.5)
-                if 200 <= p_st < 400 and "#EXTM3U" in p_txt:
-                    return p_st, p_txt, True
+                st, txt = await self._http_get(url, headers, prefer_curl=use_curl)
+                if 200 <= st < 400 and "#EXTM3U" in txt:
+                    return st, txt, False
             except Exception:
-                pass
+                st, txt = 0, ""
+        if proxy_url:
+            for use_curl in (False, True):
+                if use_curl and _CurlAsyncSession is None:
+                    continue
+                try:
+                    p_st, p_txt, _ = await self._http_get_via_proxy(
+                        url,
+                        proxy_url,
+                        headers,
+                        prefer_curl=use_curl,
+                        timeout_sec=7.5,
+                    )
+                    if 200 <= p_st < 400 and "#EXTM3U" in p_txt:
+                        return p_st, p_txt, True
+                except Exception:
+                    pass
         return st, txt, False
 
     async def get_stripchat_qualities(
@@ -966,12 +988,15 @@ class StreamResolver:
 
         master_candidates = [
             f"https://edge-hls.doppiocdn.org/hls/{stream_name}/master/{stream_name}_auto.m3u8?playlistType=standard&pkey={quote(pkey)}",
+            f"https://edge-hls.doppiocdn.com/hls/{stream_name}/master/{stream_name}_auto.m3u8?playlistType=standard&pkey={quote(pkey)}",
+            f"https://edge-hls.doppiocdn.org/hls/{stream_name}/master/{stream_name}.m3u8",
             f"https://edge-hls.sacdnssedge.com/hls/{stream_name}/master/{stream_name}_auto.m3u8?playlistType=standard&pkey={quote(pkey)}",
             f"https://edge-hls.sacdnssedge.com/hls/{stream_name}/master/{stream_name}.m3u8",
         ]
 
         hls_path = "b-hls-29"
-        hls_domain = "media-hls.doppiocdn.org"
+        doppio_hls_domain = "media-hls.doppiocdn.org"
+        parsed_hls_domain = ""
         seen: set[str] = set()
         qualities: list[dict[str, Any]] = []
 
@@ -991,8 +1016,10 @@ class StreamResolver:
                 return round(800000 * mult)
             return round(500000 * mult)
 
+        escaped_sname = re.escape(stream_name)
+
         def parse_master(text: str, base_url: str) -> list[dict[str, Any]]:
-            nonlocal hls_path, hls_domain
+            nonlocal hls_path, doppio_hls_domain, parsed_hls_domain
             out: list[dict[str, Any]] = []
             pm = re.search(r"/(b-hls-\d+)/", text)
             if pm:
@@ -1002,15 +1029,24 @@ class StreamResolver:
                 line = raw.strip()
                 if not line.startswith("#EXT-X-STREAM-INF"):
                     continue
-                url_line = lines[i + 1].strip() if i + 1 < len(lines) else ""
-                if not url_line or url_line.startswith("#") or "blurred" in url_line:
+                url_line = ""
+                for j in range(i + 1, min(i + 4, len(lines))):
+                    cand_line = lines[j].strip()
+                    if not cand_line:
+                        continue
+                    if not cand_line.startswith("#"):
+                        url_line = cand_line
+                    break
+                if not url_line or "blurred" in url_line:
                     continue
                 rm = re.search(r"RESOLUTION=(\d+)x(\d+)", line)
                 bm = re.search(r"BANDWIDTH=(\d+)", line)
                 fm = re.search(r"FRAME-RATE=([\d.]+)", line)
                 nm = re.search(r'NAME="([^"]+)"', line)
                 raw_name = nm.group(1).strip() if nm else ""
-                is_src = raw_name.lower() == "source" or bool(re.search(r"/(\d+)/\1\.m3u8", url_line))
+                is_src = raw_name.lower() == "source" or bool(
+                    re.search(rf"/{escaped_sname}/{escaped_sname}\.m3u8|/([^/?#]+)/\1\.m3u8", url_line)
+                )
                 h = int(rm.group(2)) if rm else (api_height if is_src else int(re.match(r"(\d+)", raw_name).group(1)) if re.match(r"(\d+)", raw_name) else 0)
                 if is_src and h <= 0:
                     h = api_height if api_height > 0 else 1080
@@ -1023,7 +1059,9 @@ class StreamResolver:
                 try:
                     host = urlsplit(resolved).hostname
                     if host:
-                        hls_domain = host
+                        parsed_hls_domain = host
+                        if "doppiocdn." in host:
+                            doppio_hls_domain = host
                 except Exception:
                     pass
                 if h > 0:
@@ -1043,9 +1081,20 @@ class StreamResolver:
         hdrs = {"Origin": "https://stripchat.com", "Referer": "https://stripchat.com/"}
         direct_cdn_confirmed = False
 
-        async def _try_master_candidates(proxy_u: str) -> None:
+        def _has_expected_top_quality() -> bool:
+            if not qualities:
+                return False
+            has_src = any(q.get("isSource") for q in qualities)
+            max_h = max((int(q.get("height") or 0) for q in qualities), default=0)
+            if has_src and (api_height <= 0 or max_h >= api_height):
+                return True
+            if api_height > 0:
+                return max_h >= api_height and (not api_is_source or has_src)
+            return max_h >= 720 and has_src
+
+        async def _try_master_candidates(proxy_u: str, candidates: list[str] | None = None) -> None:
             nonlocal ffmpeg_proxy_url, direct_cdn_confirmed
-            for m_url in master_candidates:
+            for m_url in (candidates or master_candidates):
                 try:
                     st, text, used_proxy_for_cdn = await self._hls_get(m_url, hdrs, proxy_url=proxy_u)
                     if 200 <= st < 300 and "#EXT-X-STREAM-INF" in text:
@@ -1057,7 +1106,7 @@ class StreamResolver:
                             if item["qualityStr"] not in seen:
                                 seen.add(item["qualityStr"])
                                 qualities.append(item)
-                        if "doppiocdn.org" in m_url or any(q["height"] >= 720 for q in qualities):
+                        if "doppiocdn." in m_url and _has_expected_top_quality():
                             break
                 except Exception:
                     continue
@@ -1083,41 +1132,71 @@ class StreamResolver:
                 }
                 await _try_master_candidates(via_proxy_url)
 
-        probe_set: list[str] = []
-        if api_is_source and api_height > 0 and "source" not in seen:
-            probe_set.append("source")
-        for p in api_presets:
-            ps = str(p)
-            if "blurred" not in ps and ps not in seen and ps not in probe_set:
-                probe_set.append(ps)
+        async def _probe_missing_presets() -> None:
+            max_so_far = max((int(q.get("height") or 0) for q in qualities), default=0)
+            probe_set: list[str] = []
+            # Note: Stripchat often sets isSourcePreset=False even when broadcastSettings.height is 720/1080 and `source` exists on doppiocdn!
+            if "source" not in seen and (
+                api_is_source
+                or api_height > max_so_far
+                or api_height >= 720
+                or not qualities
+            ):
+                probe_set.append("source")
+            if api_height > 0 and api_height > max_so_far:
+                if has_60 and f"{api_height}p60" not in seen and f"{api_height}p60" not in probe_set:
+                    probe_set.append(f"{api_height}p60")
+                if f"{api_height}p" not in seen and f"{api_height}p" not in probe_set:
+                    probe_set.append(f"{api_height}p")
+            for p in api_presets:
+                ps = str(p)
+                if "blurred" not in ps and ps not in seen and ps not in probe_set:
+                    probe_set.append(ps)
 
-        if probe_set:
+            if not probe_set:
+                return
+
             suffix = f"?playlistType=standard&pkey={quote(pkey)}&preferredVideoCodec=h264"
+            media_domains: list[str] = []
+            for dom in (doppio_hls_domain, "media-hls.doppiocdn.org", "media-hls.doppiocdn.com", parsed_hls_domain):
+                if dom and dom not in media_domains:
+                    media_domains.append(dom)
 
             async def _probe(q_str: str) -> dict[str, Any] | None:
-                base = (
-                    f"https://{hls_domain}/{hls_path}/{stream_name}/{stream_name}.m3u8"
-                    if q_str == "source"
-                    else f"https://{hls_domain}/{hls_path}/{stream_name}/{stream_name}_{q_str}.m3u8"
-                )
+                is_src = q_str == "source"
+                # `source` is only reliably served by doppiocdn, never by sacdnssedge if sacdnssedge omitted it
+                domains_to_try = [d for d in media_domains if "doppiocdn." in d] if is_src else media_domains
+                if not domains_to_try:
+                    domains_to_try = media_domains
+
+                # Only fall back to proxy during preset probing if direct CDN wasn't confirmed or top quality is still missing
+                probe_proxy = via_proxy_url if (not direct_cdn_confirmed or not _has_expected_top_quality()) else ""
                 found = None
-                probe_proxy = "" if direct_cdn_confirmed else via_proxy_url
-                for candidate in (base + suffix, base):
-                    try:
-                        st, txt, used_proxy_for_cdn = await self._hls_get(candidate, hdrs, proxy_url=probe_proxy)
-                        if 200 <= st < 400 and "#EXTM3U" in txt:
-                            if used_proxy_for_cdn and probe_proxy:
-                                nonlocal ffmpeg_proxy_url
-                                ffmpeg_proxy_url = probe_proxy
-                            found = candidate
-                            break
-                    except Exception:
-                        pass
+                for dom in domains_to_try:
+                    base = (
+                        f"https://{dom}/{hls_path}/{stream_name}/{stream_name}.m3u8"
+                        if is_src
+                        else f"https://{dom}/{hls_path}/{stream_name}/{stream_name}_{q_str}.m3u8"
+                    )
+                    for candidate in (base + suffix, base):
+                        try:
+                            st, txt, used_proxy_for_cdn = await self._hls_get(candidate, hdrs, proxy_url=probe_proxy)
+                            if 200 <= st < 400 and "#EXTM3U" in txt:
+                                if used_proxy_for_cdn and probe_proxy:
+                                    nonlocal ffmpeg_proxy_url
+                                    ffmpeg_proxy_url = probe_proxy
+                                found = candidate
+                                break
+                        except Exception:
+                            pass
+                    if found:
+                        break
                 if not found:
                     return None
-                is_src = q_str == "source"
                 m_h = re.match(r"^(\d+)p", q_str)
                 h = api_height if is_src else (int(m_h.group(1)) if m_h else 0)
+                if is_src and h <= 0:
+                    h = max_so_far if max_so_far > 0 else 720
                 if h <= 0:
                     return None
                 fps60 = has_60 if is_src else ("60" in q_str)
@@ -1140,10 +1219,23 @@ class StreamResolver:
                     seen.add(item["qualityStr"])
                     qualities.append(item)
 
+        await _probe_missing_presets()
+
+        # Warm-up guard: if SSR reports higher resolution (e.g. 720p) yet we only got 480p (common right as stream goes live),
+        # retry doppiocdn master + source probe once after a brief pause before settling for a lower quality.
         max_detected_h = max((int(q.get("height") or 0) for q in qualities), default=0)
+        if api_height > 0 and max_detected_h < api_height and "source" not in seen:
+            await asyncio.sleep(1.0)
+            await _try_master_candidates(via_proxy_url, master_candidates[:3])
+            await _probe_missing_presets()
+            max_detected_h = max((int(q.get("height") or 0) for q in qualities), default=0)
+
         for q in qualities:
             if q.get("isSource") and int(q.get("height") or 0) < max_detected_h:
                 q["height"] = max_detected_h
+                fps60 = int(q.get("fps") or 0) >= 50
+                q["resolution"] = f"{round(max_detected_h * 16 / 9)}x{max_detected_h}"
+                q["label"] = f"{max_detected_h}p{' 60fps' if fps60 else ''} (nguồn)"
 
         qualities.sort(
             key=lambda q: (
