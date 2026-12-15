@@ -796,18 +796,42 @@ async def test_relay_loop_wires_manager_notify_cb_and_emits_progress(tmp_path: P
     sm = SmartSessionManager(base_sessions_dir=tmp_path / "sessions")
     mgr = RecordJobManager(session_manager=sm)
     sent_frames: list[dict] = []
+    sent_batches: list[dict] = []
+    ws_connect_kwargs: list[dict] = []
+
+    class FakeResp:
+        status_code = 200
+
+        def json(self) -> dict:
+            return {"ok": True, "hasActiveViewers": True, "commands": []}
+
+    class FakeHttpClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb) -> None:
+            return None
+
+        async def post(self, url: str, json=None, headers=None):
+            sent_batches.append({"url": url, "json": json, "headers": headers})
+            return FakeResp()
 
     class FakeWs:
         async def send(self, raw: str) -> None:
-            sent_frames.append(json.loads(raw))
+            sent_frames.append(json.loads(raw) if raw.startswith("{") else {"raw": raw})
 
         def __aiter__(self):
             return self
 
         async def __anext__(self) -> str:
-            # Trigger progress emit through manager.notify_cb while connected, then close loop
+            # Trigger progress emit through manager.notify_cb while connected, allow batch loop to flush, then exit
             assert mgr.notify_cb is not None, "manager.notify_cb must be wired on relay connect!"
-            await mgr.notify_cb("progress", {"jobId": "rec_wiring_1", "job": {"bytesDone": 12345}})
+            await mgr.notify_cb("job_delta", {"jobId": "rec_wiring_1", "delta": {"bytesDone": 12345, "logsDelta": ["[00:01] ok"]}})
+            await mgr.notify_cb("done", {"jobId": "rec_wiring_1", "job": {"bytesDone": 12345}})
+            await asyncio.sleep(0.05)
             raise asyncio.CancelledError()
 
     class FakeConnectCtx:
@@ -817,8 +841,13 @@ async def test_relay_loop_wires_manager_notify_cb_and_emits_progress(tmp_path: P
         async def __aexit__(self, exc_type, exc, tb) -> None:
             return None
 
-    fake_ws_mod = types.SimpleNamespace(connect=lambda *args, **kwargs: FakeConnectCtx())
+    def fake_connect(*args, **kwargs):
+        ws_connect_kwargs.append(kwargs)
+        return FakeConnectCtx()
+
+    fake_ws_mod = types.SimpleNamespace(connect=fake_connect)
     monkeypatch.setitem(sys.modules, "websockets", fake_ws_mod)
+    monkeypatch.setattr(relay_client.httpx, "AsyncClient", FakeHttpClient)
     monkeypatch.setattr(relay_client, "COLAB_RELAY_URL", "https://relay.example")
     monkeypatch.setattr(relay_client, "COLAB_RELAY_ROOM_ID", "ctb-test-wiring")
     monkeypatch.setattr(relay_client, "COLAB_RELAY_TOKEN", "tok_test")
@@ -827,8 +856,38 @@ async def test_relay_loop_wires_manager_notify_cb_and_emits_progress(tmp_path: P
         await relay_client._relay_loop(mgr, watcher=None)
 
     assert mgr.notify_cb is not None
+    assert ws_connect_kwargs and ws_connect_kwargs[0].get("ping_interval") is None
     assert any(f.get("type") == "hello" for f in sent_frames)
-    assert any(f.get("type") == "progress" and f.get("job", {}).get("bytesDone") == 12345 for f in sent_frames)
+    assert len(sent_batches) >= 1
+    assert any(
+        any(jd.get("jobId") == "rec_wiring_1" and jd.get("delta", {}).get("bytesDone") == 12345 for jd in b["json"].get("jobDeltas", []))
+        for b in sent_batches
+    )
+    assert any(
+        any(ev.get("type") == "done" and ev.get("job", {}).get("bytesDone") == 12345 for ev in b["json"].get("events", []))
+        for b in sent_batches
+    )
+
+
+def test_relay_batch_buffer_coalesces_logs_and_restores_on_failure() -> None:
+    import src.relay_client as relay_client
+
+    buf = relay_client.RelayBatchBuffer()
+    buf.add_job_delta("j1", {"bytesDone": 100, "logsDelta": ["l1", "l2"]})
+    lines = buf.add_job_delta("j1", {"bytesDone": 200, "logsDelta": ["l3"]})
+    assert lines == 3
+
+    payload = buf.pop_payload({"activeJobs": 1})
+    assert not buf.has_data()
+    assert payload["jobDeltas"][0]["delta"]["bytesDone"] == 200
+    assert payload["jobDeltas"][0]["delta"]["logsDelta"] == ["l1", "l2", "l3"]
+
+    # New log arrives while HTTP POST is in-flight & fails -> restore must preserve exact order
+    buf.add_job_delta("j1", {"bytesDone": 300, "logsDelta": ["l4"]})
+    buf.restore_payload(payload)
+    restored = buf.pop_payload({"activeJobs": 1})
+    assert restored["jobDeltas"][0]["delta"]["bytesDone"] == 300
+    assert restored["jobDeltas"][0]["delta"]["logsDelta"] == ["l1", "l2", "l3", "l4"]
 
 
 @pytest.mark.asyncio

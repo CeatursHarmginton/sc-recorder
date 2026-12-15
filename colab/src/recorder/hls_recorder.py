@@ -1422,7 +1422,7 @@ class RecordJobManager:
 
                     now_m = time.monotonic()
                     logs_changed = len(job.logs) != last_log_count
-                    emit_interval = 2.5 if self.has_active_viewers else 15.0
+                    emit_interval = 3.0 if self.has_active_viewers else 50.0
                     if (logs_changed and self.has_active_viewers) or (now_m - last_emit >= emit_interval):
                         last_emit = now_m
                         last_log_count = len(job.logs)
@@ -1723,7 +1723,8 @@ class RecordJobManager:
                     "partTotal": 1,
                 })
                 now_t = time.monotonic()
-                if now_t - last_emit_t >= 1.2:
+                phase2_interval = 3.0 if self.has_active_viewers else 25.0
+                if now_t - last_emit_t >= phase2_interval:
                     last_emit_t = now_t
                     await self._emit("progress", job)
 
@@ -1816,7 +1817,8 @@ class RecordJobManager:
                     "stageLabel": f"Đang upload {mp4_name} lên Drive",
                 })
                 now_t = time.monotonic()
-                if now_t - last_up_emit >= 1.2 or done_b >= denom:
+                phase2_interval = 3.0 if self.has_active_viewers else 25.0
+                if now_t - last_up_emit >= phase2_interval or done_b >= denom:
                     last_up_emit = now_t
                     await self._emit("progress", job)
 
@@ -1997,7 +1999,8 @@ class RecordJobManager:
                         "partTotal": part_count,
                     })
                     now_t = time.monotonic()
-                    if now_t - last_dl_emit >= 1.0:
+                    phase2_interval = 3.0 if self.has_active_viewers else 25.0
+                    if now_t - last_dl_emit >= phase2_interval:
                         last_dl_emit = now_t
                         await self._emit("progress", job)
 
@@ -2027,7 +2030,8 @@ class RecordJobManager:
                         "partTotal": part_count,
                     })
                     now_t = time.monotonic()
-                    if completed_parts == part_count or now_t - last_dl_emit >= 0.8:
+                    phase2_interval = 3.0 if self.has_active_viewers else 25.0
+                    if completed_parts == part_count or now_t - last_dl_emit >= phase2_interval:
                         last_dl_emit = now_t
                         await self._emit("progress", job)
 
@@ -2122,7 +2126,8 @@ class RecordJobManager:
                     "stageLabel": f"Đang upload {mp4_name} lên Drive",
                 })
                 now_t = time.monotonic()
-                if now_t - last_up_emit >= 1.2 or done_b >= denom:
+                phase2_interval = 3.0 if self.has_active_viewers else 25.0
+                if now_t - last_up_emit >= phase2_interval or done_b >= denom:
                     last_up_emit = now_t
                     await self._emit("progress", job)
 
