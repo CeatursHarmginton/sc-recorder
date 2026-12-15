@@ -5,16 +5,69 @@ import contextvars
 import json
 import shutil
 import subprocess
+import threading
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 from .config import MIN_PART_SECONDS, SAFETY_DISK_FREE_BYTES
 
 _SKIPPED_PARTS_CTX: contextvars.ContextVar[list[dict[str, Any]] | None] = contextvars.ContextVar(
     "ctbcap_skipped_parts", default=None
 )
+_MERGE_PROGRESS_CTX: contextvars.ContextVar[Callable[[dict[str, Any]], None] | None] = contextvars.ContextVar(
+    "ctbcap_merge_progress_cb", default=None
+)
+
+
+@contextmanager
+def merge_progress_callback(cb: Callable[[dict[str, Any]], None] | None) -> Iterator[None]:
+    """Attach a thread-safe progress listener for ffprobe validation & FFmpeg concat/normalize stages."""
+    token = _MERGE_PROGRESS_CTX.set(cb)
+    try:
+        yield
+    finally:
+        _MERGE_PROGRESS_CTX.reset(token)
+
+
+def format_eta_vi(seconds: float) -> str:
+    sec = max(0, int(round(seconds)))
+    if sec < 60:
+        return f"{sec}s"
+    mins, rem = divmod(sec, 60)
+    if mins < 60:
+        return f"{mins}p {rem:02d}s"
+    hrs, mins_rem = divmod(mins, 60)
+    return f"{hrs}g {mins_rem:02d}p"
+
+
+def _emit_merge_progress(
+    fraction: float,
+    stage_label: str,
+    *,
+    out_bytes: int = 0,
+    total_bytes: int = 0,
+    part_current: int = 0,
+    part_total: int = 0,
+    speed_bps: float = 0.0,
+) -> None:
+    cb = _MERGE_PROGRESS_CTX.get()
+    if cb is None:
+        return
+    try:
+        cb({
+            "fraction": max(0.0, min(1.0, float(fraction))),
+            "stageLabel": stage_label,
+            "outBytes": max(0, int(out_bytes)),
+            "totalBytes": max(0, int(total_bytes)),
+            "partCurrent": max(0, int(part_current)),
+            "partTotal": max(0, int(part_total)),
+            "speedBps": max(0.0, float(speed_bps)),
+        })
+    except Exception:
+        pass
 
 
 @contextmanager
@@ -152,7 +205,7 @@ def probe_media_info(file_path: Path) -> dict[str, Any]:
             h = st.get("height")
             sig_parts.append(f"{c}:{w}x{h}" if w and h else c)
         signature = "|".join(sig_parts) or "default"
-        return {"duration": duration, "signature": signature, "size": size, "valid": True}
+        return {"duration": duration, "signature": signature, "size": size, "valid": True, "streams": streams}
     except Exception as exc:
         return {"duration": 0.0, "signature": "invalid", "size": size, "valid": False, "error": str(exc)[:200]}
 
@@ -166,8 +219,200 @@ def _run_ffmpeg_checked(cmd: list[str], step_label: str = "FFmpeg") -> None:
         raise RuntimeError(f"{step_label} thất bại ({tail[:240]})")
 
 
+def _run_ffmpeg_with_progress(
+    cmd: list[str],
+    step_label: str = "FFmpeg",
+    *,
+    base_label: str = "",
+    output_path: Path | None = None,
+    total_duration_sec: float = 0.0,
+    total_input_bytes: int = 0,
+    frac_start: float = 0.08,
+    frac_end: float = 0.98,
+    part_current: int = 0,
+    part_total: int = 0,
+    has_faststart: bool = False,
+) -> None:
+    """
+    Execute FFmpeg while streaming real-time progress (-progress pipe:1) + faststart heartbeat
+    when a merge_progress_callback is active; falls back to _run_ffmpeg_checked otherwise.
+    """
+    if _MERGE_PROGRESS_CTX.get() is None or len(cmd) < 3:
+        _run_ffmpeg_checked(cmd, step_label)
+        return
+
+    prog_cmd = [*cmd[:-1], "-progress", "pipe:1", "-nostats", cmd[-1]]
+    display_base = base_label or step_label
+    start_t = time.monotonic()
+    state_lock = threading.Lock()
+    state = {
+        "out_sec": 0.0,
+        "out_bytes": 0,
+        "speed_x": 0.0,
+        "last_emit": 0.0,
+        "mux_finished": False,
+        "done": False,
+    }
+    stderr_lines: list[str] = []
+
+    def build_and_emit(force: bool = False) -> None:
+        now = time.monotonic()
+        with state_lock:
+            if state["done"] and not force:
+                return
+            if not force and (now - state["last_emit"] < 1.8):
+                return
+            state["last_emit"] = now
+            out_sec = float(state["out_sec"])
+            out_b = int(state["out_bytes"])
+            speed_x = float(state["speed_x"])
+            mux_done = bool(state["mux_finished"])
+
+        if output_path is not None:
+            try:
+                if output_path.is_file():
+                    out_b = max(out_b, output_path.stat().st_size)
+            except OSError:
+                pass
+
+        elapsed = max(0.2, now - start_t)
+        speed_bps = out_b / elapsed if out_b > 0 else 0.0
+
+        ratio = 0.0
+        if total_duration_sec > 1.0 and out_sec > 0.0:
+            ratio = min(1.0, out_sec / total_duration_sec)
+        elif total_input_bytes > 0 and out_b > 0:
+            ratio = min(0.98, out_b / total_input_bytes)
+
+        in_faststart = has_faststart and (mux_done or (total_duration_sec > 5.0 and ratio >= 0.985 and elapsed > 3.0))
+        if in_faststart:
+            frac = frac_start + (frac_end - frac_start) * 0.96
+            lbl = f"Đang tối ưu chỉ mục MP4 faststart (bước cuối FFmpeg • đã chạy {format_eta_vi(elapsed)})"
+        else:
+            mux_cap = 0.93 if has_faststart else 0.99
+            frac = frac_start + (frac_end - frac_start) * min(mux_cap, ratio * mux_cap)
+            meta_bits: list[str] = []
+            if ratio > 0.01:
+                meta_bits.append(f"{min(99, int(round(ratio * 100)))}%")
+            if speed_x > 0.05:
+                meta_bits.append(f"{speed_x:.1f}x")
+            eta_sec = 0.0
+            if total_duration_sec > 1.0 and out_sec > 0.5 and speed_x > 0.05:
+                eta_sec = max(0.0, (total_duration_sec - out_sec) / speed_x)
+                if has_faststart and total_input_bytes > 200 * 1024 * 1024:
+                    eta_sec += min(45.0, (total_input_bytes / (1024**3)) * 8.0)
+            elif ratio >= 0.05 and elapsed >= 2.0:
+                eta_sec = max(0.0, (elapsed / ratio) - elapsed)
+            if eta_sec >= 1.0:
+                meta_bits.append(f"còn ~{format_eta_vi(eta_sec)}")
+            else:
+                meta_bits.append(f"đã chạy {format_eta_vi(elapsed)}")
+            suffix = f" ({' • '.join(meta_bits)})" if meta_bits else ""
+            lbl = f"{display_base}{suffix}"
+
+        _emit_merge_progress(
+            frac,
+            lbl,
+            out_bytes=out_b,
+            total_bytes=max(total_input_bytes, out_b),
+            part_current=part_current,
+            part_total=part_total,
+            speed_bps=speed_bps,
+        )
+
+    proc = subprocess.Popen(
+        prog_cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+    )
+
+    def _drain_stderr() -> None:
+        if proc.stderr is None:
+            return
+        try:
+            for ln in proc.stderr:
+                s = ln.strip()
+                if s:
+                    stderr_lines.append(s)
+                    if len(stderr_lines) > 80:
+                        del stderr_lines[:40]
+        except Exception:
+            pass
+
+    def _heartbeat_loop() -> None:
+        while proc.poll() is None:
+            time.sleep(2.2)
+            with state_lock:
+                if state["done"]:
+                    return
+                since = time.monotonic() - state["last_emit"]
+                if state["out_sec"] > 0 and total_duration_sec > 5.0 and state["out_sec"] >= total_duration_sec * 0.985:
+                    state["mux_finished"] = True
+            if since >= 2.0:
+                build_and_emit(force=True)
+
+    t_err = threading.Thread(target=_drain_stderr, daemon=True)
+    t_hb = threading.Thread(target=_heartbeat_loop, daemon=True)
+    t_err.start()
+    t_hb.start()
+
+    build_and_emit(force=True)
+    try:
+        if proc.stdout is not None:
+            for raw_line in proc.stdout:
+                line = raw_line.strip()
+                if not line or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip()
+                v = v.strip()
+                if k in ("out_time_us", "out_time_ms"):
+                    try:
+                        val_us = int(v)
+                        if val_us > 0:
+                            with state_lock:
+                                state["out_sec"] = max(state["out_sec"], val_us / 1_000_000.0)
+                    except ValueError:
+                        pass
+                elif k == "total_size":
+                    try:
+                        sz = int(v)
+                        if sz > 0:
+                            with state_lock:
+                                state["out_bytes"] = max(state["out_bytes"], sz)
+                    except ValueError:
+                        pass
+                elif k == "speed":
+                    v_clean = v.rstrip("xX ").strip()
+                    try:
+                        sx = float(v_clean)
+                        if sx > 0:
+                            with state_lock:
+                                state["speed_x"] = sx
+                    except ValueError:
+                        pass
+                elif k == "progress":
+                    if v == "end":
+                        with state_lock:
+                            state["mux_finished"] = True
+                        build_and_emit(force=True)
+                    else:
+                        build_and_emit(force=False)
+        rc = proc.wait()
+    finally:
+        with state_lock:
+            state["done"] = True
+        t_err.join(timeout=2.0)
+
+    if rc != 0:
+        tail = " | ".join(stderr_lines[-3:]) if stderr_lines else f"exit code {rc}"
+        raise RuntimeError(f"{step_label} thất bại ({tail[:240]})")
+
+
 def _probe_stream_details(file_path: Path) -> dict[str, Any]:
-    """Probe resolution, audio presence, duration and readability with ffprobe."""
+    """Probe resolution, audio presence, duration and readability with a single ffprobe pass."""
     info = probe_media_info(file_path)
     has_audio = False
     has_video = False
@@ -175,7 +420,8 @@ def _probe_stream_details(file_path: Path) -> dict[str, Any]:
     audio_codec = ""
     width = 0
     height = 0
-    if shutil.which("ffprobe") and file_path.is_file():
+    streams = info.get("streams")
+    if streams is None and shutil.which("ffprobe") and file_path.is_file():
         try:
             cmd = [
                 "ffprobe",
@@ -188,25 +434,25 @@ def _probe_stream_details(file_path: Path) -> dict[str, Any]:
                 str(file_path),
             ]
             out = subprocess.check_output(cmd, text=True, timeout=15)
-            data = json.loads(out or "{}")
-            for st in data.get("streams") or []:
-                ctype = str(st.get("codec_type") or "").lower()
-                cname = str(st.get("codec_name") or "").lower()
-                if ctype == "video":
-                    has_video = True
-                    if cname and not video_codec:
-                        video_codec = cname
-                    w = int(st.get("width") or 0)
-                    h = int(st.get("height") or 0)
-                    if w > 0 and h > 0:
-                        width = max(width, w)
-                        height = max(height, h)
-                elif ctype == "audio":
-                    has_audio = True
-                    if cname and not audio_codec:
-                        audio_codec = cname
+            streams = (json.loads(out or "{}")).get("streams") or []
         except Exception:
-            pass
+            streams = []
+    for st in streams or []:
+        ctype = str(st.get("codec_type") or "").lower()
+        cname = str(st.get("codec_name") or "").lower()
+        if ctype == "video":
+            has_video = True
+            if cname and not video_codec:
+                video_codec = cname
+            w = int(st.get("width") or 0)
+            h = int(st.get("height") or 0)
+            if w > 0 and h > 0:
+                width = max(width, w)
+                height = max(height, h)
+        elif ctype == "audio":
+            has_audio = True
+            if cname and not audio_codec:
+                audio_codec = cname
     info["has_video"] = has_video
     info["has_audio"] = has_audio
     info["video_codec"] = video_codec
@@ -270,7 +516,21 @@ def _filter_readable_media_files_with_details(valid: list[Path]) -> tuple[list[P
     readable: list[Path] = []
     readable_details: list[dict[str, Any]] = []
     bad: list[tuple[Path, str]] = []
-    for p in valid:
+    total_candidates = len(valid)
+    total_in_bytes = sum((p.stat().st_size for p in valid if p.is_file()), 0)
+    last_probe_emit = 0.0
+    for idx, p in enumerate(valid, start=1):
+        now_p = time.monotonic()
+        if idx == 1 or idx == total_candidates or (now_p - last_probe_emit >= 1.5):
+            last_probe_emit = now_p
+            _emit_merge_progress(
+                0.08 * (idx / max(1, total_candidates)),
+                f"Đang kiểm tra tính toàn vẹn part {idx}/{total_candidates}...",
+                out_bytes=0,
+                total_bytes=total_in_bytes,
+                part_current=idx,
+                part_total=total_candidates,
+            )
         details = _probe_stream_details(p)
         if details.get("readable"):
             readable.append(p)
@@ -321,13 +581,20 @@ def _has_heterogeneous_mp4_streams(details: list[dict[str, Any]]) -> bool:
     return False
 
 
-def _normalize_parts_and_concat_mp4(valid_paths: list[Path], output_path: Path) -> Path:
+def _normalize_parts_and_concat_mp4(
+    valid_paths: list[Path],
+    output_path: Path,
+    preprobed_details: list[dict[str, Any]] | None = None,
+) -> Path:
     """
     Tier 4 fallback when lossless concat fails (e.g. resolution/codec switch mid-stream
     or corrupt timestamps/packets): normalize each part cleanly to uniform H.264/AAC MPEG-TS
     then concatenate losslessly into +faststart MP4.
     """
-    details = [_probe_stream_details(p) for p in valid_paths]
+    details = preprobed_details if (preprobed_details and len(preprobed_details) == len(valid_paths)) else [
+        _probe_stream_details(p) for p in valid_paths
+    ]
+    total_in_bytes = sum((int(d.get("size") or 0) for d in details), 0)
     max_w = max((int(d.get("width") or 0) for d in details), default=0)
     max_h = max((int(d.get("height") or 0) for d in details), default=0)
     target_w = max(2, (max_w // 2) * 2) if max_w > 0 else 1280
@@ -349,6 +616,8 @@ def _normalize_parts_and_concat_mp4(valid_paths: list[Path], output_path: Path) 
             f"pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p"
         )
         failed_errors: list[str] = []
+        n_parts = max(1, len(valid_paths))
+        acc_ts_bytes = 0
         for idx, (src_p, d) in enumerate(zip(valid_paths, details), start=1):
             if len(valid_paths) > 1 and not d.get("readable", True):
                 _record_skipped_part(src_p, str(d.get("error") or "unreadable_stream"))
@@ -402,8 +671,22 @@ def _normalize_parts_and_concat_mp4(valid_paths: list[Path], output_path: Path) 
             elif has_video:
                 cmd.extend(["-map", "0:v:0", "-map", "0:a:0"])
             cmd.extend(["-f", "mpegts", str(ts_out)])
+            p_frac_start = 0.08 + 0.80 * ((idx - 1) / n_parts)
+            p_frac_end = 0.08 + 0.80 * (idx / n_parts)
             try:
-                _run_ffmpeg_checked(cmd, f"Chuẩn hóa part {idx}/{len(valid_paths)} ({src_p.name})")
+                _run_ffmpeg_with_progress(
+                    cmd,
+                    f"Chuẩn hóa part {idx}/{len(valid_paths)} ({src_p.name})",
+                    base_label=f"Đang đồng bộ độ phân giải part {idx}/{len(valid_paths)} ({target_w}x{target_h})",
+                    output_path=ts_out,
+                    total_duration_sec=float(d.get("duration") or 0.0),
+                    total_input_bytes=int(d.get("size") or total_in_bytes),
+                    frac_start=p_frac_start,
+                    frac_end=p_frac_end,
+                    part_current=idx,
+                    part_total=len(valid_paths),
+                    has_faststart=False,
+                )
             except Exception as part_exc:
                 ts_out.unlink(missing_ok=True)
                 if len(valid_paths) == 1:
@@ -413,6 +696,7 @@ def _normalize_parts_and_concat_mp4(valid_paths: list[Path], output_path: Path) 
                 continue
             if ts_out.is_file() and ts_out.stat().st_size > 0:
                 ts_parts.append(ts_out)
+                acc_ts_bytes += ts_out.stat().st_size
 
         if not ts_parts:
             if failed_errors:
@@ -442,7 +726,20 @@ def _normalize_parts_and_concat_mp4(valid_paths: list[Path], output_path: Path) 
             "+faststart",
             str(output_path),
         ]
-        _run_ffmpeg_checked(final_cmd, "Ghép MP4 sau chuẩn hóa")
+        total_dur = sum((float(d.get("duration") or 0.0) for d in details), 0.0)
+        _run_ffmpeg_with_progress(
+            final_cmd,
+            "Ghép MP4 sau chuẩn hóa",
+            base_label=f"Đang đóng gói MP4 hoàn chỉnh ({len(ts_parts)} phần)",
+            output_path=output_path,
+            total_duration_sec=total_dur,
+            total_input_bytes=acc_ts_bytes or total_in_bytes,
+            frac_start=0.88,
+            frac_end=0.99,
+            part_current=len(ts_parts),
+            part_total=len(valid_paths),
+            has_faststart=True,
+        )
         if not output_path.is_file() or output_path.stat().st_size == 0:
             raise RuntimeError("FFmpeg tạo file MP4 sau chuẩn hóa bị rỗng.")
         return output_path
@@ -540,10 +837,12 @@ def concat_to_mp4(input_paths: list[Path], output_path: Path) -> Path:
     if not shutil.which("ffmpeg"):
         raise RuntimeError("Không tìm thấy ffmpeg trên hệ thống.")
     valid, valid_details = _filter_readable_media_files_with_details(valid)
+    total_dur = sum((float(d.get("duration") or 0.0) for d in valid_details), 0.0)
+    total_in_bytes = sum((int(d.get("size") or 0) for d in valid_details), 0) or sum((p.stat().st_size for p in valid), 0)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     if _has_heterogeneous_mp4_streams(valid_details):
-        return _normalize_parts_and_concat_mp4(valid, output_path)
+        return _normalize_parts_and_concat_mp4(valid, output_path, preprobed_details=valid_details)
     concat_list = output_path.parent / f".concat_{output_path.stem}.txt"
     lines = []
     for p in valid:
@@ -551,6 +850,7 @@ def concat_to_mp4(input_paths: list[Path], output_path: Path) -> Path:
         lines.append(f"file '{escaped}'")
     concat_list.write_text("\n".join(lines), encoding="utf-8")
 
+    part_label = f"Đang ghép {len(valid)} phần sang MP4" if len(valid) > 1 else f"Đang chuyển sang MP4 ({output_path.name})"
     try:
         base_cmd = [
             "ffmpeg",
@@ -572,8 +872,21 @@ def concat_to_mp4(input_paths: list[Path], output_path: Path) -> Path:
             str(output_path),
         ]
         try:
-            _run_ffmpeg_checked(base_cmd, "FFmpeg concat MP4")
+            _run_ffmpeg_with_progress(
+                base_cmd,
+                "FFmpeg concat MP4",
+                base_label=part_label,
+                output_path=output_path,
+                total_duration_sec=total_dur,
+                total_input_bytes=total_in_bytes,
+                frac_start=0.08,
+                frac_end=0.99,
+                part_current=len(valid),
+                part_total=len(valid),
+                has_faststart=True,
+            )
         except Exception:
+            output_path.unlink(missing_ok=True)
             retry_cmd = [
                 "ffmpeg",
                 "-y",
@@ -602,8 +915,21 @@ def concat_to_mp4(input_paths: list[Path], output_path: Path) -> Path:
                 str(output_path),
             ]
             try:
-                _run_ffmpeg_checked(retry_cmd, "FFmpeg concat MP4 (remux)")
+                _run_ffmpeg_with_progress(
+                    retry_cmd,
+                    "FFmpeg concat MP4 (remux)",
+                    base_label=f"{part_label} (sửa timestamp)",
+                    output_path=output_path,
+                    total_duration_sec=total_dur,
+                    total_input_bytes=total_in_bytes,
+                    frac_start=0.08,
+                    frac_end=0.99,
+                    part_current=len(valid),
+                    part_total=len(valid),
+                    has_faststart=True,
+                )
             except Exception:
+                output_path.unlink(missing_ok=True)
                 # Tier 3: keep lossless video (-c:v copy) and convert audio to AAC if audio codec blocked MP4 muxing
                 audio_compat_cmd = [
                     "ffmpeg",
@@ -635,10 +961,23 @@ def concat_to_mp4(input_paths: list[Path], output_path: Path) -> Path:
                     str(output_path),
                 ]
                 try:
-                    _run_ffmpeg_checked(audio_compat_cmd, "FFmpeg concat MP4 (AAC)")
+                    _run_ffmpeg_with_progress(
+                        audio_compat_cmd,
+                        "FFmpeg concat MP4 (AAC)",
+                        base_label=f"{part_label} (đồng bộ âm thanh AAC)",
+                        output_path=output_path,
+                        total_duration_sec=total_dur,
+                        total_input_bytes=total_in_bytes,
+                        frac_start=0.08,
+                        frac_end=0.99,
+                        part_current=len(valid),
+                        part_total=len(valid),
+                        has_faststart=True,
+                    )
                 except Exception:
+                    output_path.unlink(missing_ok=True)
                     # Tier 4: normalize differing resolutions/codecs/timestamps across parts instead of failing
-                    _normalize_parts_and_concat_mp4(valid, output_path)
+                    _normalize_parts_and_concat_mp4(valid, output_path, preprobed_details=valid_details)
         if not output_path.is_file() or output_path.stat().st_size == 0:
             raise RuntimeError("FFmpeg tạo ra file MP4 rỗng.")
         return output_path

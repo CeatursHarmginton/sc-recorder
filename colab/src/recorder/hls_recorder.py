@@ -21,7 +21,9 @@ from ..merger import (
     async_concat_media_files,
     async_concat_to_mp4,
     collect_skipped_parts,
+    format_eta_vi,
     get_disk_free,
+    merge_progress_callback,
     probe_media_info,
     should_skip_merge_due_to_space,
 )
@@ -322,7 +324,8 @@ class RecordJobManager:
     async def _emit(self, event_type: str, job: RecordJobState) -> None:
         job.extra_view["pendingUploadCount"] = self.job_pending_upload_count(job.job_id)
         if self.notify_cb:
-            sess = self.session_manager.get(job.session_id)
+            is_merge_or_conv = job.job_id.startswith(("merge_", "conv_"))
+            sess = None if is_merge_or_conv else self.session_manager.get(job.session_id)
             try:
                 if event_type == "progress":
                     delta = job.consume_delta(sess)
@@ -1818,34 +1821,41 @@ class RecordJobManager:
                 "driveFolderId": folder_id,
             }
             job.step = "downloading_parts"
+            job.bytes_done = 0
             job.current_file = part_obj["fileName"]
             job.extra_view.update({
                 "progressPct": 5.0,
                 "totalBytes": src_size,
-                "stageLabel": f"Đang tải {part_obj['fileName']} từ Drive",
-                "partCurrent": 1,
+                "stageLabel": f"Đang tải {part_obj['fileName']} từ Drive...",
+                "partCurrent": 0,
                 "partTotal": 1,
             })
             job.log(f"[Convert MP4] Đang tải {part_obj['fileName']} từ Drive...")
             await self._emit("progress", job)
 
-            last_emit_t = time.monotonic()
+            dl_start_t = time.monotonic()
+            last_emit_t = dl_start_t
 
             async def on_dl_prog(done_b: int, tot_b: int) -> None:
                 nonlocal last_emit_t
+                now_t = time.monotonic()
                 job.bytes_done = done_b
                 denom = max(int(tot_b or src_size or 0), 1)
-                pct = 5.0 + 50.0 * min(1.0, done_b / denom)
+                ratio = min(1.0, done_b / denom)
+                pct = 5.0 + 49.0 * ratio
+                elapsed = max(0.2, now_t - dl_start_t)
+                dl_spd = done_b / elapsed if done_b > 0 else 0.0
+                job.speed = round(dl_spd, 1)
+                spd_txt = f"{dl_spd / (1024**2):.1f} MB/s" if dl_spd >= 1024 * 1024 else f"{max(1, int(dl_spd / 1024))} KB/s"
+                eta_txt = f" • còn ~{format_eta_vi((denom - done_b) / dl_spd)}" if (dl_spd > 32768 and done_b < denom) else ""
                 job.extra_view.update({
                     "progressPct": round(pct, 1),
                     "totalBytes": int(tot_b or src_size or done_b),
-                    "stageLabel": f"Đang tải {part_obj['fileName']} từ Drive",
-                    "partCurrent": 1,
+                    "stageLabel": f"Đang tải {part_obj['fileName']} ({spd_txt}{eta_txt})",
+                    "partCurrent": 1 if done_b >= denom else 0,
                     "partTotal": 1,
                 })
-                now_t = time.monotonic()
-                phase2_interval = 3.0 if self.has_active_viewers else 25.0
-                if now_t - last_emit_t >= phase2_interval:
+                if now_t - last_emit_t >= 2.0 or done_b >= denom:
                     last_emit_t = now_t
                     await self._emit("progress", job)
 
@@ -1865,17 +1875,55 @@ class RecordJobManager:
             job.status = "merging"
             job.step = "remux_mp4"
             job.current_file = mp4_name
+            job.bytes_done = 0
+            if self._concat_sem.locked():
+                job.extra_view.update({
+                    "progressPct": 55.0,
+                    "totalBytes": dl_bytes,
+                    "stageLabel": "Đang chờ tới lượt FFmpeg convert MP4 (xếp hàng CPU Colab)...",
+                })
+                await self._emit("progress", job)
+
+            loop = asyncio.get_running_loop()
+            last_ff_emit = 0.0
+
+            def on_conv_ffmpeg_prog(info: dict[str, Any]) -> None:
+                nonlocal last_ff_emit
+                now_f = time.monotonic()
+                frac = float(info.get("fraction") or 0.0)
+                pct = round(55.0 + 19.0 * frac, 1)
+                out_b = int(info.get("outBytes") or 0)
+                tot_b = int(info.get("totalBytes") or dl_bytes)
+                lbl = str(info.get("stageLabel") or f"Đang convert sang {mp4_name} (FFmpeg)")
+                spd = float(info.get("speedBps") or 0.0)
+
+                def _apply() -> None:
+                    nonlocal last_ff_emit
+                    job.bytes_done = out_b
+                    job.speed = round(spd, 1)
+                    job.extra_view.update({
+                        "progressPct": pct,
+                        "totalBytes": tot_b,
+                        "stageLabel": lbl,
+                    })
+                    if now_f - last_ff_emit >= 2.0 or frac >= 0.96:
+                        last_ff_emit = now_f
+                        asyncio.create_task(self._emit("progress", job))
+
+                loop.call_soon_threadsafe(_apply)
+
             job.extra_view.update({
-                "progressPct": 62.0,
+                "progressPct": 56.0,
                 "totalBytes": dl_bytes,
-                "stageLabel": f"Đang convert sang {mp4_name} (FFmpeg)",
+                "stageLabel": f"Đang convert sang {mp4_name} (FFmpeg)...",
             })
             job.log(f"[Convert MP4] Đang chuyển {part_obj['fileName']} -> {mp4_name}...")
             await self._emit("progress", job)
 
             try:
                 async with self._concat_sem:
-                    await async_concat_to_mp4([local_src], mp4_path)
+                    with merge_progress_callback(on_conv_ffmpeg_prog):
+                        await async_concat_to_mp4([local_src], mp4_path)
             except Exception:
                 async with self._concat_sem:
                     await asyncio.to_thread(
@@ -1916,30 +1964,36 @@ class RecordJobManager:
             job.status = "uploading"
             job.step = "uploading_mp4"
             job.bytes_done = 0
+            job.speed = 0.0
             job.extra_view.update({
-                "progressPct": 70.0,
+                "progressPct": 75.0,
                 "totalBytes": mp4_size,
-                "stageLabel": f"Đang upload {mp4_name} lên Drive",
+                "stageLabel": f"Đang bắt đầu upload {mp4_name} lên Drive...",
             })
             job.log(f"[Convert MP4] Đang upload {mp4_name} ({mp4_size / (1024**2):.1f} MB) thay thế file cũ...")
             await self._emit("progress", job)
 
-            last_up_emit = time.monotonic()
+            up_start_t = time.monotonic()
+            last_up_emit = up_start_t
 
             async def on_up_prog(done_b: int, tot_b: int) -> None:
                 nonlocal last_up_emit
+                now_t = time.monotonic()
                 job.bytes_done = done_b
                 job.uploaded_bytes = done_b
                 denom = max(int(tot_b or mp4_size or 0), 1)
-                pct = 70.0 + 25.0 * min(1.0, done_b / denom)
+                pct = 75.0 + 21.0 * min(1.0, done_b / denom)
+                elapsed = max(0.2, now_t - up_start_t)
+                up_spd = done_b / elapsed if done_b > 0 else 0.0
+                job.speed = round(up_spd, 1)
+                spd_txt = f"{up_spd / (1024**2):.1f} MB/s" if up_spd >= 1024 * 1024 else f"{max(1, int(up_spd / 1024))} KB/s"
+                eta_txt = f" • còn ~{format_eta_vi((denom - done_b) / up_spd)}" if (up_spd > 32768 and done_b < denom) else ""
                 job.extra_view.update({
                     "progressPct": round(pct, 1),
                     "totalBytes": int(tot_b or mp4_size),
-                    "stageLabel": f"Đang upload {mp4_name} lên Drive",
+                    "stageLabel": f"Đang upload {mp4_name} lên Drive ({spd_txt}{eta_txt})",
                 })
-                now_t = time.monotonic()
-                phase2_interval = 3.0 if self.has_active_viewers else 25.0
-                if now_t - last_up_emit >= phase2_interval or done_b >= denom:
+                if now_t - last_up_emit >= 2.0 or done_b >= denom:
                     last_up_emit = now_t
                     await self._emit("progress", job)
 
@@ -2099,19 +2153,32 @@ class RecordJobManager:
             ordered_dests: list[Path | None] = [None] * part_count
             ordered_records: list[tuple[dict[str, Any], Any] | None] = [None] * part_count
             completed_parts = 0
-            last_dl_emit = time.monotonic()
+            dl_start_t = time.monotonic()
+            last_dl_emit = dl_start_t
 
             job.step = "downloading_parts"
+            job.bytes_done = 0
+            job.speed = 0.0
             job.current_file = str(valid_parts[0].get("fileName") or "part001.mkv")
             job.extra_view.update({
                 "progressPct": 5.0,
                 "totalBytes": total_bytes,
-                "stageLabel": f"Đang tải song song {part_count} part (luồng x{dl_concurrency})",
+                "stageLabel": f"Đang bắt đầu tải {part_count} part từ Drive (luồng x{dl_concurrency})...",
                 "partCurrent": 0,
                 "partTotal": part_count,
             })
             job.log(f"[Phase 2] Bắt đầu tải song song {part_count} part (tối đa {dl_concurrency} luồng đồng thời) từ Drive Pool...")
             await self._emit("progress", job)
+
+            def _build_dl_stage_label(cur_bytes: int, done_cnt: int) -> tuple[str, float]:
+                elapsed = max(0.2, time.monotonic() - dl_start_t)
+                dl_spd = cur_bytes / elapsed if cur_bytes > 0 else 0.0
+                if dl_spd > 0:
+                    spd_txt = f"{dl_spd / (1024**2):.1f} MB/s" if dl_spd >= 1024 * 1024 else f"{max(1, int(dl_spd / 1024))} KB/s"
+                    rem_b = max(0, total_bytes - cur_bytes)
+                    eta_txt = f" • còn ~{format_eta_vi(rem_b / dl_spd)}" if (dl_spd > 32768 and rem_b > 0) else ""
+                    return f"Đang tải từ Drive: {done_cnt}/{part_count} part xong ({spd_txt}{eta_txt})", dl_spd
+                return f"Đang tải từ Drive: {done_cnt}/{part_count} part xong", 0.0
 
             async def download_one_part(pos: int, part_item: dict[str, Any]) -> None:
                 nonlocal completed_parts, last_dl_emit
@@ -2124,17 +2191,18 @@ class RecordJobManager:
                     part_dl_bytes[pos] = max(part_dl_bytes[pos], int(done_b or 0))
                     cur_total = sum(part_dl_bytes)
                     job.bytes_done = cur_total
-                    pct = 5.0 + 50.0 * min(1.0, cur_total / max(total_bytes, 1))
+                    pct = 5.0 + 49.0 * min(1.0, cur_total / max(total_bytes, 1))
+                    lbl, dl_spd = _build_dl_stage_label(cur_total, completed_parts)
+                    job.speed = round(dl_spd, 1)
                     job.extra_view.update({
                         "progressPct": round(pct, 1),
                         "totalBytes": max(total_bytes, cur_total),
-                        "stageLabel": f"Đang tải song song ({completed_parts}/{part_count} part xong)",
+                        "stageLabel": lbl,
                         "partCurrent": completed_parts,
                         "partTotal": part_count,
                     })
                     now_t = time.monotonic()
-                    phase2_interval = 3.0 if self.has_active_viewers else 25.0
-                    if now_t - last_dl_emit >= phase2_interval:
+                    if now_t - last_dl_emit >= 2.0:
                         last_dl_emit = now_t
                         await self._emit("progress", job)
 
@@ -2162,17 +2230,18 @@ class RecordJobManager:
                     job.bytes_done = cur_total
                     ordered_dests[pos] = dest
                     ordered_records[pos] = (part_item, used_acc)
-                    pct = 5.0 + 50.0 * min(1.0, cur_total / max(total_bytes, 1))
+                    pct = 5.0 + 49.0 * min(1.0, cur_total / max(total_bytes, 1))
+                    lbl, dl_spd = _build_dl_stage_label(cur_total, completed_parts)
+                    job.speed = round(dl_spd, 1)
                     job.extra_view.update({
                         "progressPct": round(pct, 1),
                         "totalBytes": max(total_bytes, cur_total),
-                        "stageLabel": f"Đang tải song song ({completed_parts}/{part_count} part xong)",
+                        "stageLabel": lbl,
                         "partCurrent": completed_parts,
                         "partTotal": part_count,
                     })
                     now_t = time.monotonic()
-                    phase2_interval = 3.0 if self.has_active_viewers else 25.0
-                    if completed_parts == part_count or now_t - last_dl_emit >= phase2_interval:
+                    if completed_parts == part_count or now_t - last_dl_emit >= 1.5:
                         last_dl_emit = now_t
                         await self._emit("progress", job)
 
@@ -2182,7 +2251,6 @@ class RecordJobManager:
             if not downloaded:
                 raise RuntimeError("Tất cả các part trong phiên này đều đã bị xóa hoặc không còn tồn tại trên Google Drive.")
             bytes_acc = sum(part_dl_bytes)
-            job.bytes_done = bytes_acc
 
             ts_str = datetime.now(VN_TZ).strftime("%Y%m%d%H%M%S")
             base_out_name = safe_name(resolved_folder_name) if resolved_folder_name else f"{safe_name(job.username)}_{ts_str}"
@@ -2193,10 +2261,54 @@ class RecordJobManager:
             job.status = "merging"
             job.step = "remux_mp4"
             job.current_file = mp4_name
+            job.bytes_done = 0
+            job.speed = 0.0
+            if self._concat_sem.locked():
+                job.extra_view.update({
+                    "progressPct": 55.0,
+                    "totalBytes": total_bytes or bytes_acc,
+                    "stageLabel": f"Đã tải xong {len(downloaded)} part — đang chờ tới lượt FFmpeg ghép MP4...",
+                    "partCurrent": len(downloaded),
+                    "partTotal": len(valid_parts),
+                })
+                await self._emit("progress", job)
+
+            loop = asyncio.get_running_loop()
+            last_ff_emit = 0.0
+
+            def on_merge_ffmpeg_prog(info: dict[str, Any]) -> None:
+                nonlocal last_ff_emit
+                now_f = time.monotonic()
+                frac = float(info.get("fraction") or 0.0)
+                pct = round(55.5 + 18.5 * frac, 1)
+                out_b = int(info.get("outBytes") or 0)
+                tot_b = int(info.get("totalBytes") or total_bytes or bytes_acc)
+                lbl = str(info.get("stageLabel") or f"Đang ghép {len(downloaded)} phần sang MP4")
+                p_cur = int(info.get("partCurrent") or len(downloaded))
+                p_tot = int(info.get("partTotal") or len(valid_parts))
+                spd = float(info.get("speedBps") or 0.0)
+
+                def _apply() -> None:
+                    nonlocal last_ff_emit
+                    job.bytes_done = out_b
+                    job.speed = round(spd, 1)
+                    job.extra_view.update({
+                        "progressPct": pct,
+                        "totalBytes": tot_b,
+                        "stageLabel": lbl,
+                        "partCurrent": p_cur,
+                        "partTotal": p_tot,
+                    })
+                    if now_f - last_ff_emit >= 2.0 or frac >= 0.96:
+                        last_ff_emit = now_f
+                        asyncio.create_task(self._emit("progress", job))
+
+                loop.call_soon_threadsafe(_apply)
+
             job.extra_view.update({
-                "progressPct": 62.0,
+                "progressPct": 55.5,
                 "totalBytes": total_bytes or bytes_acc,
-                "stageLabel": f"Đang ghép {len(downloaded)} phần sang MP4",
+                "stageLabel": f"Đang kiểm tra & ghép {len(downloaded)} phần sang MP4...",
                 "partCurrent": len(downloaded),
                 "partTotal": len(valid_parts),
             })
@@ -2207,17 +2319,20 @@ class RecordJobManager:
             with collect_skipped_parts() as _skipped_bucket:
                 if want_mkv:
                     async with self._concat_sem:
-                        await async_concat_media_files(downloaded, mp4_path)
+                        with merge_progress_callback(on_merge_ffmpeg_prog):
+                            await async_concat_media_files(downloaded, mp4_path)
                 else:
                     try:
                         async with self._concat_sem:
-                            await async_concat_to_mp4(downloaded, mp4_path)
+                            with merge_progress_callback(on_merge_ffmpeg_prog):
+                                await async_concat_to_mp4(downloaded, mp4_path)
                     except Exception as mp4_exc:
                         mp4_name = f"{base_out_name}.mkv"
                         mp4_path = merge_dir / mp4_name
                         try:
                             async with self._concat_sem:
-                                await async_concat_media_files(downloaded, mp4_path)
+                                with merge_progress_callback(on_merge_ffmpeg_prog):
+                                    await async_concat_media_files(downloaded, mp4_path)
                         except Exception as mkv_exc:
                             raise RuntimeError(
                                 f"Lỗi ghép FFmpeg (đã giữ nguyên file gốc trên Drive, không xóa): {mp4_exc}"
@@ -2247,30 +2362,36 @@ class RecordJobManager:
             job.status = "uploading"
             job.step = "uploading_mp4"
             job.bytes_done = 0
+            job.speed = 0.0
             job.extra_view.update({
-                "progressPct": 70.0,
+                "progressPct": 75.0,
                 "totalBytes": mp4_size,
-                "stageLabel": f"Đang upload {mp4_name} lên Drive",
+                "stageLabel": f"Đang bắt đầu upload {mp4_name} lên Drive...",
             })
             job.log(f"[Phase 2] Đang upload {parent_rel}/{mp4_name} ({mp4_size / (1024**2):.1f} MB)...")
             await self._emit("progress", job)
 
-            last_up_emit = time.monotonic()
+            up_start_t = time.monotonic()
+            last_up_emit = up_start_t
 
             async def on_up_prog(done_b: int, tot_b: int) -> None:
                 nonlocal last_up_emit
+                now_t = time.monotonic()
                 job.bytes_done = done_b
                 job.uploaded_bytes = done_b
                 denom = max(int(tot_b or mp4_size or 0), 1)
-                pct = 70.0 + 25.0 * min(1.0, done_b / denom)
+                pct = 75.0 + 21.0 * min(1.0, done_b / denom)
+                elapsed = max(0.2, now_t - up_start_t)
+                up_spd = done_b / elapsed if done_b > 0 else 0.0
+                job.speed = round(up_spd, 1)
+                spd_txt = f"{up_spd / (1024**2):.1f} MB/s" if up_spd >= 1024 * 1024 else f"{max(1, int(up_spd / 1024))} KB/s"
+                eta_txt = f" • còn ~{format_eta_vi((denom - done_b) / up_spd)}" if (up_spd > 32768 and done_b < denom) else ""
                 job.extra_view.update({
                     "progressPct": round(pct, 1),
                     "totalBytes": int(tot_b or mp4_size),
-                    "stageLabel": f"Đang upload {mp4_name} lên Drive",
+                    "stageLabel": f"Đang upload {mp4_name} lên Drive ({spd_txt}{eta_txt})",
                 })
-                now_t = time.monotonic()
-                phase2_interval = 3.0 if self.has_active_viewers else 25.0
-                if now_t - last_up_emit >= phase2_interval or done_b >= denom:
+                if now_t - last_up_emit >= 2.0 or done_b >= denom:
                     last_up_emit = now_t
                     await self._emit("progress", job)
 

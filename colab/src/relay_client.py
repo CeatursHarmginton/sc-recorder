@@ -335,7 +335,7 @@ async def _relay_loop(manager: RecordJobManager, watcher: Any = None) -> None:
         }:
             urgent_event.set()
             flush_event.set()
-        elif manager.has_active_viewers:
+        elif manager.has_active_viewers or str(data.get("jobId") or "").startswith(("merge_", "conv_")):
             flush_event.set()
 
     async def on_preview_unblocked(uev: dict[str, Any]) -> None:
@@ -599,7 +599,13 @@ async def _relay_loop(manager: RecordJobManager, watcher: Any = None) -> None:
                 try:
                     has_viewers = bool(manager.has_active_viewers)
                     has_active_jobs = manager.active_job_count() > 0
-                    if has_viewers:
+                    has_active_merge_jobs = any(
+                        j.job_id.startswith(("merge_", "conv_"))
+                        and j.status in {"queued", "merging", "uploading", "waiting_target_account"}
+                        for j in manager.jobs.values()
+                    )
+                    fast_progress_mode = has_viewers or has_active_merge_jobs
+                    if fast_progress_mode:
                         timeout_sec = VIEWER_BATCH_INTERVAL_SEC if (batch_buf.has_data() or has_active_jobs) else 45.0
                     else:
                         timeout_sec = NO_VIEWER_RECORDING_BATCH_INTERVAL_SEC if has_active_jobs else IDLE_BATCH_INTERVAL_SEC
@@ -613,9 +619,11 @@ async def _relay_loop(manager: RecordJobManager, watcher: Any = None) -> None:
                     is_urgent = urgent_event.is_set()
                     urgent_event.clear()
 
-                    if has_viewers and not is_urgent and batch_buf.has_data():
-                        # Brief coalesce window (0.25s) so concurrent job deltas pack into 1 POST
-                        await asyncio.sleep(0.25)
+                    if fast_progress_mode and not is_urgent and batch_buf.has_data():
+                        # Coalesce window so rapid merge/viewer deltas pack into ~2s HTTP batches instead of spamming
+                        since_last = time.monotonic() - last_sent_at
+                        wait_coalesce = max(0.25, min(1.8, VIEWER_BATCH_INTERVAL_SEC - since_last)) if has_active_merge_jobs and not has_viewers else 0.25
+                        await asyncio.sleep(wait_coalesce)
 
                     # Skip empty POST if we just sent within last 40s (unless urgent)
                     now_m = time.monotonic()

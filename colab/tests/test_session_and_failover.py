@@ -1480,3 +1480,41 @@ def test_drive_merge_prunes_deleted_or_trashed_manifest_parts_and_merges_gapped_
     assert sorted(downloaded_race) == ["r_1", "r_3"]
     assert any("404 / đã xóa" in ln for ln in job2.logs)
 
+
+def test_concat_to_mp4_emits_realtime_ffmpeg_progress(tmp_path: Path) -> None:
+    import shutil
+    import subprocess
+    import pytest
+    from src.merger import concat_to_mp4, merge_progress_callback
+
+    if not shutil.which("ffmpeg"):
+        pytest.skip("ffmpeg required for live progress test")
+
+    p1 = tmp_path / "p1.mkv"
+    p2 = tmp_path / "p2.mkv"
+    subprocess.run(
+        [
+            "ffmpeg", "-y",
+            "-f", "lavfi", "-i", "testsrc=duration=2:size=320x240:rate=15",
+            "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
+            "-t", "2", "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac",
+            str(p1),
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    p2.write_bytes(p1.read_bytes())
+
+    events: list[dict] = []
+    out_mp4 = tmp_path / "out_prog.mp4"
+    with merge_progress_callback(lambda info: events.append(dict(info))):
+        res = concat_to_mp4([p1, p2], out_mp4)
+
+    assert res == out_mp4
+    assert out_mp4.is_file() and out_mp4.stat().st_size > 1000
+    assert len(events) >= 2
+    assert events[0]["fraction"] <= events[-1]["fraction"]
+    assert any("Đang kiểm tra" in e["stageLabel"] or "Đang ghép" in e["stageLabel"] or "faststart" in e["stageLabel"] for e in events)
+
+
