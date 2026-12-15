@@ -1615,6 +1615,89 @@ async def test_manual_stop_suppresses_watcher_auto_record_until_streamer_goes_of
     assert started == ["Embes-Damdang"]
 
 
+@pytest.mark.asyncio
+async def test_preferred_quality_caps_at_1080p_and_falls_back_720p_then_2k_before_480p() -> None:
+    from src.resolver import StreamResolver, find_matching_quality, preferred_quality_sort_key
+
+    # 1. [480, 720, 1080, 2K (1440p source)] -> must pick 1080p over 2K source!
+    q_all = [
+        {"label": "480p", "height": 480, "resolution": "854x480", "fps": 30, "bandwidth": 1500000},
+        {"label": "720p", "height": 720, "resolution": "1280x720", "fps": 30, "bandwidth": 2500000},
+        {"label": "1080p", "height": 1080, "resolution": "1920x1080", "fps": 30, "bandwidth": 4500000},
+        {"label": "1440p (nguồn)", "height": 1440, "resolution": "2560x1440", "fps": 60, "bandwidth": 9500000, "isSource": True},
+    ]
+    q_all_sorted = sorted(q_all, key=preferred_quality_sort_key, reverse=True)
+    assert q_all_sorted[0]["label"] == "1080p"
+    assert find_matching_quality(q_all_sorted, "best")["label"] == "1080p"
+
+    # 2. [480, 720, 2K (1440p), 4K (2160p)] (no 1080p) -> must pick 720p over 2K/4K and 480p!
+    q_no_1080 = [
+        {"label": "480p", "height": 480, "resolution": "854x480", "fps": 30, "bandwidth": 1500000},
+        {"label": "720p", "height": 720, "resolution": "1280x720", "fps": 30, "bandwidth": 2500000},
+        {"label": "1440p", "height": 1440, "resolution": "2560x1440", "fps": 60, "bandwidth": 8500000},
+        {"label": "2160p (nguồn)", "height": 2160, "resolution": "3840x2160", "fps": 60, "bandwidth": 15000000, "isSource": True},
+    ]
+    q_no_1080_sorted = sorted(q_no_1080, key=preferred_quality_sort_key, reverse=True)
+    assert q_no_1080_sorted[0]["label"] == "720p"
+
+    # 3. [480, 2K (1440p), 4K (2160p)] (neither 1080p nor 720p) -> must pick 2K (1440p), NOT 480p and NOT 4K!
+    q_no_hd = [
+        {"label": "480p", "height": 480, "resolution": "854x480", "fps": 30, "bandwidth": 1500000},
+        {"label": "2160p (nguồn)", "height": 2160, "resolution": "3840x2160", "fps": 60, "bandwidth": 15000000, "isSource": True},
+        {"label": "1440p", "height": 1440, "resolution": "2560x1440", "fps": 30, "bandwidth": 7500000},
+    ]
+    q_no_hd_sorted = sorted(q_no_hd, key=preferred_quality_sort_key, reverse=True)
+    assert q_no_hd_sorted[0]["label"] == "1440p"
+
+    # 4. Vertical mobile Full HD (1080x1920) is true 1080p (short side 1080), NOT 2K/4K -> must beat 720x1280!
+    q_vertical = [
+        {"label": "1280p", "height": 1280, "resolution": "720x1280", "fps": 30, "bandwidth": 2500000},
+        {"label": "1920p (nguồn)", "height": 1920, "resolution": "1080x1920", "fps": 30, "bandwidth": 4500000, "isSource": True},
+    ]
+    q_vertical_sorted = sorted(q_vertical, key=preferred_quality_sort_key, reverse=True)
+    assert q_vertical_sorted[0]["resolution"] == "1080x1920"
+
+    # 5. End-to-end Stripchat 2K stream (Myvy_vii 2560x1440) with 720p + 480p in master -> Auto/best picks 720p (or 1080p if probed)
+    resolver = StreamResolver()
+    html_2k = (
+        '<script>window.__PRELOADED_STATE__ = '
+        '{"viewCamBase":{"model":{"id":199999999,"username":"Myvy_vii","status":"public","isLive":true,"streamName":"199999999"},'
+        '"broadcastSettings":{"fps":30,"width":2560,"height":1440,"isSourcePreset":true,"presets":["720p","480p"]}},'
+        '"viewCam":{"isCamAvailable":true,"model":{"id":199999999,"username":"Myvy_vii"}}};</script>'
+    )
+
+    async def fake_direct(url: str, headers=None, *, prefer_curl=False):
+        if "stripchat.com/Myvy_vii" in url:
+            return 200, html_2k, url
+        if "/master/199999999" in url:
+            return (
+                200,
+                "#EXTM3U\n"
+                '#EXT-X-STREAM-INF:BANDWIDTH=8900000,RESOLUTION=2560x1440,NAME="source"\n'
+                "https://media-hls.doppiocdn.org/b-hls-12/199999999/199999999.m3u8\n"
+                '#EXT-X-STREAM-INF:BANDWIDTH=2600000,RESOLUTION=1280x720,NAME="720p"\n'
+                "https://media-hls.doppiocdn.org/b-hls-12/199999999/199999999_720p.m3u8\n"
+                '#EXT-X-STREAM-INF:BANDWIDTH=1400000,RESOLUTION=854x480,NAME="480p"\n'
+                "https://media-hls.doppiocdn.org/b-hls-12/199999999/199999999_480p.m3u8\n",
+                url,
+            )
+        return 404, "", url
+
+    resolver._http_get_with_url = fake_direct  # type: ignore[method-assign]
+    try:
+        res_best = await resolver.resolve_stream_url("Myvy_vii", "stripchat", "best")
+        assert res_best["online"] is True
+        assert res_best["qualityLabel"] == "720p"
+        assert "_720p.m3u8" in res_best["qualityUrl"]
+
+        res_auto = await resolver.resolve_stream_url("Myvy_vii", "stripchat", "Auto")
+        assert res_auto["qualityLabel"] == "Auto (720p)"
+        assert "_720p.m3u8" in res_auto["qualityUrl"]
+    finally:
+        await resolver.close()
+
+
+
 
 
 

@@ -1337,3 +1337,146 @@ def test_finalize_session_skips_manifest_upload_when_no_parts_on_drive(tmp_path:
     res = asyncio.run(mgr.finalize_session(sess.session_id))
     assert res["ok"] is True
     assert upload_calls == [], "Must NOT create Drive folder / upload _session_manifest.json when 0 video parts exist on Drive"
+
+
+def test_drive_merge_prunes_deleted_or_trashed_manifest_parts_and_merges_gapped_parts(tmp_path: Path, monkeypatch) -> None:
+    """
+    When _session_manifest.json lists parts 1..5, and the user deleted/trashed parts 2, 4, 5 on Google Drive
+    (leaving a non-consecutive gap: part001 and part003), merge must:
+      1. Never download trashed/deleted parts 2, 4, 5 (even if Drive alt=media could still serve trashed files).
+      2. Never fail with HTTP 404 for permanently deleted parts.
+      3. Concatenate remaining [part001, part003] in strict chronological order and clean up the part folder.
+    """
+    from src.providers.drive_uploader import DrivePartMissingError
+    from src.recorder import hls_recorder as hr
+
+    mgr = hr.RecordJobManager(session_manager=SmartSessionManager(base_sessions_dir=tmp_path / "sessions"))
+    mgr.drive_pool.sync_accounts([
+        {"id": "acc1", "email": "acc1@gmail.com", "priority": 1, "authState": "OK", "quotaTotal": 15 * 1024**3, "quotaFree": 10 * 1024**3, "accessToken": "t1"},
+    ])
+
+    part_rel_dir = "CtbCap_Recordings/Embes-Damdang/2026-12-15_21-26_Stripchat_f0702d"
+
+    async def fake_find_all_folders(acc, rel_dir, root_id="root"):
+        return ["fld_parts_f0702d"] if rel_dir == part_rel_dir else []
+
+    async def fake_get_parents(acc, fid):
+        return ["fld_parent_embes"] if fid == "fld_parts_f0702d" else []
+
+    async def fake_list_in_folder(acc, folder_id):
+        # Live non-trashed Drive folder only has part001 and part003 (user deleted bad intro parts 002, 004, 005!)
+        if folder_id == "fld_parts_f0702d":
+            return [
+                {"id": "fid_1", "name": "Embes_1080p_part001.mkv", "size": 5000, "mimeType": "video/x-matroska"},
+                {"id": "fid_3", "name": "Embes_1080p_part003.mkv", "size": 6000, "mimeType": "video/x-matroska"},
+                {"id": "fid_m", "name": "_session_manifest.json", "size": 450, "mimeType": "application/json"},
+            ]
+        return []
+
+    downloaded_ids: list[str] = []
+    concat_input_names: list[str] = []
+
+    async def fake_download(acc, fid, dest, *, progress_cb=None):
+        if fid in {"fid_2", "fid_4", "fid_5"}:
+            raise AssertionError(f"Must NOT attempt to download deleted/trashed manifest part {fid}!")
+        downloaded_ids.append(fid)
+        dest.write_bytes(f"data-{fid}".encode("utf-8"))
+        return dest
+
+    async def fake_concat_mp4(inputs, out_path):
+        concat_input_names.extend([p.name for p in inputs])
+        out_path.write_bytes(b"merged-healthy-parts-mp4" * 300)
+        return out_path
+
+    async def fake_upload(acc, local_path, rel_dir, *, remote_name=None, replace_existing=False, target_folder_id="", progress_cb=None):
+        name = remote_name or local_path.name
+        return {
+            "fileId": f"drv_{name}",
+            "name": name,
+            "size": local_path.stat().st_size,
+            "driveFolderId": target_folder_id or "fld_parent_embes",
+            "webViewLink": "https://drive.google.com/drive/folders/fld_parent_embes",
+            "driveAccountId": acc.id,
+            "driveAccountEmail": acc.email,
+        }
+
+    deleted_drive_ids: list[str] = []
+
+    async def fake_delete(acc, fid):
+        deleted_drive_ids.append(fid)
+        return True
+
+    monkeypatch.setattr(mgr.drive_uploader, "find_all_existing_folder_paths", fake_find_all_folders)
+    monkeypatch.setattr(mgr.drive_uploader, "get_file_parents", fake_get_parents)
+    monkeypatch.setattr(mgr.drive_uploader, "list_files_in_folder", fake_list_in_folder)
+    monkeypatch.setattr(mgr.drive_uploader, "find_file_across_accounts", lambda *_a, **_kw: asyncio.sleep(0, result=None))
+    monkeypatch.setattr(mgr.drive_uploader, "download_file", fake_download)
+    monkeypatch.setattr(hr, "async_concat_to_mp4", fake_concat_mp4)
+    monkeypatch.setattr(mgr.drive_uploader, "upload_file", fake_upload)
+    monkeypatch.setattr(mgr.drive_uploader, "delete_file", fake_delete)
+
+    async def run_gapped_merge():
+        # Stale manifest payload still claims all 5 parts exist!
+        stale_manifest_parts = [
+            {"index": i, "fileName": f"Embes_1080p_part{i:03d}.mkv", "fileId": f"fid_{i}", "size": 5000, "driveFolderId": "fld_parts_f0702d", "driveAccountId": "acc1"}
+            for i in range(1, 6)
+        ]
+        job = mgr.start_drive_merge({
+            "sessionId": "Embes_gapped_sess",
+            "username": "Embes-Damdang",
+            "platform": "stripchat",
+            "folderName": "2026-12-15_21-26_Stripchat_f0702d",
+            "driveRelativeDir": part_rel_dir,
+            "qualityLabel": "1080p",
+            "deleteSourceParts": True,
+            "parts": stale_manifest_parts,
+        })
+        await mgr._tasks[job.job_id]
+        return job
+
+    job = asyncio.run(run_gapped_merge())
+    assert job.status == "completed"
+    assert downloaded_ids == ["fid_1", "fid_3"]
+    assert len(concat_input_names) == 2
+    assert "part001" in concat_input_names[0] and "part003" in concat_input_names[1]
+    assert any("3 part trong manifest đã bị xóa" in ln for ln in job.logs)
+    assert "fld_parts_f0702d" in deleted_drive_ids
+
+    # Also test mid-download 404 race condition (part deleted right after folder scan) -> skipped cleanly without crashing!
+    downloaded_race: list[str] = []
+
+    async def fake_list_race(acc, folder_id):
+        return [
+            {"id": "r_1", "name": "Embes_part001.mkv", "size": 5000, "mimeType": "video/x-matroska"},
+            {"id": "r_2_deleted_midway", "name": "Embes_part002.mkv", "size": 5000, "mimeType": "video/x-matroska"},
+            {"id": "r_3", "name": "Embes_part003.mkv", "size": 5000, "mimeType": "video/x-matroska"},
+        ]
+
+    async def fake_download_race(acc, fid, dest, *, progress_cb=None):
+        if fid == "r_2_deleted_midway":
+            raise DrivePartMissingError(fid, "Drive download HTTP 404: File not found")
+        downloaded_race.append(fid)
+        dest.write_bytes(b"ok-video-data" * 50)
+        return dest
+
+    monkeypatch.setattr(mgr.drive_uploader, "list_files_in_folder", fake_list_race)
+    monkeypatch.setattr(mgr.drive_uploader, "download_file", fake_download_race)
+
+    async def run_race_merge():
+        job2 = mgr.start_drive_merge({
+            "sessionId": "Embes_race_404",
+            "username": "Embes-Damdang",
+            "platform": "stripchat",
+            "folderName": "2026-12-15_21-26_Stripchat_f0702d",
+            "driveRelativeDir": part_rel_dir,
+            "deleteSourceParts": True,
+            "parts": [],
+        })
+        await mgr._tasks[job2.job_id]
+        return job2
+
+    job2 = asyncio.run(run_race_merge())
+    assert job2.status == "completed"
+    assert sorted(downloaded_race) == ["r_1", "r_3"]
+    assert any("404 / đã xóa" in ln for ln in job2.logs)
+

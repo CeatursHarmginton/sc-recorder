@@ -107,6 +107,43 @@ def _parse_iso_ms(val: Any) -> int | None:
     return None
 
 
+def effective_quality_height(q: dict[str, Any]) -> int:
+    """
+    Return the standard p-tier short-side resolution so both landscape (1920x1080 -> 1080)
+    and vertical mobile streams (1080x1920 -> 1080, 720x1280 -> 720) map to their true HD tier,
+    while 2K (2560x1440 -> 1440) and 4K (3840x2160 -> 2160) map above 1080.
+    """
+    h = int(q.get("height") or 0)
+    res = str(q.get("resolution") or "").strip()
+    m = re.match(r"^(\d+)x(\d+)$", res)
+    if m:
+        w_res, h_res = int(m.group(1)), int(m.group(2))
+        if w_res > 0 and h_res > 0:
+            return min(w_res, h_res)
+    return h
+
+
+def preferred_quality_sort_key(q: dict[str, Any]) -> tuple[int, int, int, int, int, int]:
+    """
+    Descending sort key capping preferred max quality at 1080p:
+      1. Tier 3 (720p..1080p): prefer highest <= 1080p (1080p > ... > 720p)
+      2. Tier 2 (> 1080p, e.g. 2K/4K): only when NO 720p..1080p exists; prefer closest to 1080p (2K > 4K) over <720p
+      3. Tier 1 (< 720p, e.g. 480p/240p): last resort when no >= 720p exists; prefer highest (540p > 480p > 240p)
+    """
+    eff_h = effective_quality_height(q)
+    raw_h = int(q.get("height") or 0)
+    is_src = 1 if q.get("isSource") else 0
+    fps = int(q.get("fps") or 0)
+    bw = int(q.get("bandwidth") or 0)
+    if 720 <= eff_h <= 1080:
+        return (3, eff_h, raw_h, is_src, fps, bw)
+    if eff_h > 1080:
+        return (2, -eff_h, -raw_h, is_src, fps, bw)
+    if eff_h > 0:
+        return (1, eff_h, raw_h, is_src, fps, bw)
+    return (0, 0, 0, is_src, fps, bw)
+
+
 def _normalize_quality_label(label: str) -> str:
     s = (label or "").lower()
     s = re.sub(r"\s*60\s*fps", "60", s)
@@ -128,11 +165,19 @@ def find_matching_quality(
         return next((q for q in qualities if not q.get("isAuto")), qualities[0])
     if norm_prev == "auto":
         return next((q for q in qualities if q.get("isAuto")), qualities[0])
-    if norm_prev == "source" or re.search(r"nguồn|source", previous_label or "", re.IGNORECASE):
+    if norm_prev in {"source", "nguồn"}:
         by_src = next((q for q in qualities if not q.get("isAuto") and (q.get("isSource") or q.get("qualityStr") == "source")), None)
         if by_src:
             return by_src
+    wants_src = bool(re.search(r"nguồn|source", previous_label or "", re.IGNORECASE))
     if norm_prev:
+        if wants_src:
+            by_lbl_src = next(
+                (q for q in qualities if not q.get("isAuto") and q.get("isSource") and _normalize_quality_label(q.get("label", "")) == norm_prev),
+                None,
+            )
+            if by_lbl_src:
+                return by_lbl_src
         by_lbl = next((q for q in qualities if not q.get("isAuto") and _normalize_quality_label(q.get("label", "")) == norm_prev), None)
         if by_lbl:
             return by_lbl
@@ -145,7 +190,13 @@ def find_matching_quality(
         m_h = re.match(r"^(\d{3,4})p", norm_prev)
         if m_h:
             target_h = int(m_h.group(1))
-            by_h = next((q for q in qualities if not q.get("isAuto") and int(q.get("height") or 0) == target_h), None)
+            by_h = next(
+                (
+                    q for q in qualities
+                    if not q.get("isAuto") and (int(q.get("height") or 0) == target_h or effective_quality_height(q) == target_h)
+                ),
+                None,
+            )
             if by_h:
                 return by_h
     if previous_url:
@@ -1219,6 +1270,12 @@ class StreamResolver:
                 ps = str(p)
                 if "blurred" not in ps and ps not in seen and ps not in probe_set:
                     probe_set.append(ps)
+            # When stream is 2K/4K (>1080p) and master/presets lacked 1080p or 720p (e.g. Direct-CDN fast path),
+            # probe 1080p and 720p on doppiocdn so 1080p/720p can be preferred over 2K/4K whenever available.
+            if max(max_so_far, api_height) > 1080:
+                for hd_preset in ("1080p60" if has_60 else "", "1080p", "720p60" if has_60 else "", "720p"):
+                    if hd_preset and hd_preset not in seen and hd_preset not in probe_set:
+                        probe_set.append(hd_preset)
 
             if not probe_set:
                 return
@@ -1306,12 +1363,7 @@ class StreamResolver:
                 q["label"] = f"{max_detected_h}p{' 60fps' if fps60 else ''} (nguồn)"
 
         qualities.sort(
-            key=lambda q: (
-                int(q.get("height") or 0),
-                1 if q.get("isSource") else 0,
-                int(q.get("fps") or 0),
-                int(q.get("bandwidth") or 0),
-            ),
+            key=preferred_quality_sort_key,
             reverse=True,
         )
         if qualities:
@@ -1411,7 +1463,7 @@ class StreamResolver:
                         "url": s_url if s_url.startswith("http") else urljoin(playlist_url, s_url),
                     })
             qualities.sort(
-                key=lambda q: (int(q.get("height") or 0), int(q.get("fps") or 0), int(q.get("bandwidth") or 0)),
+                key=preferred_quality_sort_key,
                 reverse=True,
             )
             if qualities:

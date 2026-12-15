@@ -171,6 +171,8 @@ def _probe_stream_details(file_path: Path) -> dict[str, Any]:
     info = probe_media_info(file_path)
     has_audio = False
     has_video = False
+    video_codec = ""
+    audio_codec = ""
     width = 0
     height = 0
     if shutil.which("ffprobe") and file_path.is_file():
@@ -180,7 +182,7 @@ def _probe_stream_details(file_path: Path) -> dict[str, Any]:
                 "-v",
                 "error",
                 "-show_entries",
-                "stream=codec_type,width,height",
+                "stream=codec_type,codec_name,width,height",
                 "-of",
                 "json",
                 str(file_path),
@@ -189,8 +191,11 @@ def _probe_stream_details(file_path: Path) -> dict[str, Any]:
             data = json.loads(out or "{}")
             for st in data.get("streams") or []:
                 ctype = str(st.get("codec_type") or "").lower()
+                cname = str(st.get("codec_name") or "").lower()
                 if ctype == "video":
                     has_video = True
+                    if cname and not video_codec:
+                        video_codec = cname
                     w = int(st.get("width") or 0)
                     h = int(st.get("height") or 0)
                     if w > 0 and h > 0:
@@ -198,10 +203,14 @@ def _probe_stream_details(file_path: Path) -> dict[str, Any]:
                         height = max(height, h)
                 elif ctype == "audio":
                     has_audio = True
+                    if cname and not audio_codec:
+                        audio_codec = cname
         except Exception:
             pass
     info["has_video"] = has_video
     info["has_audio"] = has_audio
+    info["video_codec"] = video_codec
+    info["audio_codec"] = audio_codec
     info["width"] = width
     info["height"] = height
     info["readable"] = bool(info.get("valid", True)) and (
@@ -248,26 +257,29 @@ def _ffmpeg_can_open_media(file_path: Path) -> tuple[bool, str]:
         return False, str(exc)[:200]
 
 
-def _filter_readable_media_files(valid: list[Path]) -> list[Path]:
+def _filter_readable_media_files_with_details(valid: list[Path]) -> tuple[list[Path], list[dict[str, Any]]]:
     """
-    Validate candidate part files before running FFmpeg concat.
+    Validate candidate part files before running FFmpeg concat and return probed stream details.
     Unreadable/corrupt stubs (e.g. EBML-header-only End of file) are skipped when at
     least one healthy part exists, preventing a single dead stub from aborting the
     entire multi-part merge. If all parts are unreadable, raise a clear error.
     """
     if not shutil.which("ffprobe"):
-        return valid
+        return valid, []
 
     readable: list[Path] = []
+    readable_details: list[dict[str, Any]] = []
     bad: list[tuple[Path, str]] = []
     for p in valid:
         details = _probe_stream_details(p)
         if details.get("readable"):
             readable.append(p)
+            readable_details.append(details)
             continue
         ok_open, open_err = _ffmpeg_can_open_media(p)
         if ok_open:
             readable.append(p)
+            readable_details.append(details)
             continue
         reason = str(details.get("error") or open_err or "Error opening input")
         bad.append((p, reason))
@@ -280,7 +292,33 @@ def _filter_readable_media_files(valid: list[Path]) -> list[Path]:
     for bad_p, reason in bad:
         _record_skipped_part(bad_p, reason)
 
+    return readable, readable_details
+
+
+def _filter_readable_media_files(valid: list[Path]) -> list[Path]:
+    readable, _ = _filter_readable_media_files_with_details(valid)
     return readable
+
+
+def _has_heterogeneous_mp4_streams(details: list[dict[str, Any]]) -> bool:
+    """
+    Detect if parts have mixed video resolutions/codecs or mixed audio presence.
+    Lossless `-c copy` into `.mp4` writes only a single `avcC` SPS/PPS box from part 1,
+    which causes visual corruption when resolution changes mid-session; normalizing fixes it cleanly.
+    """
+    if len(details) <= 1:
+        return False
+    video_shapes = {
+        (int(d.get("width") or 0), int(d.get("height") or 0), str(d.get("video_codec") or ""))
+        for d in details
+        if d.get("has_video") and int(d.get("width") or 0) > 0 and int(d.get("height") or 0) > 0
+    }
+    if len(video_shapes) > 1:
+        return True
+    audio_presence = {bool(d.get("has_audio")) for d in details if d.get("readable")}
+    if len(audio_presence) > 1:
+        return True
+    return False
 
 
 def _normalize_parts_and_concat_mp4(valid_paths: list[Path], output_path: Path) -> Path:
@@ -501,9 +539,11 @@ def concat_to_mp4(input_paths: list[Path], output_path: Path) -> Path:
         raise RuntimeError("Không có file hợp lệ để ghép MP4.")
     if not shutil.which("ffmpeg"):
         raise RuntimeError("Không tìm thấy ffmpeg trên hệ thống.")
-    valid = _filter_readable_media_files(valid)
+    valid, valid_details = _filter_readable_media_files_with_details(valid)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
+    if _has_heterogeneous_mp4_streams(valid_details):
+        return _normalize_parts_and_concat_mp4(valid, output_path)
     concat_list = output_path.parent / f".concat_{output_path.stem}.txt"
     lines = []
     for p in valid:

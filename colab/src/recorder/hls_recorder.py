@@ -28,6 +28,7 @@ from ..merger import (
 from ..providers.drive_uploader import (
     AllDriveAccountsExhaustedError,
     DriveAccountPool,
+    DrivePartMissingError,
     DriveUploader,
 )
 from ..proxy_pool import LocalHttpToSocksBridge, format_region_name
@@ -635,10 +636,13 @@ class RecordJobManager:
         acc_id = str(part.get("driveAccountId") or preferred_acc_id or "").strip()
         acc = self.drive_pool.accounts.get(acc_id) if acc_id else None
 
+        saw_missing_404 = False
         if acc and fid:
             try:
                 await self._checked_download_file(acc, fid, dest, expected_size, progress_cb=progress_cb)
                 return acc
+            except DrivePartMissingError:
+                saw_missing_404 = True
             except Exception:
                 pass
 
@@ -669,9 +673,17 @@ class RecordJobManager:
                     part["driveAccountId"] = cand_acc.id
                     part["driveAccountEmail"] = cand_acc.email
                     return cand_acc
+                except DrivePartMissingError:
+                    saw_missing_404 = True
+                    continue
                 except Exception:
                     continue
 
+        if saw_missing_404 or not fid:
+            raise DrivePartMissingError(
+                fid or fname,
+                f"Part '{fname}' ({fid}) đã bị xóa hoặc không còn tồn tại trên Google Drive.",
+            )
         raise RuntimeError(f"Không tìm thấy hoặc không thể tải part '{fname}' ({fid}) trên bất kỳ tài khoản Drive nào.")
 
     async def _delete_merged_part_folders_and_files(
@@ -812,16 +824,24 @@ class RecordJobManager:
                                         if job:
                                             job.log(f"[Merge] Đang tải part #{idx}/{len(all_parts)} ({fname}) từ Drive Pool để ghép tổng...")
                                             await self._emit("progress", job)
-                                        used_acc = await self._download_part_from_any_account(
-                                            p_info,
-                                            dl_dest,
-                                            preferred_acc_id=primary_acc_id,
-                                        )
+                                        try:
+                                            used_acc = await self._download_part_from_any_account(
+                                                p_info,
+                                                dl_dest,
+                                                preferred_acc_id=primary_acc_id,
+                                            )
+                                        except DrivePartMissingError:
+                                            if job:
+                                                job.log(f"[Merge] ⚠ Bỏ qua part đã bị xóa trên Drive: {fname}")
+                                            continue
                                         if p_info.get("driveFolderId"):
                                             if not any(a.id == used_acc.id and fid == p_info["driveFolderId"] for a, fid in part_folders):
                                                 part_folders.append((used_acc, str(p_info["driveFolderId"])))
                                         ordered_inputs.append(dl_dest)
                                         parts_records.append((p_info, used_acc))
+
+                                if not ordered_inputs:
+                                    raise RuntimeError("Không còn part nào tồn tại trên Drive để ghép tổng.")
 
                                 base_folder_name = safe_name(
                                     sess.folder_name
@@ -2017,14 +2037,27 @@ class RecordJobManager:
                 known_parts=parts,
             )
             valid_parts = [p for p in discovery["parts"] if p.get("fileId") or p.get("fileName")]
+            missing_manifest_parts = list(discovery.get("missingManifestParts") or [])
             part_folders = list(discovery["partFolders"])
             parent_rel = discovery["parentRelativeDir"]
             primary_acc_id = discovery["primaryAccountId"] or preferred_acc
             primary_parent_fid = str(discovery.get("primaryParentFolderId") or "")
             resolved_folder_name = str(discovery.get("folderName") or folder_name or "").strip()
 
+            if missing_manifest_parts:
+                preview_missing = ", ".join(
+                    str(mp.get("fileName") or f"part{int(mp.get('index') or 0):03d}")
+                    for mp in missing_manifest_parts[:5]
+                )
+                more_note = f" (+{len(missing_manifest_parts) - 5} part khác)" if len(missing_manifest_parts) > 5 else ""
+                job.log(
+                    f"[Phase 2] Phát hiện {len(missing_manifest_parts)} part trong manifest đã bị xóa trên Drive "
+                    f"({preview_missing}{more_note}) -> tự động bỏ qua và ghép {len(valid_parts)} part còn lại theo đúng thứ tự."
+                )
+                await self._emit("progress", job)
+
             if not valid_parts:
-                raise RuntimeError("Không tìm thấy part nào hợp lệ trên các tài khoản Google Drive để gộp.")
+                raise RuntimeError("Không tìm thấy part nào hợp lệ trên các tài khoản Google Drive để gộp (có thể toàn bộ part đã bị xóa).")
 
             valid_parts.sort(key=lambda x: (int(x.get("index") or 0), str(x.get("fileName") or "")))
             total_bytes = sum(int(p.get("size") or 0) for p in valid_parts)
@@ -2082,12 +2115,19 @@ class RecordJobManager:
                         await self._emit("progress", job)
 
                 async with dl_sem:
-                    used_acc = await self._download_part_from_any_account(
-                        part_item,
-                        dest,
-                        preferred_acc_id=primary_acc_id,
-                        progress_cb=on_dl_prog,
-                    )
+                    try:
+                        used_acc = await self._download_part_from_any_account(
+                            part_item,
+                            dest,
+                            preferred_acc_id=primary_acc_id,
+                            progress_cb=on_dl_prog,
+                        )
+                    except DrivePartMissingError:
+                        dest.unlink(missing_ok=True)
+                        completed_parts += 1
+                        job.log(f"[Phase 2] ⚠ Bỏ qua part không còn tồn tại trên Drive (404 / đã xóa): {fname}")
+                        await self._emit("progress", job)
+                        return
                     if part_item.get("driveFolderId"):
                         if not any(a.id == used_acc.id and fid == part_item["driveFolderId"] for a, fid in part_folders):
                             part_folders.append((used_acc, str(part_item["driveFolderId"])))
@@ -2115,6 +2155,8 @@ class RecordJobManager:
             await asyncio.gather(*(download_one_part(pos, p) for pos, p in enumerate(valid_parts)))
             downloaded: list[Path] = [d for d in ordered_dests if d is not None]
             downloaded_records: list[tuple[dict[str, Any], Any]] = [r for r in ordered_records if r is not None]
+            if not downloaded:
+                raise RuntimeError("Tất cả các part trong phiên này đều đã bị xóa hoặc không còn tồn tại trên Google Drive.")
             bytes_acc = sum(part_dl_bytes)
             job.bytes_done = bytes_acc
 
