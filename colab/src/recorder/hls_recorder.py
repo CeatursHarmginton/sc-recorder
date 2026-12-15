@@ -31,6 +31,7 @@ from ..providers.drive_uploader import (
     DriveUploader,
 )
 from ..proxy_pool import LocalHttpToSocksBridge, format_region_name
+from ..resolver import normalize_stripchat_hls_url
 from ..session_manager import VN_TZ, SmartSessionManager, StreamSession, safe_name, sanitize_quality_for_filename
 
 
@@ -361,6 +362,8 @@ class RecordJobManager:
         username = str(payload.get("username") or "").strip()
         platform = str(payload.get("platform") or "stripchat").strip().lower()
         quality_url = str(payload.get("qualityUrl") or "").strip()
+        if platform == "stripchat" and quality_url:
+            quality_url = normalize_stripchat_hls_url(quality_url)
         quality_label = str(payload.get("qualityLabel") or "Auto").strip()
         stream_id = str(payload.get("streamId") or "").strip()
         options = dict(payload.get("options") or {})
@@ -1193,6 +1196,7 @@ class RecordJobManager:
         split_size_bytes = max(50 * 1024 * 1024, int(job.options.get("splitSize") or 1024) * 1024 * 1024)
 
         reconnect_attempts = 0
+        consecutive_short_eofs = 0
         max_reconnects = int(job.options.get("maxReconnects") or 10)
         processed_raw: set[str] = set()
         upload_queue: asyncio.Queue[list[PendingFragment] | None] = asyncio.Queue()
@@ -1260,6 +1264,8 @@ class RecordJobManager:
 
                 if not job.quality_url:
                     raise RuntimeError("Không lấy được stream URL hợp lệ cho streamer.")
+                if job.platform == "stripchat":
+                    job.quality_url = normalize_stripchat_hls_url(job.quality_url)
 
                 raw_proxy = str(job.options.get("proxyUrl") or "").strip()
                 ffmpeg_http_proxy = ""
@@ -1465,7 +1471,35 @@ class RecordJobManager:
                     pass
                 stderr_tail = " | ".join(stderr_recent[-5:])[-400:]
 
+                run_duration = time.monotonic() - proc_started_at
+                unsolicited_exit = not (
+                    job.stop_requested or job.force_upload_requested or job.drain_after_current_part
+                )
+                if unsolicited_exit and rc == 0 and run_duration < 5.0:
+                    consecutive_short_eofs += 1
+                elif run_duration >= 10.0:
+                    consecutive_short_eofs = 0
+                discard_repeated_vod_stub = unsolicited_exit and consecutive_short_eofs >= 2
+
                 # Snapshot cumulative bytes BEFORE pushing remaining raw files into background merge/upload worker
+                if discard_repeated_vod_stub:
+                    if (
+                        consecutive_short_eofs == 2
+                        and coalescer.pending
+                        and coalescer.pending[-1].duration <= 15.0
+                        and coalescer.pending[-1].size < 2 * 1024 * 1024
+                    ):
+                        prev_stub = coalescer.pending.pop()
+                        prev_stub.path.unlink(missing_ok=True)
+                    for stub_f in sorted(raw_dir.glob("*.mkv"), key=lambda p: p.stat().st_mtime):
+                        if str(stub_f) in processed_raw:
+                            continue
+                        try:
+                            if stub_f.stat().st_size < 2 * 1024 * 1024:
+                                processed_raw.add(str(stub_f))
+                                stub_f.unlink(missing_ok=True)
+                        except OSError:
+                            pass
                 post_run_bytes = self._calc_total_bytes(sess, job, raw_dir=raw_dir)
                 job.bytes_done = max(job.bytes_done, post_run_bytes)
                 run_produced_bytes = max(0, post_run_bytes - run_start_bytes)
@@ -1513,9 +1547,17 @@ class RecordJobManager:
                 if job.stop_requested:
                     break
 
-                # Unexpected exit -> reset consecutive retry budget if stream ran cleanly >= 25s OR captured real video data
-                run_duration = time.monotonic() - proc_started_at
-                healthy_burst = run_duration >= 25.0 or run_produced_bytes >= 128 * 1024
+                # Unexpected exit -> reset consecutive retry budget only when stream actually ran >= 25s
+                # (or >= 8s with real video data and NOT a premature 1-2s VOD/#EXT-X-ENDLIST code-0 stub!)
+                is_premature_eof = rc == 0 and run_duration < 8.0
+                healthy_burst = (not is_premature_eof) and (
+                    run_duration >= 25.0 or (run_duration >= 8.0 and run_produced_bytes >= 256 * 1024)
+                )
+                if healthy_burst:
+                    consecutive_short_eofs = 0
+                elif is_premature_eof:
+                    # Force fresh URL resolution instead of reusing a stale/unkeyed VOD advert URL
+                    job.quality_url = ""
                 # If direct CDN HLS segments were Geo-blocked (0 bytes produced) while we have an unblockedProxyUrl, switch FFmpeg to that streamer's proxy immediately!
                 fallback_unblocked_proxy = str(job.options.get("unblockedProxyUrl") or "").strip()
                 if not healthy_burst and run_produced_bytes == 0 and not raw_proxy and fallback_unblocked_proxy:
@@ -1549,7 +1591,8 @@ class RecordJobManager:
                     job.handed_off = True
                     break
                 if fresh and fresh.get("qualityUrl"):
-                    job.quality_url = str(fresh["qualityUrl"])
+                    fresh_url = str(fresh["qualityUrl"])
+                    job.quality_url = normalize_stripchat_hls_url(fresh_url) if job.platform == "stripchat" else fresh_url
                     if fresh.get("qualityLabel"):
                         job.quality_label = str(fresh["qualityLabel"])
                         sess.quality_label = job.quality_label

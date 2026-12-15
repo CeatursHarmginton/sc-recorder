@@ -7,7 +7,7 @@ import re
 import time
 from datetime import datetime
 from typing import Any, Awaitable, Callable
-from urllib.parse import quote, urljoin, urlsplit
+from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlsplit, urlunsplit
 
 import httpx
 
@@ -28,6 +28,67 @@ try:
     from curl_cffi.requests import AsyncSession as _CurlAsyncSession  # type: ignore
 except Exception:
     _CurlAsyncSession = None
+
+
+def is_valid_live_hls_playlist(text: str) -> bool:
+    """Reject Stripchat Mouflon CPA VOD advert stubs (#EXT-X-MOUFLON-ADVERT / #EXT-X-ENDLIST)."""
+    if not text or "#EXTM3U" not in text:
+        return False
+    if "#EXT-X-MOUFLON-ADVERT" in text or "/cpa/" in text:
+        return False
+    if "#EXT-X-STREAM-INF" not in text and (
+        "#EXT-X-PLAYLIST-TYPE:VOD" in text or "#EXT-X-ENDLIST" in text
+    ):
+        return False
+    return True
+
+
+def normalize_stripchat_hls_url(url: str, pkey: str = "") -> str:
+    """
+    Ensure Stripchat CDN (.m3u8 on doppiocdn / sacdnssedge) always carries
+    standard non-v2 `playlistType=standard&pkey=...` so FFmpeg receives real live
+    fMP4/TS segments instead of the 12s `#EXT-X-MOUFLON-ADVERT` VOD clip or `psch=v2` decoy `media.mp4`.
+    """
+    raw = str(url or "").strip()
+    if not raw or ".m3u8" not in raw:
+        return raw
+    try:
+        sp = urlsplit(raw)
+    except Exception:
+        return raw
+    host = (sp.hostname or "").lower()
+    if "doppiocdn." not in host and "sacdnssedge." not in host:
+        return raw
+
+    eff_pkey = str(pkey or _cached_pkey or DEFAULT_PLAYER_KEY).strip() or DEFAULT_PLAYER_KEY
+    pairs = parse_qsl(sp.query, keep_blank_values=True)
+    q_map: dict[str, str] = {k: v for k, v in pairs}
+
+    psch = str(q_map.get("psch") or "").strip().lower()
+    is_v2_psch = bool(psch and psch != "v1")
+    if is_v2_psch:
+        q_map.pop("psch", None)
+        q_map["pkey"] = eff_pkey
+    elif not q_map.get("pkey"):
+        q_map["pkey"] = eff_pkey
+
+    if not q_map.get("playlistType"):
+        q_map["playlistType"] = "standard"
+
+    is_master = "/master/" in (sp.path or "") or (sp.path or "").endswith("_auto.m3u8")
+    if not is_master and "preferredVideoCodec" not in q_map:
+        q_map["preferredVideoCodec"] = "h264"
+
+    ordered_keys = ["playlistType", "psch", "pkey", "preferredVideoCodec"]
+    new_pairs: list[tuple[str, str]] = []
+    for k in ordered_keys:
+        if k in q_map and q_map[k] != "":
+            new_pairs.append((k, q_map[k]))
+    for k, v in q_map.items():
+        if k not in ordered_keys:
+            new_pairs.append((k, v))
+
+    return urlunsplit((sp.scheme, sp.netloc, sp.path, urlencode(new_pairs), sp.fragment))
 
 
 def _parse_iso_ms(val: Any) -> int | None:
@@ -774,12 +835,17 @@ class StreamResolver:
                             )
                     return {"ok": True, "rateLimited": False, "httpStatus": 404, "isOnline": False, "isLive": False, "roomStatus": "off", "streamName": None}
                 if 200 <= status < 300:
-                    m_mmp = re.search(r"https://mmp\.doppiocdn\.com/player/mmp/[^\"'\s]+/main\.js", html)
-                    if m_mmp:
+                    m_mmp = re.search(r"https://mmp\.doppiocdn\.[^\"'\s/]+/player/mmp/[^\"'\s]+/main\.js", html)
+                    mmp_script_url = m_mmp.group(0) if m_mmp else ""
+                    if not mmp_script_url:
+                        m_ver = re.search(r'"mmpVersion"\s*:\s*"(v[\d.]+)"', html)
+                        if m_ver:
+                            mmp_script_url = f"https://mmp.doppiocdn.com/player/mmp/{m_ver.group(1)}/main.js"
+                    if mmp_script_url:
                         if _cached_pkey_at == 0.0:
-                            await self._maybe_refresh_pkey(m_mmp.group(0))
+                            await self._maybe_refresh_pkey(mmp_script_url)
                         else:
-                            asyncio.create_task(self._maybe_refresh_pkey(m_mmp.group(0)))
+                            asyncio.create_task(self._maybe_refresh_pkey(mmp_script_url))
 
                     parsed = self._parse_stripchat_html(html, final_url, clean_req_user, status)
                     model_id = str(parsed.get("modelId") or "")
@@ -901,7 +967,7 @@ class StreamResolver:
                 continue
             try:
                 st, txt = await self._http_get(url, headers, prefer_curl=use_curl)
-                if 200 <= st < 400 and "#EXTM3U" in txt:
+                if 200 <= st < 400 and is_valid_live_hls_playlist(txt):
                     return st, txt, False
             except Exception:
                 st, txt = 0, ""
@@ -917,7 +983,7 @@ class StreamResolver:
                         prefer_curl=use_curl,
                         timeout_sec=7.5,
                     )
-                    if 200 <= p_st < 400 and "#EXTM3U" in p_txt:
+                    if 200 <= p_st < 400 and is_valid_live_hls_playlist(p_txt):
                         return p_st, p_txt, True
                 except Exception:
                     pass
@@ -986,12 +1052,14 @@ class StreamResolver:
         has_60 = api_fps >= 50
         pkey = _cached_pkey or DEFAULT_PLAYER_KEY
 
+        master_q = f"?playlistType=standard&pkey={quote(pkey)}"
         master_candidates = [
-            f"https://edge-hls.doppiocdn.org/hls/{stream_name}/master/{stream_name}_auto.m3u8?playlistType=standard&pkey={quote(pkey)}",
-            f"https://edge-hls.doppiocdn.com/hls/{stream_name}/master/{stream_name}_auto.m3u8?playlistType=standard&pkey={quote(pkey)}",
-            f"https://edge-hls.doppiocdn.org/hls/{stream_name}/master/{stream_name}.m3u8",
-            f"https://edge-hls.sacdnssedge.com/hls/{stream_name}/master/{stream_name}_auto.m3u8?playlistType=standard&pkey={quote(pkey)}",
-            f"https://edge-hls.sacdnssedge.com/hls/{stream_name}/master/{stream_name}.m3u8",
+            f"https://edge-hls.doppiocdn.org/hls/{stream_name}/master/{stream_name}_auto.m3u8{master_q}",
+            f"https://edge-hls.doppiocdn.com/hls/{stream_name}/master/{stream_name}_auto.m3u8{master_q}",
+            f"https://edge-hls.doppiocdn.org/hls/{stream_name}/master/{stream_name}.m3u8{master_q}",
+            f"https://edge-hls.doppiocdn.com/hls/{stream_name}/master/{stream_name}.m3u8{master_q}",
+            f"https://edge-hls.sacdnssedge.com/hls/{stream_name}/master/{stream_name}_auto.m3u8{master_q}",
+            f"https://edge-hls.sacdnssedge.com/hls/{stream_name}/master/{stream_name}.m3u8{master_q}",
         ]
 
         hls_path = "b-hls-29"
@@ -1055,7 +1123,10 @@ class StreamResolver:
                 fps60 = fr >= 50 or "60" in raw_name
                 q_str = "source" if is_src else re.sub(r"\s+", "", raw_name or f"{h}p{'60' if fps60 else ''}")
                 bw = int(bm.group(1)) if bm else est_bw(h, fps60)
-                resolved = url_line if url_line.startswith("http") else urljoin(base_url, url_line)
+                resolved = normalize_stripchat_hls_url(
+                    url_line if url_line.startswith("http") else urljoin(base_url, url_line),
+                    pkey,
+                )
                 try:
                     host = urlsplit(resolved).hostname
                     if host:
@@ -1181,11 +1252,11 @@ class StreamResolver:
                     for candidate in (base + suffix, base):
                         try:
                             st, txt, used_proxy_for_cdn = await self._hls_get(candidate, hdrs, proxy_url=probe_proxy)
-                            if 200 <= st < 400 and "#EXTM3U" in txt:
+                            if 200 <= st < 400 and is_valid_live_hls_playlist(txt):
                                 if used_proxy_for_cdn and probe_proxy:
                                     nonlocal ffmpeg_proxy_url
                                     ffmpeg_proxy_url = probe_proxy
-                                found = candidate
+                                found = normalize_stripchat_hls_url(candidate, pkey)
                                 break
                         except Exception:
                             pass

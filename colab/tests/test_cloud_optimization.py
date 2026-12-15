@@ -1391,6 +1391,164 @@ async def test_resolve_fresh_stream_treats_nested_auto_label_as_best(tmp_path: P
     assert seen_targets == ["best"]
 
 
+@pytest.mark.asyncio
+async def test_stripchat_source_master_always_attaches_pkey_and_rejects_mouflon_advert() -> None:
+    from src.resolver import (
+        DEFAULT_PLAYER_KEY,
+        StreamResolver,
+        is_valid_live_hls_playlist,
+        normalize_stripchat_hls_url,
+    )
+
+    mouflon_ad = (
+        "#EXTM3U\n"
+        "#EXT-X-MOUFLON-ADVERT\n"
+        "#EXT-X-VERSION:7\n"
+        "#EXT-X-PLAYLIST-TYPE:VOD\n"
+        '#EXT-X-MAP:URI="https://media-hls.doppiocdn.org/b-hls-05/cpa/v4/init.mp4"\n'
+        "#EXTINF:12.033333,\n"
+        "https://media-hls.doppiocdn.org/b-hls-05/cpa/v4/chunk_000.m4s\n"
+        "#EXT-X-ENDLIST\n"
+    )
+    assert is_valid_live_hls_playlist(mouflon_ad) is False
+    assert is_valid_live_hls_playlist("#EXTM3U\n#EXTINF:2.0,\nseg0.mp4\n") is True
+
+    # Strip psch=v2 decoy key and enforce standard pkey
+    v2_url = "https://media-hls.sacdnssedge.com/b-hls-24/220187311/220187311_1080p60.m3u8?psch=v2&pkey=Ook7quaiNgiyuhai"
+    norm_v2 = normalize_stripchat_hls_url(v2_url, DEFAULT_PLAYER_KEY)
+    assert "psch=v2" not in norm_v2
+    assert f"pkey={DEFAULT_PLAYER_KEY}" in norm_v2
+    assert "playlistType=standard" in norm_v2
+
+    resolver = StreamResolver()
+    html = (
+        '<script>window.__PRELOADED_STATE__ = '
+        '{"config":{"data":{"mmpVersion":"v2.16.1"}},'
+        '"viewCamBase":{"model":{"id":275415382,"username":"Embes-Damdang","status":"public","isLive":true,"streamName":"275415382"},'
+        '"broadcastSettings":{"fps":30,"width":1920,"height":1080,"isSourcePreset":true,"presets":["1080p","720p","480p"]}},'
+        '"viewCam":{"isCamAvailable":true,"model":{"id":275415382,"username":"Embes-Damdang"}}};</script>'
+    )
+
+    async def fake_direct(url: str, headers=None, *, prefer_curl=False):
+        if "stripchat.com/Embes-Damdang" in url:
+            return 200, html, url
+        if "mmp.doppiocdn.com/player/mmp/v2.16.1/main.js" in url:
+            return 200, f't.searchParams.set("pkey","{DEFAULT_PLAYER_KEY}")', url
+        if "_auto.m3u8" in url and f"pkey={DEFAULT_PLAYER_KEY}" in url:
+            return (
+                200,
+                "#EXTM3U\n"
+                '#EXT-X-STREAM-INF:BANDWIDTH=6450892,RESOLUTION=1920x1080,FRAME-RATE=30.000,NAME="1080p"\n'
+                f"https://media-hls.doppiocdn.org/b-hls-05/275415382/275415382_1080p.m3u8?playlistType=standard&pkey={DEFAULT_PLAYER_KEY}&preferredVideoCodec=h264\n",
+                url,
+            )
+        if "/master/275415382.m3u8" in url:
+            # Verify master/{stream_name}.m3u8 is requested WITH pkey!
+            if f"pkey={DEFAULT_PLAYER_KEY}" in url:
+                return (
+                    200,
+                    "#EXTM3U\n"
+                    '#EXT-X-STREAM-INF:BANDWIDTH=6873292,RESOLUTION=1920x1080,FRAME-RATE=30.000,NAME="source"\n'
+                    f"https://media-hls.doppiocdn.org/b-hls-05/275415382/275415382.m3u8?playlistType=standard&pkey={DEFAULT_PLAYER_KEY}&preferredVideoCodec=h264\n",
+                    url,
+                )
+            return (
+                200,
+                "#EXTM3U\n"
+                '#EXT-X-STREAM-INF:BANDWIDTH=6873292,RESOLUTION=1920x1080,FRAME-RATE=30.000,NAME="source"\n'
+                "https://media-hls.doppiocdn.org/b-hls-05/275415382/275415382.m3u8?playlistType=standard&preferredVideoCodec=h264\n",
+                url,
+            )
+        if "media-hls.doppiocdn.org/b-hls-05/275415382/275415382.m3u8" in url:
+            if f"pkey={DEFAULT_PLAYER_KEY}" not in url:
+                return 200, mouflon_ad, url
+            return 200, "#EXTM3U\n#EXT-X-TARGETDURATION:8\n#EXTINF:8.0,\nseg1.mp4\n", url
+        return 404, "", url
+
+    resolver._http_get_with_url = fake_direct  # type: ignore[method-assign]
+    try:
+        resolved = await resolver.resolve_stream_url("Embes-Damdang", "stripchat", "1080p (nguồn)")
+        assert resolved["online"] is True
+        assert resolved["qualityLabel"] == "1080p (nguồn)"
+        assert f"pkey={DEFAULT_PLAYER_KEY}" in resolved["qualityUrl"]
+    finally:
+        await resolver.close()
+
+
+@pytest.mark.asyncio
+async def test_short_code0_vod_stub_does_not_reset_reconnect_budget_forever(tmp_path: Path, monkeypatch) -> None:
+    from src.recorder import hls_recorder as hr
+
+    sess_mgr = SmartSessionManager(base_sessions_dir=tmp_path / "sessions")
+    mgr = RecordJobManager(session_manager=sess_mgr)
+    hr._get_ffmpeg_hls_extra_args()
+
+    spawned_urls: list[str] = []
+
+    class InstantVodEofPopen:
+        def __init__(self, cmd, **kwargs):
+            idx_i = cmd.index("-i")
+            spawned_urls.append(cmd[idx_i + 1])
+            raw_pattern = Path(cmd[-1])
+            prefix = raw_pattern.name.replace("%03d.mkv", "")
+            # Simulate 520 KB Mouflon CPA advert VOD finishing immediately with exit code 0
+            (raw_pattern.parent / f"{prefix}001.mkv").write_bytes(b"a" * (520 * 1024))
+            self.stderr = None
+
+        def poll(self):
+            return 0
+
+        def terminate(self):
+            pass
+
+        def wait(self):
+            return 0
+
+    async def fast_sleep(_sec: float) -> None:
+        return None
+
+    monkeypatch.setattr(hr.subprocess, "Popen", InstantVodEofPopen)
+    monkeypatch.setattr(hr.asyncio, "sleep", fast_sleep)
+    monkeypatch.setattr(
+        hr,
+        "probe_media_info",
+        lambda p: {"valid": True, "duration": 12.03, "size": p.stat().st_size, "signature": "h264:1920x1080"},
+    )
+
+    mgr.local_resolve_fn = AsyncMock(
+        return_value={
+            "online": True,
+            "qualityUrl": "https://media-hls.doppiocdn.org/b-hls-05/275415382/275415382.m3u8?playlistType=standard",
+            "qualityLabel": "1080p (nguồn)",
+        }
+    )
+
+    upload_calls: list[str] = []
+
+    async def spy_upload(_sess, _local_path, remote_name, *_args, **_kwargs):
+        upload_calls.append(remote_name)
+        return {"fileId": "fid_1", "size": 100, "driveAccountId": "acc1", "driveAccountEmail": "a@gmail.com"}
+
+    monkeypatch.setattr(mgr, "_upload_file_with_pool", spy_upload)
+
+    job = mgr.start_record({
+        "username": "Embes-Damdang",
+        "platform": "stripchat",
+        "qualityUrl": "https://media-hls.doppiocdn.org/b-hls-05/275415382/275415382.m3u8?playlistType=standard",
+        "qualityLabel": "1080p (nguồn)",
+        "options": {"maxReconnects": 3, "minPartSeconds": 20},
+    })
+
+    await asyncio.wait_for(mgr._tasks[job.job_id], timeout=5.0)
+    # Must terminate after maxReconnects + 1 spawns (4 total), NEVER loop (1/3) forever, and upload 0 fake advert stubs!
+    assert len(spawned_urls) == 4
+    assert all("pkey=" in u for u in spawned_urls)
+    assert upload_calls == []
+    assert any("(2/3)" in ln for ln in job.logs)
+    assert any("(3/3)" in ln for ln in job.logs)
+
+
+
 
 
 
