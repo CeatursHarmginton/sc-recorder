@@ -1206,13 +1206,9 @@ class StreamResolver:
         async def _probe_missing_presets() -> None:
             max_so_far = max((int(q.get("height") or 0) for q in qualities), default=0)
             probe_set: list[str] = []
-            # Note: Stripchat often sets isSourcePreset=False even when broadcastSettings.height is 720/1080 and `source` exists on doppiocdn!
-            if "source" not in seen and (
-                api_is_source
-                or api_height > max_so_far
-                or api_height >= 720
-                or not qualities
-            ):
+            # Note: Stripchat often sets isSourcePreset=False (or omits broadcastSettings on directCdnByModelId)
+            # even when 720p/1080p/1440p `source` exists on doppiocdn!
+            if "source" not in seen:
                 probe_set.append("source")
             if api_height > 0 and api_height > max_so_far:
                 if has_60 and f"{api_height}p60" not in seen and f"{api_height}p60" not in probe_set:
@@ -1267,14 +1263,15 @@ class StreamResolver:
                 m_h = re.match(r"^(\d+)p", q_str)
                 h = api_height if is_src else (int(m_h.group(1)) if m_h else 0)
                 if is_src and h <= 0:
-                    h = max_so_far if max_so_far > 0 else 720
+                    h = max(max_so_far, 720)
                 if h <= 0:
                     return None
+                w = int(bs.get("width") or 0) if (is_src and bs.get("width") and api_height == h) else round(h * 16 / 9)
                 fps60 = has_60 if is_src else ("60" in q_str)
                 fr = api_fps if has_60 else (60 if fps60 else 30)
                 lbl = f"{h}p{' 60fps' if fps60 else ''} (nguồn)" if is_src else (f"{h}p 60fps" if fps60 else f"{h}p")
                 return {
-                    "resolution": f"{round(h * 16 / 9)}x{h}",
+                    "resolution": f"{w}x{h}",
                     "height": h,
                     "fps": fr,
                     "bandwidth": est_bw(h, fps60),

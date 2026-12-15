@@ -1257,6 +1257,7 @@ class RecordJobManager:
                         job.quality_url = str(fresh["qualityUrl"])
                         if fresh.get("qualityLabel"):
                             job.quality_label = str(fresh["qualityLabel"])
+                            sess.quality_label = job.quality_label
                         if fresh.get("headers"):
                             job.headers = dict(fresh["headers"])
                         if "proxyUrl" in fresh:
