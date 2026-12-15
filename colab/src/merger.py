@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import contextvars
 import json
+import os
 import shutil
 import subprocess
 import threading
@@ -20,6 +22,9 @@ _SKIPPED_PARTS_CTX: contextvars.ContextVar[list[dict[str, Any]] | None] = contex
 _MERGE_PROGRESS_CTX: contextvars.ContextVar[Callable[[dict[str, Any]], None] | None] = contextvars.ContextVar(
     "ctbcap_merge_progress_cb", default=None
 )
+# Prevent multiple concurrent libx264 full-HD re-encodes from thrashing a 2-vCPU Colab VM,
+# while allowing lossless `-c copy` remuxes to run in parallel without contention.
+_CPU_ENCODE_SEM = threading.Semaphore(max(1, min(2, (os.cpu_count() or 2) // 2)))
 
 
 @contextmanager
@@ -505,7 +510,7 @@ def _ffmpeg_can_open_media(file_path: Path) -> tuple[bool, str]:
 
 def _filter_readable_media_files_with_details(valid: list[Path]) -> tuple[list[Path], list[dict[str, Any]]]:
     """
-    Validate candidate part files before running FFmpeg concat and return probed stream details.
+    Validate candidate part files in parallel before running FFmpeg concat and return probed stream details.
     Unreadable/corrupt stubs (e.g. EBML-header-only End of file) are skipped when at
     least one healthy part exists, preventing a single dead stub from aborting the
     entire multi-part merge. If all parts are unreadable, raise a clear error.
@@ -513,36 +518,73 @@ def _filter_readable_media_files_with_details(valid: list[Path]) -> tuple[list[P
     if not shutil.which("ffprobe"):
         return valid, []
 
+    total_candidates = len(valid)
+    total_in_bytes = sum((p.stat().st_size for p in valid if p.is_file()), 0)
+
+    def _probe_one_candidate(p: Path) -> tuple[bool, dict[str, Any], str]:
+        details = _probe_stream_details(p)
+        if details.get("readable"):
+            return True, details, ""
+        ok_open, open_err = _ffmpeg_can_open_media(p)
+        if ok_open:
+            return True, details, ""
+        reason = str(details.get("error") or open_err or "Error opening input")
+        return False, details, reason
+
+    ordered_results: list[tuple[bool, dict[str, Any], str] | None] = [None] * total_candidates
+    if total_candidates <= 2:
+        for i, p in enumerate(valid):
+            _emit_merge_progress(
+                0.08 * ((i + 1) / max(1, total_candidates)),
+                f"Đang kiểm tra tính toàn vẹn part {i + 1}/{total_candidates}...",
+                out_bytes=0,
+                total_bytes=total_in_bytes,
+                part_current=i + 1,
+                part_total=total_candidates,
+            )
+            ordered_results[i] = _probe_one_candidate(p)
+    else:
+        max_workers = min(8, total_candidates, max(2, (os.cpu_count() or 2) * 2))
+        done_cnt = 0
+        last_probe_emit = 0.0
+        _emit_merge_progress(
+            0.01,
+            f"Đang kiểm tra song song {total_candidates} file part...",
+            out_bytes=0,
+            total_bytes=total_in_bytes,
+            part_current=0,
+            part_total=total_candidates,
+        )
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+            fut_to_idx = {pool.submit(_probe_one_candidate, p): i for i, p in enumerate(valid)}
+            for fut in concurrent.futures.as_completed(fut_to_idx):
+                i = fut_to_idx[fut]
+                ordered_results[i] = fut.result()
+                done_cnt += 1
+                now_p = time.monotonic()
+                if done_cnt == total_candidates or (now_p - last_probe_emit >= 1.2):
+                    last_probe_emit = now_p
+                    _emit_merge_progress(
+                        0.08 * (done_cnt / total_candidates),
+                        f"Đang kiểm tra tính toàn vẹn part ({done_cnt}/{total_candidates})...",
+                        out_bytes=0,
+                        total_bytes=total_in_bytes,
+                        part_current=done_cnt,
+                        part_total=total_candidates,
+                    )
+
     readable: list[Path] = []
     readable_details: list[dict[str, Any]] = []
     bad: list[tuple[Path, str]] = []
-    total_candidates = len(valid)
-    total_in_bytes = sum((p.stat().st_size for p in valid if p.is_file()), 0)
-    last_probe_emit = 0.0
-    for idx, p in enumerate(valid, start=1):
-        now_p = time.monotonic()
-        if idx == 1 or idx == total_candidates or (now_p - last_probe_emit >= 1.5):
-            last_probe_emit = now_p
-            _emit_merge_progress(
-                0.08 * (idx / max(1, total_candidates)),
-                f"Đang kiểm tra tính toàn vẹn part {idx}/{total_candidates}...",
-                out_bytes=0,
-                total_bytes=total_in_bytes,
-                part_current=idx,
-                part_total=total_candidates,
-            )
-        details = _probe_stream_details(p)
-        if details.get("readable"):
+    for p, res in zip(valid, ordered_results):
+        if res is None:
+            continue
+        is_ok, details, reason = res
+        if is_ok:
             readable.append(p)
             readable_details.append(details)
-            continue
-        ok_open, open_err = _ffmpeg_can_open_media(p)
-        if ok_open:
-            readable.append(p)
-            readable_details.append(details)
-            continue
-        reason = str(details.get("error") or open_err or "Error opening input")
-        bad.append((p, reason))
+        else:
+            bad.append((p, reason))
 
     if bad and not readable:
         first_p, first_reason = bad[0]
@@ -560,12 +602,8 @@ def _filter_readable_media_files(valid: list[Path]) -> list[Path]:
     return readable
 
 
-def _has_heterogeneous_mp4_streams(details: list[dict[str, Any]]) -> bool:
-    """
-    Detect if parts have mixed video resolutions/codecs or mixed audio presence.
-    Lossless `-c copy` into `.mp4` writes only a single `avcC` SPS/PPS box from part 1,
-    which causes visual corruption when resolution changes mid-session; normalizing fixes it cleanly.
-    """
+def _has_heterogeneous_video_streams(details: list[dict[str, Any]]) -> bool:
+    """Return True ONLY when video resolution or video codec genuinely changed across parts."""
     if len(details) <= 1:
         return False
     video_shapes = {
@@ -573,12 +611,82 @@ def _has_heterogeneous_mp4_streams(details: list[dict[str, Any]]) -> bool:
         for d in details
         if d.get("has_video") and int(d.get("width") or 0) > 0 and int(d.get("height") or 0) > 0
     }
-    if len(video_shapes) > 1:
-        return True
+    return len(video_shapes) > 1
+
+
+def _has_heterogeneous_audio_presence(details: list[dict[str, Any]]) -> bool:
+    """Return True when some parts have audio and other parts lack an audio stream (e.g. muted mic / silent intro)."""
+    if len(details) <= 1:
+        return False
     audio_presence = {bool(d.get("has_audio")) for d in details if d.get("readable")}
-    if len(audio_presence) > 1:
-        return True
-    return False
+    return len(audio_presence) > 1
+
+
+def _has_heterogeneous_mp4_streams(details: list[dict[str, Any]]) -> bool:
+    """Detect if parts have mixed video resolutions/codecs or mixed audio presence."""
+    return _has_heterogeneous_video_streams(details) or _has_heterogeneous_audio_presence(details)
+
+
+def _backfill_missing_audio_parts_in_place(
+    valid_paths: list[Path],
+    details: list[dict[str, Any]],
+    scratch_dir: Path,
+) -> list[Path]:
+    """
+    Fast zero-reencode optimization when video resolution/codec is identical across all parts
+    and only a subset of parts lack an audio track: inject a silent AAC track with `-c:v copy`
+    ONLY into the silent parts (~0.3s/part) while leaving all healthy parts untouched on disk!
+    """
+    scratch_dir.mkdir(parents=True, exist_ok=True)
+    patched_paths: list[Path] = []
+    silent_indices = [i for i, d in enumerate(details) if not d.get("has_audio", True)]
+    done_silent = 0
+    for idx, (src_p, d) in enumerate(zip(valid_paths, details)):
+        if d.get("has_audio", True):
+            patched_paths.append(src_p)
+            continue
+        done_silent += 1
+        ext = src_p.suffix if src_p.suffix.lower() in {".mkv", ".ts", ".mp4"} else ".mkv"
+        fixed_p = scratch_dir / f"audfix_{idx:03d}{ext}"
+        _emit_merge_progress(
+            0.08 + 0.06 * (done_silent / max(1, len(silent_indices))),
+            f"Đang chèn kênh âm thanh tĩnh cho part {idx + 1}/{len(valid_paths)} (giữ nguyên video gốc)...",
+            out_bytes=0,
+            total_bytes=sum((int(x.get("size") or 0) for x in details), 0),
+            part_current=idx + 1,
+            part_total=len(valid_paths),
+        )
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-loglevel",
+            "error",
+            "-err_detect",
+            "ignore_err",
+            "-fflags",
+            "+genpts+discardcorrupt",
+            "-i",
+            str(src_p),
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=channel_layout=stereo:sample_rate=48000",
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-shortest",
+            str(fixed_p),
+        ]
+        _run_ffmpeg_checked(cmd, f"Bổ sung audio part {idx + 1}")
+        patched_paths.append(fixed_p if (fixed_p.is_file() and fixed_p.stat().st_size > 0) else src_p)
+    return patched_paths
 
 
 def _normalize_parts_and_concat_mp4(
@@ -634,7 +742,7 @@ def _normalize_parts_and_concat_mp4(
                 "-loglevel",
                 "error",
                 "-threads",
-                "2",
+                "0",
                 "-err_detect",
                 "ignore_err",
                 "-fflags",
@@ -652,7 +760,7 @@ def _normalize_parts_and_concat_mp4(
                 "-c:v",
                 "libx264",
                 "-preset",
-                "veryfast",
+                "superfast",
                 "-crf",
                 "22",
                 "-g",
@@ -674,19 +782,20 @@ def _normalize_parts_and_concat_mp4(
             p_frac_start = 0.08 + 0.80 * ((idx - 1) / n_parts)
             p_frac_end = 0.08 + 0.80 * (idx / n_parts)
             try:
-                _run_ffmpeg_with_progress(
-                    cmd,
-                    f"Chuẩn hóa part {idx}/{len(valid_paths)} ({src_p.name})",
-                    base_label=f"Đang đồng bộ độ phân giải part {idx}/{len(valid_paths)} ({target_w}x{target_h})",
-                    output_path=ts_out,
-                    total_duration_sec=float(d.get("duration") or 0.0),
-                    total_input_bytes=int(d.get("size") or total_in_bytes),
-                    frac_start=p_frac_start,
-                    frac_end=p_frac_end,
-                    part_current=idx,
-                    part_total=len(valid_paths),
-                    has_faststart=False,
-                )
+                with _CPU_ENCODE_SEM:
+                    _run_ffmpeg_with_progress(
+                        cmd,
+                        f"Chuẩn hóa part {idx}/{len(valid_paths)} ({src_p.name})",
+                        base_label=f"Đang đồng bộ độ phân giải part {idx}/{len(valid_paths)} ({target_w}x{target_h})",
+                        output_path=ts_out,
+                        total_duration_sec=float(d.get("duration") or 0.0),
+                        total_input_bytes=int(d.get("size") or total_in_bytes),
+                        frac_start=p_frac_start,
+                        frac_end=p_frac_end,
+                        part_current=idx,
+                        part_total=len(valid_paths),
+                        has_faststart=False,
+                    )
             except Exception as part_exc:
                 ts_out.unlink(missing_ok=True)
                 if len(valid_paths) == 1:
@@ -823,6 +932,7 @@ def concat_media_files(input_paths: list[Path], output_path: Path) -> Path:
         return output_path
     finally:
         concat_list.unlink(missing_ok=True)
+        shutil.rmtree(audfix_dir, ignore_errors=True)
 
 
 async def async_concat_media_files(input_paths: list[Path], output_path: Path) -> Path:
@@ -841,32 +951,46 @@ def concat_to_mp4(input_paths: list[Path], output_path: Path) -> Path:
     total_in_bytes = sum((int(d.get("size") or 0) for d in valid_details), 0) or sum((p.stat().st_size for p in valid), 0)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    if _has_heterogeneous_mp4_streams(valid_details):
+    if _has_heterogeneous_video_streams(valid_details):
         return _normalize_parts_and_concat_mp4(valid, output_path, preprobed_details=valid_details)
+
+    audfix_dir = output_path.parent / f".audfix_{output_path.stem}"
+    concat_inputs = valid
     concat_list = output_path.parent / f".concat_{output_path.stem}.txt"
-    lines = []
-    for p in valid:
-        escaped = p.resolve().as_posix().replace("'", "'\\''")
-        lines.append(f"file '{escaped}'")
-    concat_list.write_text("\n".join(lines), encoding="utf-8")
 
     part_label = f"Đang ghép {len(valid)} phần sang MP4" if len(valid) > 1 else f"Đang chuyển sang MP4 ({output_path.name})"
     try:
+        if _has_heterogeneous_audio_presence(valid_details):
+            try:
+                concat_inputs = _backfill_missing_audio_parts_in_place(valid, valid_details, audfix_dir)
+            except Exception:
+                return _normalize_parts_and_concat_mp4(valid, output_path, preprobed_details=valid_details)
+
+        lines = []
+        for p in concat_inputs:
+            escaped = p.resolve().as_posix().replace("'", "'\\''")
+            lines.append(f"file '{escaped}'")
+        concat_list.write_text("\n".join(lines), encoding="utf-8")
+
+        has_ts_input = any(p.suffix.lower() == ".ts" for p in concat_inputs)
         base_cmd = [
             "ffmpeg",
             "-y",
             "-loglevel",
             "error",
             "-threads",
-            "1",
+            "0",
             "-f",
             "concat",
             "-safe",
             "0",
             "-i",
             str(concat_list),
+            "-avoid_negative_ts",
+            "make_zero",
             "-c",
             "copy",
+            *(["-bsf:a", "aac_adtstoasc"] if has_ts_input else []),
             "-movflags",
             "+faststart",
             str(output_path),
@@ -983,6 +1107,7 @@ def concat_to_mp4(input_paths: list[Path], output_path: Path) -> Path:
         return output_path
     finally:
         concat_list.unlink(missing_ok=True)
+        shutil.rmtree(audfix_dir, ignore_errors=True)
 
 
 async def async_concat_to_mp4(input_paths: list[Path], output_path: Path) -> Path:

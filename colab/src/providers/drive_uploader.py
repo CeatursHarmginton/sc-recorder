@@ -27,6 +27,17 @@ FOLDER_MIME = "application/vnd.google-apps.folder"
 FIELDS = "id,name,mimeType,size,parents,webViewLink,webContentLink"
 MULTIPART_MAX = 5 * 1024 * 1024
 UPLOAD_CHUNK_SIZE = 8 * 1024 * 1024
+UPLOAD_CHUNK_SIZE_MEDIUM = 16 * 1024 * 1024
+UPLOAD_CHUNK_SIZE_LARGE = 32 * 1024 * 1024
+
+
+def _pick_upload_chunk_size(total_size: int) -> int:
+    """Use 32MB chunks for >=1GB merged MP4s (4x fewer HTTP RTTs), 16MB for >=128MB, 8MB for live parts."""
+    if total_size >= 1024 * 1024 * 1024:
+        return UPLOAD_CHUNK_SIZE_LARGE
+    if total_size >= 128 * 1024 * 1024:
+        return UPLOAD_CHUNK_SIZE_MEDIUM
+    return UPLOAD_CHUNK_SIZE
 
 QUOTA_ERROR_MARKERS = (
     "storagequotaexceeded",
@@ -675,10 +686,12 @@ class DriveUploader:
         if not session_uri:
             raise RuntimeError("Drive resumable session URI missing")
 
+        chunk_sz = _pick_upload_chunk_size(size)
+        chunk_timeout = 110.0 if chunk_sz >= UPLOAD_CHUNK_SIZE_LARGE else (75.0 if chunk_sz >= UPLOAD_CHUNK_SIZE_MEDIUM else 55.0)
         offset = 0
         with local_path.open("rb") as fh:
             while offset < size:
-                data = await self._run_io(_read_at, fh, offset, min(UPLOAD_CHUNK_SIZE, size - offset))
+                data = await self._run_io(_read_at, fh, offset, min(chunk_sz, size - offset))
                 if not data:
                     break
                 end = offset + len(data) - 1
@@ -695,7 +708,7 @@ class DriveUploader:
                                 },
                                 content=data,
                             ),
-                            timeout=55.0,
+                            timeout=chunk_timeout,
                         )
                     except (asyncio.TimeoutError, httpx.TransportError) as net_err:
                         probed, probed_json = await self._probe_resumable_status(acc, session_uri, size)
@@ -849,10 +862,12 @@ class DriveUploader:
         if not session_uri:
             raise RuntimeError("Drive web resumable session missing")
 
+        chunk_sz = _pick_upload_chunk_size(size)
+        chunk_timeout = 115.0 if chunk_sz >= UPLOAD_CHUNK_SIZE_LARGE else 65.0
         offset = 0
         with local_path.open("rb") as fh:
             while offset < size:
-                data = await self._run_io(_read_at, fh, offset, min(UPLOAD_CHUNK_SIZE, size - offset))
+                data = await self._run_io(_read_at, fh, offset, min(chunk_sz, size - offset))
                 if not data:
                     break
                 end = offset + len(data) - 1
@@ -868,7 +883,7 @@ class DriveUploader:
                                 }),
                                 content=data,
                             ),
-                            timeout=60.0,
+                            timeout=chunk_timeout,
                         )
                     except (asyncio.TimeoutError, httpx.TransportError) as net_err:
                         if attempt < 4:
@@ -1117,8 +1132,9 @@ class DriveUploader:
                     total = int(resp.headers.get("content-length") or 0)
                     done = 0
                     first_chunk_checked = False
-                    with tmp_path.open("wb") as fh:
-                        async for chunk in resp.aiter_bytes(chunk_size=1024 * 1024):
+                    fh = await self._run_io(lambda: tmp_path.open("wb", buffering=4 * 1024 * 1024))
+                    try:
+                        async for chunk in resp.aiter_bytes(chunk_size=2 * 1024 * 1024):
                             if not chunk:
                                 continue
                             if is_media_ext and not first_chunk_checked:
@@ -1132,10 +1148,12 @@ class DriveUploader:
                                 ):
                                     snippet = chunk[:200].decode("utf-8", errors="ignore")
                                     raise RuntimeError(f"Drive download returned HTML/JSON instead of media: {snippet}")
-                            fh.write(chunk)
+                            await self._run_io(fh.write, chunk)
                             done += len(chunk)
                             if progress_cb:
                                 await progress_cb(done, total)
+                    finally:
+                        await self._run_io(fh.close)
                     if done <= 0:
                         raise RuntimeError(f"Drive download returned empty 0-byte response ({file_id})")
                     if total > 0 and done < total:
@@ -1473,13 +1491,20 @@ class DriveUploader:
         if await self.delete_file(acc, folder_id):
             self.invalidate_folder_cache(folder_id)
             return True
-        # Fallback 1: delete children individually (parts, manifest, nested items), then delete the folder
+        # Fallback 1: delete children concurrently (parts, manifest, nested items), then delete the folder
         children = await self.list_files_in_folder(acc, folder_id)
-        for ch in children:
-            cid = str(ch.get("id") or "")
-            if cid:
+        del_sem = asyncio.Semaphore(8)
+
+        async def _del_child(ch_item: dict[str, Any]) -> None:
+            cid = str(ch_item.get("id") or "")
+            if not cid:
+                return
+            async with del_sem:
                 if not await self.delete_file(acc, cid):
                     await self.trash_file(acc, cid)
+
+        if children:
+            await asyncio.gather(*(_del_child(ch) for ch in children))
         ok = await self.delete_file(acc, folder_id)
         if not ok:
             # Fallback 2: if Drive permissions forbid permanent DELETE (e.g. Shared Drive role), move folder to Trash
@@ -1559,36 +1584,56 @@ class DriveUploader:
                 "driveAccountEmail": str(kp.get("driveAccountEmail") or (pool.accounts[aid].email if aid in pool.accounts else "")),
             }
 
-        # Live-scan every Drive account in the pool for this session's part folder (trashed=false ground truth)
+        # Live-scan every Drive account in the pool IN PARALLEL for this session's part folder (trashed=false ground truth)
         video_ext_re = re.compile(r"\.(mkv|mp4|ts|flv|webm)$", re.IGNORECASE)
         eligible_accounts = [a for a in pool.accounts.values() if a.status != "RELOGIN_REQUIRED"]
         folder_parents_map: dict[tuple[str, str], str] = {}
-        for acc in eligible_accounts:
-            candidate_folder_ids: list[str] = [
-                fid for (a_id, fid) in list(part_folders_map.keys()) if a_id == acc.id
-            ]
-            if clean_rel:
-                for found_fid in await self.find_all_existing_folder_paths(acc, clean_rel):
-                    if found_fid and found_fid not in candidate_folder_ids:
-                        candidate_folder_ids.append(found_fid)
-            if derived_folder_name:
-                matches = await self.find_folder_by_name(acc, derived_folder_name)
-                for m_it in matches:
-                    mfid = str(m_it.get("id") or "")
-                    if mfid:
-                        mparents = [str(p) for p in (m_it.get("parents") or []) if p]
-                        if mparents:
-                            folder_parents_map[(acc.id, mfid)] = mparents[0]
-                        if mfid not in candidate_folder_ids:
-                            candidate_folder_ids.append(mfid)
+        known_account_ids = {str(v.get("driveAccountId") or "") for v in known_by_key.values() if v.get("driveAccountId")}
+        scan_sem = asyncio.Semaphore(8)
 
-            for fid in candidate_folder_ids:
+        async def _scan_one_account(acc: DriveAccount) -> list[tuple[str, str, bool, list[dict[str, Any]]]]:
+            async with scan_sem:
+                candidate_folder_ids: list[str] = [
+                    fid for (a_id, fid) in list(part_folders_map.keys()) if a_id == acc.id
+                ]
+                local_parents: dict[str, str] = {}
+                # Fast 1-RTT lookup by unique session folder name (also returns parents in the same response!)
+                if derived_folder_name:
+                    matches = await self.find_folder_by_name(acc, derived_folder_name)
+                    for m_it in matches:
+                        mfid = str(m_it.get("id") or "")
+                        if mfid:
+                            mparents = [str(p) for p in (m_it.get("parents") or []) if p]
+                            if mparents:
+                                local_parents[mfid] = mparents[0]
+                            if mfid not in candidate_folder_ids:
+                                candidate_folder_ids.append(mfid)
+                # Only fall back to multi-hop path traversal when name lookup found nothing on this account
+                if clean_rel and not candidate_folder_ids:
+                    for found_fid in await self.find_all_existing_folder_paths(acc, clean_rel):
+                        if found_fid and found_fid not in candidate_folder_ids:
+                            candidate_folder_ids.append(found_fid)
+
+                if not candidate_folder_ids:
+                    return []
+
+                async def _inspect_folder(fid: str) -> tuple[str, str, bool, list[dict[str, Any]]]:
+                    parent_id = local_parents.get(fid, "")
+                    if not parent_id:
+                        f_parents = await self.get_file_parents(acc, fid)
+                        if f_parents:
+                            parent_id = f_parents[0]
+                    scan_ok, files = await self._list_files_in_folder_checked(acc, fid)
+                    return fid, parent_id, scan_ok, files
+
+                return list(await asyncio.gather(*(_inspect_folder(fid) for fid in candidate_folder_ids)))
+
+        per_acc_results = await asyncio.gather(*(_scan_one_account(acc) for acc in eligible_accounts))
+        for acc, folder_entries in zip(eligible_accounts, per_acc_results):
+            for fid, parent_id, scan_ok, files in folder_entries:
                 part_folders_map[(acc.id, fid)] = (acc, fid)
-                if (acc.id, fid) not in folder_parents_map:
-                    f_parents = await self.get_file_parents(acc, fid)
-                    if f_parents:
-                        folder_parents_map[(acc.id, fid)] = f_parents[0]
-                scan_ok, files = await self._list_files_in_folder_checked(acc, fid)
+                if parent_id:
+                    folder_parents_map[(acc.id, fid)] = parent_id
                 if scan_ok:
                     authoritative_live_folders.add((acc.id, fid))
                 for f in files:

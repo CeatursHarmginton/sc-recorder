@@ -228,9 +228,11 @@ class RecordJobManager:
         self._finalizing_sessions: set[str] = set()
         self._active_procs: dict[str, subprocess.Popen] = {}
         self._concat_sem = asyncio.Semaphore(2)
+        self._phase2_ffmpeg_sem = asyncio.Semaphore(1)
         self._probe_sem = asyncio.Semaphore(4)
         self._upload_sem = asyncio.Semaphore(5)
         self._drive_merge_sem = asyncio.Semaphore(4)
+        self._merge_dl_sem = asyncio.Semaphore(12)
         self.request_fresh_url_cb: Callable[[str, str, str, str], Awaitable[dict[str, Any] | None]] | None = None
         self.local_resolve_fn: Callable[[str, str, str], Awaitable[dict[str, Any] | None]] | None = None
         self.notify_cb: Callable[[str, dict[str, Any]], Awaitable[None]] | None = None
@@ -698,15 +700,28 @@ class RecordJobManager:
         deleted_folder_ids: set[tuple[str, str]] = set()
         folders_deleted = 0
         files_deleted = 0
+        clean_sem = asyncio.Semaphore(8)
 
+        unique_folders: list[tuple[Any, str]] = []
+        seen_folder_keys: set[tuple[str, str]] = set()
         for f_acc, folder_id in part_folders:
-            if not f_acc or not folder_id or (f_acc.id, folder_id) in deleted_folder_ids:
+            if not f_acc or not folder_id or (f_acc.id, folder_id) in seen_folder_keys:
                 continue
-            if await self.drive_uploader.delete_folder_tree(f_acc, folder_id):
-                deleted_folder_ids.add((f_acc.id, folder_id))
-                folders_deleted += 1
+            seen_folder_keys.add((f_acc.id, folder_id))
+            unique_folders.append((f_acc, folder_id))
+
+        async def _del_one_folder(f_acc: Any, folder_id: str) -> None:
+            nonlocal folders_deleted
+            async with clean_sem:
+                if await self.drive_uploader.delete_folder_tree(f_acc, folder_id):
+                    deleted_folder_ids.add((f_acc.id, folder_id))
+                    folders_deleted += 1
+
+        if unique_folders:
+            await asyncio.gather(*(_del_one_folder(f_acc, fid) for f_acc, fid in unique_folders))
 
         # Also clean up any individual part file whose folder wasn't deleted (e.g. flat folder or mock test)
+        leftover_files: list[tuple[str, Any]] = []
         for part, src_acc in parts_records:
             fid = str(part.get("fileId") or "")
             dfid = str(part.get("driveFolderId") or "")
@@ -715,8 +730,16 @@ class RecordJobManager:
             if dfid and (src_acc.id, dfid) in deleted_folder_ids:
                 files_deleted += 1
                 continue
-            if await self.drive_uploader.delete_file(src_acc, fid):
-                files_deleted += 1
+            leftover_files.append((fid, src_acc))
+
+        async def _del_one_file(fid: str, src_acc: Any) -> None:
+            nonlocal files_deleted
+            async with clean_sem:
+                if await self.drive_uploader.delete_file(src_acc, fid):
+                    files_deleted += 1
+
+        if leftover_files:
+            await asyncio.gather(*(_del_one_file(fid, src_acc) for fid, src_acc in leftover_files))
 
         if job:
             job.log(
@@ -1876,12 +1899,13 @@ class RecordJobManager:
             job.step = "remux_mp4"
             job.current_file = mp4_name
             job.bytes_done = 0
-            if self._concat_sem.locked():
+            if self._phase2_ffmpeg_sem.locked():
                 job.extra_view.update({
-                    "progressPct": 55.0,
+                    "progressPct": 54.5,
                     "totalBytes": dl_bytes,
-                    "stageLabel": "Đang chờ tới lượt FFmpeg convert MP4 (xếp hàng CPU Colab)...",
+                    "stageLabel": "Đã tải xong — xếp hàng chờ tới lượt FFmpeg convert MP4 (1 file/lượt)...",
                 })
+                job.log("[Convert MP4] Đã tải xong file, đang xếp hàng chờ FFmpeg xử lý file trước hoàn tất...")
                 await self._emit("progress", job)
 
             loop = asyncio.get_running_loop()
@@ -1891,7 +1915,7 @@ class RecordJobManager:
                 nonlocal last_ff_emit
                 now_f = time.monotonic()
                 frac = float(info.get("fraction") or 0.0)
-                pct = round(55.0 + 19.0 * frac, 1)
+                pct = round(55.5 + 18.5 * frac, 1)
                 out_b = int(info.get("outBytes") or 0)
                 tot_b = int(info.get("totalBytes") or dl_bytes)
                 lbl = str(info.get("stageLabel") or f"Đang convert sang {mp4_name} (FFmpeg)")
@@ -1912,20 +1936,19 @@ class RecordJobManager:
 
                 loop.call_soon_threadsafe(_apply)
 
-            job.extra_view.update({
-                "progressPct": 56.0,
-                "totalBytes": dl_bytes,
-                "stageLabel": f"Đang convert sang {mp4_name} (FFmpeg)...",
-            })
-            job.log(f"[Convert MP4] Đang chuyển {part_obj['fileName']} -> {mp4_name}...")
-            await self._emit("progress", job)
+            async with self._phase2_ffmpeg_sem:
+                job.extra_view.update({
+                    "progressPct": 55.5,
+                    "totalBytes": dl_bytes,
+                    "stageLabel": f"Đang convert sang {mp4_name} (FFmpeg)...",
+                })
+                job.log(f"[Convert MP4] Đang chuyển {part_obj['fileName']} -> {mp4_name}...")
+                await self._emit("progress", job)
 
-            try:
-                async with self._concat_sem:
+                try:
                     with merge_progress_callback(on_conv_ffmpeg_prog):
                         await async_concat_to_mp4([local_src], mp4_path)
-            except Exception:
-                async with self._concat_sem:
+                except Exception:
                     await asyncio.to_thread(
                         _run_ffmpeg_checked,
                         [
@@ -1933,6 +1956,8 @@ class RecordJobManager:
                             "-y",
                             "-loglevel",
                             "error",
+                            "-threads",
+                            "0",
                             "-err_detect",
                             "ignore_err",
                             "-fflags",
@@ -1942,7 +1967,7 @@ class RecordJobManager:
                             "-c:v",
                             "libx264",
                             "-preset",
-                            "veryfast",
+                            "superfast",
                             "-crf",
                             "20",
                             "-c:a",
@@ -2147,7 +2172,7 @@ class RecordJobManager:
                 )
 
             part_count = len(valid_parts)
-            dl_concurrency = min(6, max(1, part_count))
+            dl_concurrency = min(8, max(1, part_count))
             dl_sem = asyncio.Semaphore(dl_concurrency)
             part_dl_bytes: list[int] = [0] * part_count
             ordered_dests: list[Path | None] = [None] * part_count
@@ -2206,7 +2231,7 @@ class RecordJobManager:
                         last_dl_emit = now_t
                         await self._emit("progress", job)
 
-                async with dl_sem:
+                async with dl_sem, self._merge_dl_sem:
                     try:
                         used_acc = await self._download_part_from_any_account(
                             part_item,
@@ -2263,14 +2288,15 @@ class RecordJobManager:
             job.current_file = mp4_name
             job.bytes_done = 0
             job.speed = 0.0
-            if self._concat_sem.locked():
+            if self._phase2_ffmpeg_sem.locked():
                 job.extra_view.update({
-                    "progressPct": 55.0,
+                    "progressPct": 54.5,
                     "totalBytes": total_bytes or bytes_acc,
-                    "stageLabel": f"Đã tải xong {len(downloaded)} part — đang chờ tới lượt FFmpeg ghép MP4...",
+                    "stageLabel": f"Đã tải xong {len(downloaded)} part — xếp hàng chờ tới lượt FFmpeg ghép (1 file/lượt)...",
                     "partCurrent": len(downloaded),
                     "partTotal": len(valid_parts),
                 })
+                job.log(f"[Phase 2] Đã tải xong {len(downloaded)} part, đang xếp hàng chờ FFmpeg ghép file trước hoàn tất...")
                 await self._emit("progress", job)
 
             loop = asyncio.get_running_loop()
@@ -2305,39 +2331,37 @@ class RecordJobManager:
 
                 loop.call_soon_threadsafe(_apply)
 
-            job.extra_view.update({
-                "progressPct": 55.5,
-                "totalBytes": total_bytes or bytes_acc,
-                "stageLabel": f"Đang kiểm tra & ghép {len(downloaded)} phần sang MP4...",
-                "partCurrent": len(downloaded),
-                "partTotal": len(valid_parts),
-            })
-            job.log(f"[Phase 2] Đang ghép {len(downloaded)} phần -> {parent_rel}/{mp4_name}...")
-            await self._emit("progress", job)
-
             skipped_parts: list[dict[str, Any]] = []
-            with collect_skipped_parts() as _skipped_bucket:
-                if want_mkv:
-                    async with self._concat_sem:
+            async with self._phase2_ffmpeg_sem:
+                job.extra_view.update({
+                    "progressPct": 55.5,
+                    "totalBytes": total_bytes or bytes_acc,
+                    "stageLabel": f"Đang kiểm tra & ghép {len(downloaded)} phần sang MP4...",
+                    "partCurrent": len(downloaded),
+                    "partTotal": len(valid_parts),
+                })
+                job.log(f"[Phase 2] Đang ghép {len(downloaded)} phần -> {parent_rel}/{mp4_name}...")
+                await self._emit("progress", job)
+
+                with collect_skipped_parts() as _skipped_bucket:
+                    if want_mkv:
                         with merge_progress_callback(on_merge_ffmpeg_prog):
                             await async_concat_media_files(downloaded, mp4_path)
-                else:
-                    try:
-                        async with self._concat_sem:
+                    else:
+                        try:
                             with merge_progress_callback(on_merge_ffmpeg_prog):
                                 await async_concat_to_mp4(downloaded, mp4_path)
-                    except Exception as mp4_exc:
-                        mp4_name = f"{base_out_name}.mkv"
-                        mp4_path = merge_dir / mp4_name
-                        try:
-                            async with self._concat_sem:
+                        except Exception as mp4_exc:
+                            mp4_name = f"{base_out_name}.mkv"
+                            mp4_path = merge_dir / mp4_name
+                            try:
                                 with merge_progress_callback(on_merge_ffmpeg_prog):
                                     await async_concat_media_files(downloaded, mp4_path)
-                        except Exception as mkv_exc:
-                            raise RuntimeError(
-                                f"Lỗi ghép FFmpeg (đã giữ nguyên file gốc trên Drive, không xóa): {mp4_exc}"
-                            ) from mkv_exc
-                skipped_parts = list(_skipped_bucket)
+                            except Exception as mkv_exc:
+                                raise RuntimeError(
+                                    f"Lỗi ghép FFmpeg (đã giữ nguyên file gốc trên Drive, không xóa): {mp4_exc}"
+                                ) from mkv_exc
+                    skipped_parts = list(_skipped_bucket)
 
             if skipped_parts:
                 skipped_desc = ", ".join(

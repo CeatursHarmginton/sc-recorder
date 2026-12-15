@@ -1518,3 +1518,163 @@ def test_concat_to_mp4_emits_realtime_ffmpeg_progress(tmp_path: Path) -> None:
     assert any("Đang kiểm tra" in e["stageLabel"] or "Đang ghép" in e["stageLabel"] or "faststart" in e["stageLabel"] for e in events)
 
 
+def test_uniform_video_mixed_audio_merges_via_zero_reencode_audio_backfill(tmp_path: Path, monkeypatch) -> None:
+    import shutil
+    import subprocess
+    import pytest
+    import src.merger as merger_mod
+    from src.providers.drive_uploader import _pick_upload_chunk_size
+
+    assert _pick_upload_chunk_size(20 * 1024 * 1024) == 8 * 1024 * 1024
+    assert _pick_upload_chunk_size(250 * 1024 * 1024) == 16 * 1024 * 1024
+    assert _pick_upload_chunk_size(3 * 1024 * 1024 * 1024) == 32 * 1024 * 1024
+
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("ffmpeg and ffprobe required")
+
+    # Part 1: video-only (no audio stream, e.g. muted mic / silent intro), Parts 2 & 3: video + AAC audio at same 320x240
+    p1_silent = tmp_path / "p1_silent.mkv"
+    p2_audio = tmp_path / "p2_audio.mkv"
+    p3_audio = tmp_path / "p3_audio.mkv"
+    subprocess.run(
+        [
+            "ffmpeg", "-y",
+            "-f", "lavfi", "-i", "testsrc=duration=1.5:size=320x240:rate=15",
+            "-t", "1.5", "-c:v", "libx264", "-preset", "ultrafast",
+            str(p1_silent),
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    subprocess.run(
+        [
+            "ffmpeg", "-y",
+            "-f", "lavfi", "-i", "testsrc=duration=1.5:size=320x240:rate=15",
+            "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo",
+            "-t", "1.5", "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac",
+            str(p2_audio),
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    p3_audio.write_bytes(p2_audio.read_bytes())
+
+    normalize_called = []
+    orig_norm = merger_mod._normalize_parts_and_concat_mp4
+
+    def spy_norm(*args, **kwargs):
+        normalize_called.append(True)
+        return orig_norm(*args, **kwargs)
+
+    monkeypatch.setattr(merger_mod, "_normalize_parts_and_concat_mp4", spy_norm)
+
+    out_mp4 = tmp_path / "fast_audio_backfill.mp4"
+    res = merger_mod.concat_to_mp4([p1_silent, p2_audio, p3_audio], out_mp4)
+    assert res == out_mp4
+    assert out_mp4.is_file() and out_mp4.stat().st_size > 1000
+    assert normalize_called == [], "Must NOT trigger full libx264 video re-encode when video resolution/codec is uniform!"
+    probed = merger_mod._probe_stream_details(out_mp4)
+    assert probed["has_video"] is True
+    assert probed["has_audio"] is True
+    assert probed["duration"] >= 4.0
+
+
+def test_drive_merge_pipelines_parallel_download_upload_with_single_ffmpeg_slot(tmp_path: Path, monkeypatch) -> None:
+    from src.recorder import hls_recorder as hr
+
+    mgr = hr.RecordJobManager(session_manager=SmartSessionManager(base_sessions_dir=tmp_path / "sessions"))
+    mgr.drive_pool.sync_accounts([
+        {"id": "acc1", "email": "acc1@gmail.com", "priority": 1, "authState": "OK", "quotaTotal": 50 * 1024**3, "quotaFree": 40 * 1024**3, "accessToken": "t1"},
+    ])
+
+    active_dl = 0
+    max_dl = 0
+    active_ff = 0
+    max_ff = 0
+    active_up = 0
+    max_up = 0
+    queued_labels: list[str] = []
+
+    async def fake_notify(ev_type: str, data: dict) -> None:
+        delta = data.get("delta") or data.get("job") or {}
+        lbl = str(delta.get("stageLabel") or "")
+        if "xếp hàng chờ tới lượt FFmpeg" in lbl:
+            queued_labels.append(lbl)
+
+    mgr.notify_cb = fake_notify
+
+    async def fake_discover(_pool, *, drive_relative_dir="", folder_name="", username="", known_parts=None, known_folders_by_account=None):
+        return {
+            "parts": list(known_parts or []),
+            "missingManifestParts": [],
+            "partFolders": [],
+            "parentRelativeDir": f"CtbCap_Recordings/{username}",
+            "primaryAccountId": "acc1",
+            "primaryParentFolderId": "fld_parent",
+            "folderName": folder_name,
+        }
+
+    async def fake_dl(part, dest, *, preferred_acc_id="", progress_cb=None):
+        nonlocal active_dl, max_dl
+        active_dl += 1
+        max_dl = max(max_dl, active_dl)
+        await asyncio.sleep(0.04)
+        dest.write_bytes(b"part-bytes" * 20)
+        active_dl -= 1
+        return mgr.drive_pool.accounts["acc1"]
+
+    async def fake_concat_mp4(inputs, out_path):
+        nonlocal active_ff, max_ff
+        active_ff += 1
+        max_ff = max(max_ff, active_ff)
+        await asyncio.sleep(0.08)
+        out_path.write_bytes(b"merged-mp4-bytes" * 40)
+        active_ff -= 1
+        return out_path
+
+    async def fake_up(sess, local_path, remote_name, job, *, replace_existing=False, preferred_folder_id="", progress_cb=None):
+        nonlocal active_up, max_up
+        active_up += 1
+        max_up = max(max_up, active_up)
+        await asyncio.sleep(0.12)
+        active_up -= 1
+        return {
+            "fileId": f"fid_{remote_name}",
+            "name": remote_name,
+            "size": local_path.stat().st_size,
+            "driveFolderId": "fld_parent",
+            "driveAccountId": "acc1",
+            "driveAccountEmail": "acc1@gmail.com",
+        }
+
+    monkeypatch.setattr(mgr.drive_uploader, "discover_session_parts_across_accounts", fake_discover)
+    monkeypatch.setattr(mgr, "_download_part_from_any_account", fake_dl)
+    monkeypatch.setattr(hr, "async_concat_to_mp4", fake_concat_mp4)
+    monkeypatch.setattr(mgr, "_upload_file_with_pool", fake_up)
+
+    async def run_pipeline():
+        jobs = [
+            mgr.start_drive_merge({
+                "sessionId": f"sess_pipe_{i}",
+                "username": f"Model_{i}",
+                "folderName": f"2026-12-16_Model_{i}",
+                "deleteSourceParts": False,
+                "parts": [{"index": 1, "fileId": f"p_{i}_1", "fileName": "part001.mkv", "size": 200}],
+            })
+            for i in range(3)
+        ]
+        await asyncio.gather(*(mgr._tasks[j.job_id] for j in jobs))
+        return jobs
+
+    done_jobs = asyncio.run(run_pipeline())
+    assert all(j.status == "completed" for j in done_jobs)
+    assert max_dl >= 2, "Downloads across files must run in parallel"
+    assert max_ff == 1, "FFmpeg merge MUST process strictly 1 file at a time per server"
+    assert max_up >= 2, "Uploads must run in parallel while subsequent files finish FFmpeg"
+    assert len(queued_labels) >= 1, "Queued files waiting for the single FFmpeg slot must emit clear queue status"
+
+
+
+
