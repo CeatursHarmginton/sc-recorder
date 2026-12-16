@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
+import mmap
 import os
 import re
 import shutil
 import struct
 import subprocess
+import sys
+import tempfile
 import threading
 import time
 from dataclasses import asdict, dataclass, field
@@ -89,6 +93,7 @@ class Mp4SanityReport:
     first_inversion: tuple[float, float] | None = None
     sample_pts: list[float] = field(default_factory=list)
     repaired_ctts: bool = False
+    repaired_header: bool = False
     elapsed_ms: float = 0.0
     error: str = ""
 
@@ -1072,11 +1077,48 @@ def select_representative_main_spec(
     return rep_idx, specs[rep_idx]
 
 
-def _probe_mid_decoded_frame_resolution(file_path: Path, duration: float) -> tuple[int, int]:
-    """Decode 1 frame near the middle of `file_path` to detect an in-band intro spliced into a single file."""
+def _probe_start_decoded_frame_resolution(file_path: Path) -> tuple[int, int]:
+    """Decode the very first video frame at t=0 to detect an in-band leading intro even when stream header differs."""
     if not shutil.which("ffprobe") or not file_path.is_file():
         return 0, 0
-    mid = max(0.0, duration * 0.5) if duration > 1.5 else 0.0
+    try:
+        res = subprocess.run(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-read_intervals",
+                "0%+#4",
+                "-show_entries",
+                "frame=width,height",
+                "-of",
+                "json",
+                str(file_path),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=10,
+        )
+        if res.returncode != 0:
+            return 0, 0
+        for fr in (json.loads(res.stdout or "{}")).get("frames") or []:
+            fw = int(fr.get("width") or 0)
+            fh = int(fr.get("height") or 0)
+            if fw > 0 and fh > 0:
+                return fw, fh
+        return 0, 0
+    except Exception:
+        return 0, 0
+
+
+def _probe_mid_decoded_frame_resolution(file_path: Path, duration: float) -> tuple[int, int]:
+    """Decode 1 frame ~65% into `file_path` (well past any leading intro even on short clips) to detect an in-band intro."""
+    if not shutil.which("ffprobe") or not file_path.is_file():
+        return 0, 0
+    mid = max(0.0, duration * 0.65) if duration > 1.5 else 0.0
     try:
         res = subprocess.run(
             [
@@ -1176,6 +1218,7 @@ def trim_part_from_idr_lossless(
     scratch_dir: Path,
     *,
     tag: str = "trim_idr",
+    expected_size: tuple[int, int] | None = None,
 ) -> Path:
     """
     Layer 2: Losslessly cut a container from `start_pts` (first main-stream IDR keyframe),
@@ -1183,41 +1226,56 @@ def trim_part_from_idr_lossless(
     """
     scratch_dir.mkdir(parents=True, exist_ok=True)
     ext = src_path.suffix if src_path.suffix.lower() in {".ts", ".mkv", ".mp4", ".m4s"} else ".mkv"
-    # When trimming an in-band resolution switch out of an MKV/MP4 whose track header held 640x480 extradata,
-    # remuxing via MPEG-TS or fresh MKV refreshes stream SPS/PPS header from the new IDR keyframe!
-    # Wait: for H.264 in MKV/MP4 with old 640x480 avcC header, `-c copy` directly to .mkv/.mp4 can copy the old avcC
-    # UNLESS remuxed through .ts (which carries in-band SPS/PPS + exact PES PTS/DTS!)!
-    # Let's double check: MPEG-TS preserves exact 90kHz PES PTS AND DTS (NOT raw .h264!), AND drops the stale 640x480 avcC!
-    use_ts_refresh = ext.lower() in {".mkv", ".mp4", ".m4s"} and tag == "strip_inband_intro"
-    out_ext = ".ts" if use_ts_refresh else ext
+    # IMPORTANT: When stripping an in-band intro out of an MP4/MKV whose `avcC` header held 640x480 SPS/PPS,
+    # NEVER pass `-bsf:v h264_mp4toannexb` (which would inject the stale 640x480 avcC SPS/PPS into output packets!).
+    # Instead, cut directly to `.mp4` (`-c copy`) so in-band 1080p SPS/PPS NALs in `mdat` remain untouched,
+    # then patch `tkhd` / `avc1` / `avcC` in `moov` directly from the first IDR sample's in-band SPS/PPS!
+    is_inband_strip = tag == "strip_inband_intro" and ext.lower() in {".mkv", ".mp4", ".m4s"}
+    out_ext = ".mp4" if is_inband_strip else ext
     out_path = scratch_dir / f"{tag}_{src_path.stem}{out_ext}"
 
-    cut_ts = max(0.0, float(start_pts) - 0.002)
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-loglevel",
-        "error",
-        "-ss",
-        f"{cut_ts:.6f}",
-        "-i",
-        str(src_path),
-        "-map",
-        "0:v:0",
-        "-map",
-        "0:a:0?",
-        "-c",
-        "copy",
-        *(["-bsf:v", "h264_mp4toannexb"] if use_ts_refresh else []),
-        "-avoid_negative_ts",
-        "make_zero",
-        str(out_path),
-    ]
-    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60)
-    if res.returncode != 0 or not out_path.is_file() or out_path.stat().st_size == 0:
-        out_path.unlink(missing_ok=True)
-        return src_path
-    return out_path
+    # Add +1ms past the target IDR keyframe PTS so FFmpeg's backward keyframe index seek (`<= cut_ts`)
+    # lands directly ON `start_pts` instead of rounding backward to the preceding 640x480 intro keyframe!
+    candidate_offsets = [0.001, 0.075] if expected_size else [0.001]
+    for off_sec in candidate_offsets:
+        cut_ts = max(0.0, float(start_pts) + off_sec)
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-loglevel",
+            "error",
+            "-ss",
+            f"{cut_ts:.6f}",
+            "-i",
+            str(src_path),
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a:0?",
+            "-c",
+            "copy",
+            "-avoid_negative_ts",
+            "make_zero",
+            *(["-movflags", "+faststart"] if out_ext.lower() == ".mp4" else []),
+            str(out_path),
+        ]
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=120)
+        if res.returncode != 0 or not out_path.is_file() or out_path.stat().st_size == 0:
+            out_path.unlink(missing_ok=True)
+            continue
+
+        if out_ext.lower() == ".mp4":
+            patch_mp4_video_header_from_inband_sps(out_path)
+
+        if expected_size and expected_size[0] > 0 and expected_size[1] > 0:
+            sw, sh = _probe_start_decoded_frame_resolution(out_path)
+            if sw > 0 and sh > 0 and (sw != expected_size[0] or sh != expected_size[1]):
+                out_path.unlink(missing_ok=True)
+                continue
+        return out_path
+
+    out_path.unlink(missing_ok=True)
+    return src_path
 
 
 @dataclass
@@ -1333,7 +1391,7 @@ def filter_intro_and_align_parts(
                         paths.pop(0)
                         specs.pop(0)
 
-    # Step 4: Surgical In-Band Intro Check on paths[0] (when intro was muxed directly onto the front of Part 1)
+    # Step 4: Surgical In-Band Intro Check on paths[0] (when intro was muxed directly onto the front of Part 1 or into a legacy broken MP4)
     trimmed_inband = False
     if paths and shutil.which("ffmpeg") and shutil.which("ffprobe"):
         p0, s0 = paths[0], specs[0]
@@ -1343,11 +1401,17 @@ def filter_intro_and_align_parts(
         if len(paths) > 1:
             _, main_s = select_representative_main_spec(specs, intro_window_sec=intro_scan_window_seconds)
             mw, mh = int(main_s.get("width") or 0), int(main_s.get("height") or 0)
-            if w0 > 0 and mw > 0 and (w0 != mw or h0 != mh):
+            start_w, start_h = _probe_start_decoded_frame_resolution(p0) if (w0 == mw and h0 == mh and dur0 > 0.8) else (w0, h0)
+            eff_w0 = start_w or w0
+            eff_h0 = start_h or h0
+            if eff_w0 > 0 and mw > 0 and (eff_w0 != mw or eff_h0 != mh):
                 target_w, target_h = mw, mh
-        elif dur0 > 3.0 and w0 > 0 and h0 > 0:
+        elif dur0 > 0.8:
             mid_w, mid_h = _probe_mid_decoded_frame_resolution(p0, dur0)
-            if mid_w > 0 and mid_h > 0 and (mid_w != w0 or mid_h != h0):
+            start_w, start_h = _probe_start_decoded_frame_resolution(p0)
+            eff_w0 = start_w or w0
+            eff_h0 = start_h or h0
+            if mid_w > 0 and mid_h > 0 and eff_w0 > 0 and eff_h0 > 0 and (mid_w != eff_w0 or mid_h != eff_h0):
                 target_w, target_h = mid_w, mid_h
 
         if target_w > 0 and target_h > 0:
@@ -1357,8 +1421,14 @@ def filter_intro_and_align_parts(
                 target_h,
                 max_scan_seconds=max(intro_scan_window_seconds + 10.0, min(dur0, 45.0)),
             )
-            if idr_ts is not None and idr_ts > 0.05:
-                trimmed_p0 = trim_part_from_idr_lossless(p0, idr_ts, scratch_dir, tag="strip_inband_intro")
+            if idr_ts is not None and idr_ts > 0.01:
+                trimmed_p0 = trim_part_from_idr_lossless(
+                    p0,
+                    idr_ts,
+                    scratch_dir,
+                    tag="strip_inband_intro",
+                    expected_size=(target_w, target_h),
+                )
                 if trimmed_p0 != p0:
                     new_s0 = probe_detailed_stream_spec(trimmed_p0)
                     if new_s0.get("valid"):
@@ -1429,12 +1499,14 @@ def verify_mp4_sanity(
     mp4_path: Path,
     *,
     sample_frames: int = 30,
+    check_start_frames: bool = False,
 ) -> Mp4SanityReport:
     """
     Layer 3: Fast (< 0.5s) post-merge verification on output .mp4:
-      1. Container stream header `width x height` matches decoded mid-stream frame `width x height`.
-      2. ~30 consecutive decoded frames in the middle of the video have strictly increasing
-         presentation timestamps (`pts[i] > pts[i - 1]`), catching broken B-pyramid `ctts` tables.
+      1. Container stream header (`ffprobe` + raw ISO BMFF `tkhd`, `avc1`, `avcC` boxes)
+         `width x height` matches decoded mid-stream frame `width x height` (and start frame when `check_start_frames=True`).
+      2. ~30 consecutive decoded frames in the middle of the video (plus start frames when `check_start_frames=True`)
+         have strictly increasing presentation timestamps (`pts[i] > pts[i - 1]`), catching broken B-pyramid `ctts` tables.
     """
     t0 = time.monotonic()
     if not mp4_path.is_file() or mp4_path.stat().st_size <= 0:
@@ -1477,11 +1549,12 @@ def verify_mp4_sanity(
         hdr_h = int(v_streams[0].get("height") or 0)
         dur = float((hdr_json.get("format") or {}).get("duration") or 0.0)
 
-        # Seek near middle of video; for short clips (< 2.5s), start at 0 so we decode at least ~30 frames
-        mid_start = max(0.0, dur * 0.5 - 0.5) if dur >= 2.5 else 0.0
+        # Seek ~65% into video (well past any leading intro bumper even on short 5s-35s clips);
+        # for very short clips (< 2.5s), start at 0 so we decode at least ~30 frames.
+        mid_start = max(0.0, dur * 0.65 - 0.15) if dur >= 2.5 else 0.0
         pkt_window = max(sample_frames + 8, 36)
 
-        def _read_frames_at(start_sec: float) -> list[dict[str, Any]]:
+        def _read_frames_at(start_sec: float, limit_pkts: int = pkt_window) -> list[dict[str, Any]]:
             f_res = subprocess.run(
                 [
                     "ffprobe",
@@ -1490,7 +1563,7 @@ def verify_mp4_sanity(
                     "-select_streams",
                     "v:0",
                     "-read_intervals",
-                    f"{start_sec:.2f}%+#{pkt_window}",
+                    f"{start_sec:.2f}%+#{limit_pkts}",
                     "-show_entries",
                     "frame=pts_time,width,height",
                     "-of",
@@ -1526,56 +1599,128 @@ def verify_mp4_sanity(
                 except (TypeError, ValueError):
                     pass
 
+        # Also inspect raw ISO BMFF `tkhd`, `avc1`, and `avcC` dimensions on `.mp4` files:
+        # FFmpeg `-c copy` can leave stale 640x480 `tkhd`/`avc1`/`avcC` boxes in `moov` even when `ffprobe`
+        # decodes 1920x1080 in-band SPS from `mdat`!
+        eff_hdr_w, eff_hdr_h = hdr_w, hdr_h
+        box_mismatch_detail = ""
+        if mp4_path.suffix.lower() in {".mp4", ".m4v", ".mov"} and frame_w > 0 and frame_h > 0:
+            box_dims = read_mp4_box_video_dimensions(mp4_path)
+            for box_key, (bw, bh) in (
+                ("tkhd", (box_dims.get("tkhd_width", 0), box_dims.get("tkhd_height", 0))),
+                ("avc1", (box_dims.get("avc1_width", 0), box_dims.get("avc1_height", 0))),
+                ("avcC", (box_dims.get("avcc_width", 0), box_dims.get("avcc_height", 0))),
+            ):
+                if bw > 0 and bh > 0 and (bw != frame_w or bh != frame_h):
+                    eff_hdr_w, eff_hdr_h = bw, bh
+                    box_mismatch_detail = f"{box_key}={bw}x{bh}"
+                    break
+
+        start_pts_list: list[float] = []
+        start_w, start_h = 0, 0
+        if check_start_frames and mid_start > 0.0:
+            s_frames = _read_frames_at(0.0, limit_pkts=min(pkt_window, 28))[: min(sample_frames, 24)]
+            for fr in s_frames:
+                if start_w == 0 or start_h == 0:
+                    fw = int(fr.get("width") or 0)
+                    fh = int(fr.get("height") or 0)
+                    if fw > 0 and fh > 0:
+                        start_w, start_h = fw, fh
+                if fr.get("pts_time") is not None:
+                    try:
+                        start_pts_list.append(float(fr["pts_time"]))
+                    except (TypeError, ValueError):
+                        pass
+
         elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
 
-        if hdr_w > 0 and hdr_h > 0 and frame_w > 0 and frame_h > 0 and (hdr_w != frame_w or hdr_h != frame_h):
+        if check_start_frames and start_w > 0 and start_h > 0 and frame_w > 0 and frame_h > 0 and (
+            start_w != frame_w or start_h != frame_h
+        ):
             return Mp4SanityReport(
                 ok=False,
-                header_width=hdr_w,
-                header_height=hdr_h,
+                header_width=start_w,
+                header_height=start_h,
                 frame_width=frame_w,
                 frame_height=frame_h,
                 checked_frames=len(pts_list),
                 sample_pts=[round(x, 6) for x in pts_list[:12]],
                 elapsed_ms=elapsed_ms,
-                error=f"Sai MP4 Header resolution: header={hdr_w}x{hdr_h} != decoded mid-frame={frame_w}x{frame_h}",
+                error=f"Phát hiện Intro khác độ phân giải ở đầu video: start={start_w}x{start_h} != main={frame_w}x{frame_h}",
             )
 
-        inversions = 0
-        first_inv: tuple[float, float] | None = None
-        for i in range(1, len(pts_list)):
-            if pts_list[i] <= pts_list[i - 1] + 1e-7:
-                inversions += 1
-                if first_inv is None:
-                    first_inv = (round(pts_list[i - 1], 6), round(pts_list[i], 6))
-
-        if inversions > 0:
+        if (
+            eff_hdr_w > 0
+            and eff_hdr_h > 0
+            and frame_w > 0
+            and frame_h > 0
+            and (eff_hdr_w != frame_w or eff_hdr_h != frame_h)
+        ):
+            detail_lbl = box_mismatch_detail or f"header={eff_hdr_w}x{eff_hdr_h}"
             return Mp4SanityReport(
                 ok=False,
-                header_width=hdr_w,
-                header_height=hdr_h,
+                header_width=eff_hdr_w,
+                header_height=eff_hdr_h,
                 frame_width=frame_w,
                 frame_height=frame_h,
                 checked_frames=len(pts_list),
-                pts_inversions=inversions,
-                first_inversion=first_inv,
+                sample_pts=[round(x, 6) for x in pts_list[:12]],
+                elapsed_ms=elapsed_ms,
+                error=f"Sai MP4 Header resolution: {detail_lbl} != decoded mid-frame={frame_w}x{frame_h}",
+            )
+
+        inversions = 0
+        collapsed_bursts = 0
+        first_inv: tuple[float, float] | None = None
+        first_burst: tuple[float, float] | None = None
+        for seq in ([start_pts_list, pts_list] if start_pts_list else [pts_list]):
+            steps = [seq[i] - seq[i - 1] for i in range(1, len(seq)) if seq[i] > seq[i - 1]]
+            avg_step = (sum(steps) / len(steps)) if len(steps) >= 6 else 0.0
+            for i in range(1, len(seq)):
+                diff = seq[i] - seq[i - 1]
+                if diff <= 1e-7:
+                    inversions += 1
+                    if first_inv is None:
+                        first_inv = (round(seq[i - 1], 6), round(seq[i], 6))
+                elif avg_step >= 0.008 and diff < avg_step * 0.12:
+                    collapsed_bursts += 1
+                    if first_burst is None:
+                        first_burst = (round(seq[i - 1], 6), round(seq[i], 6))
+
+        if inversions > 0 or collapsed_bursts >= 2:
+            total_bad = inversions if inversions > 0 else collapsed_bursts
+            bad_pair = first_inv or first_burst
+            return Mp4SanityReport(
+                ok=False,
+                header_width=eff_hdr_w,
+                header_height=eff_hdr_h,
+                frame_width=frame_w,
+                frame_height=frame_h,
+                checked_frames=len(pts_list) + len(start_pts_list),
+                pts_inversions=total_bad,
+                first_inversion=bad_pair,
                 sample_pts=[round(x, 6) for x in pts_list[:15]],
                 elapsed_ms=elapsed_ms,
                 error=(
                     f"Hỏng bảng ctts/PTS B-frame: phát hiện {inversions}/{max(1, len(pts_list) - 1)} bước PTS lùi/trùng "
                     f"(đầu tiên: {first_inv[0]}s -> {first_inv[1]}s)"
-                    if first_inv
-                    else "Hỏng bảng ctts/PTS B-frame"
+                    if inversions > 0 and first_inv
+                    else (
+                        f"Hỏng bảng stts/ctts B-frame (+igndts burst): {collapsed_bursts} frame bị dồn sát <12% chu kỳ khung "
+                        f"(đầu tiên: {bad_pair[0]}s -> {bad_pair[1]}s)"
+                        if bad_pair
+                        else "Hỏng bảng ctts/PTS B-frame"
+                    )
                 ),
             )
 
         return Mp4SanityReport(
             ok=True,
-            header_width=hdr_w,
-            header_height=hdr_h,
+            header_width=eff_hdr_w,
+            header_height=eff_hdr_h,
             frame_width=frame_w,
             frame_height=frame_h,
-            checked_frames=len(pts_list),
+            checked_frames=len(pts_list) + len(start_pts_list),
             pts_inversions=0,
             sample_pts=[round(x, 6) for x in pts_list[:12]],
             elapsed_ms=elapsed_ms,
@@ -1649,25 +1794,28 @@ def _skip_scaling_list(br: _BitReader, size: int) -> None:
         last_scale = next_scale if next_scale != 0 else last_scale
 
 
-def parse_h264_sps_poc_params(sps_nal: bytes) -> dict[str, Any] | None:
-    """Parse H.264 SPS NAL unit up to pic_order_cnt_type and frame_mbs_only_flag."""
+def parse_h264_sps_full_info(sps_nal: bytes) -> dict[str, Any] | None:
+    """Parse H.264 SPS NAL unit (profile, level, chroma, POC parameters, and exact cropped pixel width/height)."""
     if not sps_nal or (sps_nal[0] & 0x1F) != 7 or len(sps_nal) < 4:
         return None
     try:
         rbsp = _unescape_rbsp(sps_nal[1:])
         br = _BitReader(rbsp)
         profile_idc = br.read_bits(8)
-        br.read_bits(8)  # constraint flags + reserved
-        br.read_bits(8)  # level_idc
+        compat_flags = br.read_bits(8)  # constraint flags + reserved
+        level_idc = br.read_bits(8)
         br.read_ue()  # seq_parameter_set_id
 
+        chroma_format_idc = 1
         separate_colour_plane_flag = 0
+        bit_depth_luma_minus8 = 0
+        bit_depth_chroma_minus8 = 0
         if profile_idc in {100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135}:
             chroma_format_idc = br.read_ue()
             if chroma_format_idc == 3:
                 separate_colour_plane_flag = br.read_bit()
-            br.read_ue()  # bit_depth_luma_minus8
-            br.read_ue()  # bit_depth_chroma_minus8
+            bit_depth_luma_minus8 = br.read_ue()
+            bit_depth_chroma_minus8 = br.read_ue()
             br.read_bit()  # qpprime_y_zero_transform_bypass_flag
             seq_scaling_matrix_present_flag = br.read_bit()
             if seq_scaling_matrix_present_flag:
@@ -1678,23 +1826,80 @@ def parse_h264_sps_poc_params(sps_nal: bytes) -> dict[str, Any] | None:
 
         log2_max_frame_num = br.read_ue() + 4
         poc_type = br.read_ue()
-        if poc_type != 0:
-            return None
-        log2_max_poc_lsb = br.read_ue() + 4
+        log2_max_poc_lsb = 0
+        if poc_type == 0:
+            log2_max_poc_lsb = br.read_ue() + 4
+        elif poc_type == 1:
+            br.read_bit()  # delta_pic_order_always_zero_flag
+            br.read_se()  # offset_for_non_ref_pic
+            br.read_se()  # offset_for_top_to_bottom_field
+            num_ref_in_cycle = br.read_ue()
+            for _ in range(num_ref_in_cycle):
+                br.read_se()
+
         br.read_ue()  # max_num_ref_frames
         br.read_bit()  # gaps_in_frame_num_value_allowed_flag
-        br.read_ue()  # pic_width_in_mbs_minus1
-        br.read_ue()  # pic_height_in_map_units_minus1
+        pic_width_in_mbs_minus1 = br.read_ue()
+        pic_height_in_map_units_minus1 = br.read_ue()
         frame_mbs_only_flag = br.read_bit()
+        if not frame_mbs_only_flag:
+            br.read_bit()  # mb_adaptive_frame_field_flag
+        br.read_bit()  # direct_8x8_inference_flag
+        frame_cropping_flag = br.read_bit()
+        crop_left = crop_right = crop_top = crop_bottom = 0
+        if frame_cropping_flag:
+            crop_left = br.read_ue()
+            crop_right = br.read_ue()
+            crop_top = br.read_ue()
+            crop_bottom = br.read_ue()
+
+        chroma_array_type = 0 if separate_colour_plane_flag else chroma_format_idc
+        if chroma_array_type == 0:
+            crop_unit_x = 1
+            crop_unit_y = 2 - frame_mbs_only_flag
+        else:
+            sub_width_c = 2 if chroma_format_idc in (1, 2) else 1
+            sub_height_c = 2 if chroma_format_idc == 1 else 1
+            crop_unit_x = sub_width_c
+            crop_unit_y = sub_height_c * (2 - frame_mbs_only_flag)
+
+        width = (pic_width_in_mbs_minus1 + 1) * 16 - crop_unit_x * (crop_left + crop_right)
+        height = (2 - frame_mbs_only_flag) * (pic_height_in_map_units_minus1 + 1) * 16 - crop_unit_y * (
+            crop_top + crop_bottom
+        )
         return {
+            "profile_idc": profile_idc,
+            "compat_flags": compat_flags,
+            "level_idc": level_idc,
+            "chroma_format_idc": chroma_format_idc,
+            "bit_depth_luma_minus8": bit_depth_luma_minus8,
+            "bit_depth_chroma_minus8": bit_depth_chroma_minus8,
             "log2_max_frame_num": log2_max_frame_num,
             "poc_type": poc_type,
             "log2_max_poc_lsb": log2_max_poc_lsb,
             "frame_mbs_only_flag": frame_mbs_only_flag,
             "separate_colour_plane_flag": separate_colour_plane_flag,
+            "width": max(0, int(width)),
+            "height": max(0, int(height)),
         }
     except Exception:
         return None
+
+
+def parse_h264_sps_dimensions(sps_nal: bytes) -> tuple[int, int] | None:
+    """Return exact cropped `(width, height)` decoded from an H.264 SPS NAL unit."""
+    info = parse_h264_sps_full_info(sps_nal)
+    if not info or info["width"] <= 0 or info["height"] <= 0:
+        return None
+    return int(info["width"]), int(info["height"])
+
+
+def parse_h264_sps_poc_params(sps_nal: bytes) -> dict[str, Any] | None:
+    """Parse H.264 SPS NAL unit up to pic_order_cnt_type == 0 and frame_mbs_only_flag."""
+    info = parse_h264_sps_full_info(sps_nal)
+    if not info or info.get("poc_type") != 0:
+        return None
+    return info
 
 
 def parse_h264_slice_poc_lsb(slice_nal: bytes, sps_info: dict[str, Any]) -> tuple[bool, int, int] | None:
@@ -1754,6 +1959,69 @@ def _iter_mp4_boxes(buf: bytes | memoryview, start: int = 0, end: int | None = N
     return out
 
 
+def _scan_file_top_boxes(f: Any) -> list[tuple[bytes, int, int, int]]:
+    """Scan top-level ISO BMFF boxes via seek without loading multi-GB `mdat` into RAM."""
+    f.seek(0, os.SEEK_END)
+    file_size = f.tell()
+    out: list[tuple[bytes, int, int, int]] = []
+    pos = 0
+    while pos + 8 <= file_size:
+        f.seek(pos)
+        hdr = f.read(16)
+        if len(hdr) < 8:
+            break
+        sz = struct.unpack(">I", hdr[:4])[0]
+        btype = hdr[4:8]
+        hdr_len = 8
+        if sz == 1:
+            if len(hdr) < 16:
+                break
+            sz = struct.unpack(">Q", hdr[8:16])[0]
+            hdr_len = 16
+        elif sz == 0:
+            sz = file_size - pos
+        if sz < hdr_len or pos + sz > file_size:
+            break
+        out.append((btype, pos, pos + hdr_len, pos + sz))
+        pos += sz
+    return out
+
+
+def _write_replaced_moov_streaming(
+    src_path: Path,
+    dest_path: Path,
+    moov_start: int,
+    moov_end: int,
+    new_moov: bytes,
+) -> None:
+    """Atomically rewrite `dest_path` replacing `src_path[moov_start:moov_end]` with `new_moov` using 8 MB streaming chunks."""
+    chunk_sz = 8 * 1024 * 1024
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dest = dest_path.with_suffix(f".moov_fix_{os.getpid()}_{threading.get_ident()}.tmp")
+    try:
+        with open(src_path, "rb") as fin, open(tmp_dest, "wb") as fout:
+            rem = moov_start
+            while rem > 0:
+                buf = fin.read(min(chunk_sz, rem))
+                if not buf:
+                    break
+                fout.write(buf)
+                rem -= len(buf)
+
+            fout.write(new_moov)
+
+            fin.seek(moov_end)
+            while True:
+                buf = fin.read(chunk_sz)
+                if not buf:
+                    break
+                fout.write(buf)
+        tmp_dest.replace(dest_path)
+    except Exception:
+        tmp_dest.unlink(missing_ok=True)
+        raise
+
+
 def _shift_chunk_offsets_in_moov(moov_bytes: bytes, delta: int) -> bytes:
     """Adjust all stco (32-bit) and co64 (64-bit) chunk offsets in a `moov` box by `delta` bytes."""
     if delta == 0:
@@ -1787,264 +2055,655 @@ def _shift_chunk_offsets_in_moov(moov_bytes: bytes, delta: int) -> bytes:
     return bytes(ba)
 
 
+def read_mp4_box_video_dimensions(mp4_path: Path) -> dict[str, int]:
+    """
+    Read raw ISO BMFF `tkhd`, `avc1`/`avc3`, and `avcC` (SPS) dimensions directly from `moov`
+    in < 1ms without reading `mdat` into memory.
+    """
+    res = {
+        "tkhd_width": 0,
+        "tkhd_height": 0,
+        "avc1_width": 0,
+        "avc1_height": 0,
+        "avcc_width": 0,
+        "avcc_height": 0,
+    }
+    if not mp4_path.is_file() or mp4_path.stat().st_size < 16:
+        return res
+    try:
+        with open(mp4_path, "rb") as f:
+            top_boxes = _scan_file_top_boxes(f)
+            moov_box = next((b for b in top_boxes if b[0] == b"moov"), None)
+            if moov_box is None:
+                return res
+            _, moov_start, moov_ps, moov_end = moov_box
+            f.seek(moov_start)
+            moov = f.read(moov_end - moov_start)
+
+        hdr_off = moov_ps - moov_start
+        for btype, _bs, ps, be in _iter_mp4_boxes(moov, hdr_off, len(moov)):
+            if btype != b"trak":
+                continue
+            trak_children = _iter_mp4_boxes(moov, ps, be)
+            mdia = next((b for b in trak_children if b[0] == b"mdia"), None)
+            if mdia is None:
+                continue
+            hdlr = next((b for b in _iter_mp4_boxes(moov, mdia[2], mdia[3]) if b[0] == b"hdlr"), None)
+            if hdlr is None or hdlr[2] + 12 > hdlr[3] or moov[hdlr[2] + 8 : hdlr[2] + 12] != b"vide":
+                continue
+
+            tkhd = next((b for b in trak_children if b[0] == b"tkhd"), None)
+            if tkhd is not None and tkhd[2] + 84 <= tkhd[3]:
+                ver = moov[tkhd[2]]
+                w_off = tkhd[2] + (88 if ver == 1 else 76)
+                if w_off + 8 <= tkhd[3]:
+                    tw, th = struct.unpack(">II", moov[w_off : w_off + 8])
+                    res["tkhd_width"] = tw >> 16
+                    res["tkhd_height"] = th >> 16
+
+            minf = next((b for b in _iter_mp4_boxes(moov, mdia[2], mdia[3]) if b[0] == b"minf"), None)
+            stbl = next((b for b in _iter_mp4_boxes(moov, minf[2], minf[3]) if b[0] == b"stbl"), None) if minf else None
+            stsd = next((b for b in _iter_mp4_boxes(moov, stbl[2], stbl[3]) if b[0] == b"stsd"), None) if stbl else None
+            if stsd and stsd[2] + 8 < stsd[3]:
+                avc_entry = next(
+                    (b for b in _iter_mp4_boxes(moov, stsd[2] + 8, stsd[3]) if b[0] in {b"avc1", b"avc3"}),
+                    None,
+                )
+                if avc_entry and avc_entry[2] + 78 <= avc_entry[3]:
+                    aw, ah = struct.unpack(">HH", moov[avc_entry[2] + 24 : avc_entry[2] + 28])
+                    res["avc1_width"] = int(aw)
+                    res["avc1_height"] = int(ah)
+                    avcc_box = next(
+                        (b for b in _iter_mp4_boxes(moov, avc_entry[2] + 78, avc_entry[3]) if b[0] == b"avcC"),
+                        None,
+                    )
+                    if avcc_box:
+                        sps_bytes, _ = extract_h264_sps_pps(moov[avcc_box[2] : avcc_box[3]])
+                        first_sps = sps_bytes.split(b"|")[0] if sps_bytes else b""
+                        dims = parse_h264_sps_dimensions(first_sps)
+                        if dims:
+                            res["avcc_width"], res["avcc_height"] = dims
+            break
+    except Exception:
+        pass
+    return res
+
+
+def _build_avcc_record(sps_nal: bytes, pps_nal: bytes, nal_len_size: int = 4) -> bytes:
+    """Build an ISO/IEC 14496-15 AVCDecoderConfigurationRecord payload from clean SPS and PPS NAL units."""
+    profile_idc = sps_nal[1]
+    compat = sps_nal[2]
+    level_idc = sps_nal[3]
+    out = bytearray([
+        0x01,
+        profile_idc,
+        compat,
+        level_idc,
+        0xFC | ((max(1, min(4, nal_len_size)) - 1) & 0x03),
+        0xE0 | 0x01,
+    ])
+    out.extend(struct.pack(">H", len(sps_nal)))
+    out.extend(sps_nal)
+    out.append(0x01)
+    out.extend(struct.pack(">H", len(pps_nal)))
+    out.extend(pps_nal)
+    if profile_idc in {100, 110, 122, 144}:
+        info = parse_h264_sps_full_info(sps_nal)
+        if info:
+            out.extend([
+                0xFC | (int(info.get("chroma_format_idc", 1)) & 0x03),
+                0xF8 | (int(info.get("bit_depth_luma_minus8", 0)) & 0x07),
+                0xF8 | (int(info.get("bit_depth_chroma_minus8", 0)) & 0x07),
+                0x00,
+            ])
+    return bytes(out)
+
+
+def _compute_mp4_sample_layout(
+    moov: bytes,
+    stsz: tuple[bytes, int, int, int],
+    stco: tuple[bytes, int, int, int],
+    stsc: tuple[bytes, int, int, int],
+    *,
+    max_samples: int | None = None,
+) -> tuple[int, list[int], list[int]]:
+    """Compute `(total_sample_count, sample_offsets, sample_sizes)` from `stsz`, `stco`/`co64`, and `stsc`."""
+    def_sz, sample_count = struct.unpack(">II", moov[stsz[2] + 4 : stsz[2] + 12])
+    if sample_count <= 0:
+        return 0, [], []
+    limit_n = min(sample_count, max_samples) if max_samples is not None else sample_count
+    if def_sz > 0:
+        sample_sizes = [def_sz] * limit_n
+    else:
+        sample_sizes = list(struct.unpack(f">{limit_n}I", moov[stsz[2] + 12 : stsz[2] + 12 + 4 * limit_n]))
+
+    chunk_cnt = struct.unpack(">I", moov[stco[2] + 4 : stco[2] + 8])[0]
+    if stco[0] == b"stco":
+        chunk_offsets = list(struct.unpack(f">{chunk_cnt}I", moov[stco[2] + 8 : stco[2] + 8 + 4 * chunk_cnt]))
+    else:
+        chunk_offsets = list(struct.unpack(f">{chunk_cnt}Q", moov[stco[2] + 8 : stco[2] + 8 + 8 * chunk_cnt]))
+
+    stsc_cnt = struct.unpack(">I", moov[stsc[2] + 4 : stsc[2] + 8])[0]
+    stsc_entries: list[tuple[int, int]] = []
+    for idx_e in range(stsc_cnt):
+        e_off = stsc[2] + 8 + idx_e * 12
+        first_chunk, spc, _sdi = struct.unpack(">III", moov[e_off : e_off + 12])
+        stsc_entries.append((first_chunk, spc))
+
+    if not stsc_entries or not chunk_offsets:
+        return sample_count, [], []
+
+    sample_offsets: list[int] = []
+    s_cursor = 0
+    for c_idx in range(chunk_cnt):
+        c_num = c_idx + 1
+        spc = stsc_entries[0][1]
+        for fc, cand_spc in stsc_entries:
+            if fc <= c_num:
+                spc = cand_spc
+            else:
+                break
+        byte_cur = chunk_offsets[c_idx]
+        for _ in range(spc):
+            if s_cursor >= limit_n:
+                break
+            sample_offsets.append(byte_cur)
+            byte_cur += sample_sizes[s_cursor]
+            s_cursor += 1
+        if s_cursor >= limit_n:
+            break
+    return sample_count, sample_offsets, sample_sizes
+
+
+def patch_mp4_video_header_from_inband_sps(mp4_path: Path, output_path: Path | None = None) -> bool:
+    """
+    Losslessly synchronize an MP4's `tkhd` (track display size), `avc1` (VisualSampleEntry size & `pasp`),
+    and `avcC` (SPS/PPS decoder config) with the actual H.264 SPS/PPS NAL units inside `mdat`!
+
+    This solves the legacy broken-MP4 bug where stripping a leading 640x480 intro with `-c copy` left
+    stale 640x480 `tkhd`/`avc1`/`avcC` boxes in `moov`, breaking HTML5 `<video>` sizing and `ctts` POC parsing.
+    """
+    if not mp4_path.is_file() or mp4_path.stat().st_size < 32:
+        return False
+
+    with open(mp4_path, "rb") as f:
+        top_boxes = _scan_file_top_boxes(f)
+        moov_box = next((b for b in top_boxes if b[0] == b"moov"), None)
+        mdat_box = next((b for b in top_boxes if b[0] == b"mdat"), None)
+        if moov_box is None or mdat_box is None:
+            return False
+        _, moov_start, moov_ps, moov_end = moov_box
+        _, mdat_start, _, _ = mdat_box
+        f.seek(moov_start)
+        moov = f.read(moov_end - moov_start)
+
+        hdr_off = moov_ps - moov_start
+        new_moov_children: list[bytes] = []
+        patched_any = False
+
+        for btype, bs, ps, be in _iter_mp4_boxes(moov, hdr_off, len(moov)):
+            if btype != b"trak" or patched_any:
+                new_moov_children.append(moov[bs:be])
+                continue
+
+            trak_children = _iter_mp4_boxes(moov, ps, be)
+            mdia = next((b for b in trak_children if b[0] == b"mdia"), None)
+            if mdia is None:
+                new_moov_children.append(moov[bs:be])
+                continue
+            hdlr = next((b for b in _iter_mp4_boxes(moov, mdia[2], mdia[3]) if b[0] == b"hdlr"), None)
+            if hdlr is None or hdlr[2] + 12 > hdlr[3] or moov[hdlr[2] + 8 : hdlr[2] + 12] != b"vide":
+                new_moov_children.append(moov[bs:be])
+                continue
+
+            minf = next((b for b in _iter_mp4_boxes(moov, mdia[2], mdia[3]) if b[0] == b"minf"), None)
+            stbl = next((b for b in _iter_mp4_boxes(moov, minf[2], minf[3]) if b[0] == b"stbl"), None) if minf else None
+            if minf is None or stbl is None:
+                new_moov_children.append(moov[bs:be])
+                continue
+
+            stbl_children = _iter_mp4_boxes(moov, stbl[2], stbl[3])
+            stsd = next((b for b in stbl_children if b[0] == b"stsd"), None)
+            stsc = next((b for b in stbl_children if b[0] == b"stsc"), None)
+            stsz = next((b for b in stbl_children if b[0] == b"stsz"), None)
+            stco = next((b for b in stbl_children if b[0] in {b"stco", b"co64"}), None)
+            if not (stsd and stsc and stsz and stco) or stsd[2] + 8 >= stsd[3]:
+                new_moov_children.append(moov[bs:be])
+                continue
+
+            stsd_entries = _iter_mp4_boxes(moov, stsd[2] + 8, stsd[3])
+            avc_entry = next((b for b in stsd_entries if b[0] in {b"avc1", b"avc3"}), None)
+            if avc_entry is None or avc_entry[2] + 78 > avc_entry[3]:
+                new_moov_children.append(moov[bs:be])
+                continue
+            avcc_box = next(
+                (b for b in _iter_mp4_boxes(moov, avc_entry[2] + 78, avc_entry[3]) if b[0] == b"avcC"),
+                None,
+            )
+            if avcc_box is None:
+                new_moov_children.append(moov[bs:be])
+                continue
+            avcc_payload = moov[avcc_box[2] : avcc_box[3]]
+            if len(avcc_payload) < 7 or avcc_payload[0] != 1:
+                new_moov_children.append(moov[bs:be])
+                continue
+
+            nal_len_size = (avcc_payload[4] & 0x03) + 1
+            old_sps_joined, old_pps_joined = extract_h264_sps_pps(avcc_payload)
+            old_sps = old_sps_joined.split(b"|")[0] if old_sps_joined else b""
+            old_pps = old_pps_joined.split(b"|")[0] if old_pps_joined else b""
+
+            # Scan the first up-to-30 video samples in `mdat` for in-band SPS (type 7) & PPS (type 8)
+            _total_sc, sample_offsets, sample_sizes = _compute_mp4_sample_layout(
+                moov, stsz, stco, stsc, max_samples=30
+            )
+            inband_sps = b""
+            inband_pps = b""
+            for soff, ssz in zip(sample_offsets, sample_sizes):
+                if ssz <= nal_len_size:
+                    continue
+                f.seek(soff)
+                sbuf = f.read(min(ssz, 262144))
+                pos = 0
+                while pos + nal_len_size < len(sbuf):
+                    nlen = int.from_bytes(sbuf[pos : pos + nal_len_size], "big")
+                    pos += nal_len_size
+                    if nlen <= 0 or pos + nlen > len(sbuf):
+                        break
+                    ntype = sbuf[pos] & 0x1F
+                    if ntype == 7 and not inband_sps:
+                        inband_sps = sbuf[pos : pos + nlen]
+                    elif ntype == 8 and not inband_pps:
+                        inband_pps = sbuf[pos : pos + nlen]
+                    pos += nlen
+                if inband_sps and inband_pps:
+                    break
+
+            eff_sps = inband_sps or old_sps
+            eff_pps = inband_pps or old_pps
+            dims = parse_h264_sps_dimensions(eff_sps)
+            if not dims:
+                new_moov_children.append(moov[bs:be])
+                continue
+            true_w, true_h = dims
+
+            cur_avc_w, cur_avc_h = struct.unpack(">HH", moov[avc_entry[2] + 24 : avc_entry[2] + 28])
+            tkhd = next((b for b in trak_children if b[0] == b"tkhd"), None)
+            cur_tkhd_w, cur_tkhd_h = true_w, true_h
+            tkhd_w_off = -1
+            if tkhd is not None and tkhd[2] + 84 <= tkhd[3]:
+                ver = moov[tkhd[2]]
+                tkhd_w_off = tkhd[2] + (88 if ver == 1 else 76)
+                if tkhd_w_off + 8 <= tkhd[3]:
+                    tw_raw, th_raw = struct.unpack(">II", moov[tkhd_w_off : tkhd_w_off + 8])
+                    cur_tkhd_w, cur_tkhd_h = tw_raw >> 16, th_raw >> 16
+
+            need_avcc_update = bool(eff_sps and eff_pps and (eff_sps != old_sps or eff_pps != old_pps))
+            need_avc1_update = (cur_avc_w != true_w) or (cur_avc_h != true_h)
+            need_tkhd_update = (cur_tkhd_w != true_w) or (cur_tkhd_h != true_h)
+
+            if not (need_avcc_update or need_avc1_update or need_tkhd_update):
+                new_moov_children.append(moov[bs:be])
+                continue
+
+            # 1. Patch avc1/avc3 header + child boxes (`avcC`, plus `pasp` -> 1:1 when resolution changed)
+            avc_fixed_hdr = bytearray(moov[avc_entry[2] : avc_entry[2] + 78])
+            struct.pack_into(">HH", avc_fixed_hdr, 24, true_w, true_h)
+
+            new_avcc_payload = (
+                _build_avcc_record(eff_sps, eff_pps, nal_len_size=nal_len_size) if need_avcc_update else avcc_payload
+            )
+            new_avcc_box = struct.pack(">I4s", 8 + len(new_avcc_payload), b"avcC") + new_avcc_payload
+
+            avc_child_parts: list[bytes] = []
+            for cb_type, cb_bs, _cb_ps, cb_be in _iter_mp4_boxes(moov, avc_entry[2] + 78, avc_entry[3]):
+                if cb_type == b"avcC":
+                    avc_child_parts.append(new_avcc_box)
+                elif cb_type == b"pasp" and need_avc1_update:
+                    avc_child_parts.append(struct.pack(">I4sII", 16, b"pasp", 1, 1))
+                else:
+                    avc_child_parts.append(moov[cb_bs:cb_be])
+
+            new_avc_body = bytes(avc_fixed_hdr) + b"".join(avc_child_parts)
+            new_avc_entry = struct.pack(">I4s", 8 + len(new_avc_body), avc_entry[0]) + new_avc_body
+
+            new_stsd_body = moov[stsd[2] : stsd[2] + 8] + b"".join(
+                new_avc_entry if eb[1] == avc_entry[1] else moov[eb[1] : eb[3]] for eb in stsd_entries
+            )
+            new_stsd = struct.pack(">I4s", 8 + len(new_stsd_body), b"stsd") + new_stsd_body
+
+            new_stbl_body = b"".join(
+                new_stsd if sb[0] == b"stsd" else moov[sb[1] : sb[3]] for sb in stbl_children
+            )
+            new_stbl = struct.pack(">I4s", 8 + len(new_stbl_body), b"stbl") + new_stbl_body
+
+            new_minf_body = b"".join(
+                new_stbl if mb[0] == b"stbl" else moov[mb[1] : mb[3]]
+                for mb in _iter_mp4_boxes(moov, minf[2], minf[3])
+            )
+            new_minf = struct.pack(">I4s", 8 + len(new_minf_body), b"minf") + new_minf_body
+
+            new_mdia_body = b"".join(
+                new_minf if db[0] == b"minf" else moov[db[1] : db[3]]
+                for db in _iter_mp4_boxes(moov, mdia[2], mdia[3])
+            )
+            new_mdia = struct.pack(">I4s", 8 + len(new_mdia_body), b"mdia") + new_mdia_body
+
+            # 2. Patch `tkhd` 16.16 fixed-point width & height
+            trak_parts: list[bytes] = []
+            for tb_type, tb_bs, tb_ps, tb_be in trak_children:
+                if tb_type == b"mdia":
+                    trak_parts.append(new_mdia)
+                elif tb_type == b"tkhd" and tkhd_w_off >= tb_ps and tkhd_w_off + 8 <= tb_be:
+                    tkhd_ba = bytearray(moov[tb_bs:tb_be])
+                    rel_off = tkhd_w_off - tb_bs
+                    struct.pack_into(">II", tkhd_ba, rel_off, true_w << 16, true_h << 16)
+                    trak_parts.append(bytes(tkhd_ba))
+                else:
+                    trak_parts.append(moov[tb_bs:tb_be])
+
+            new_trak_body = b"".join(trak_parts)
+            new_trak = struct.pack(">I4s", 8 + len(new_trak_body), b"trak") + new_trak_body
+            new_moov_children.append(new_trak)
+            patched_any = True
+
+    if not patched_any:
+        return False
+
+    new_moov_body = b"".join(new_moov_children)
+    new_moov = struct.pack(">I4s", 8 + len(new_moov_body), b"moov") + new_moov_body
+    if moov_start < mdat_start:
+        size_delta = len(new_moov) - (moov_end - moov_start)
+        new_moov = _shift_chunk_offsets_in_moov(new_moov, size_delta)
+
+    dest = output_path or mp4_path
+    _write_replaced_moov_streaming(mp4_path, dest, moov_start, moov_end, new_moov)
+    return True
+
+
 def rebuild_mp4_ctts_from_h264_poc(mp4_path: Path, output_path: Path | None = None) -> bool:
     """
     Layer 3 Recovery: Losslessly rebuild a broken/missing MP4 `ctts` box directly from
     H.264 SPS + slice header `pic_order_cnt_lsb` (POC) without re-encoding video or audio!
+    Uses `mmap` + streamed 8 MB chunk output so even multi-GB 1080p MP4 files use < 25 MB RAM.
     """
-    if not mp4_path.is_file():
-        return False
-    raw = mp4_path.read_bytes()
-    top_boxes = _iter_mp4_boxes(raw)
-    moov_box = next((b for b in top_boxes if b[0] == b"moov"), None)
-    mdat_box = next((b for b in top_boxes if b[0] == b"mdat"), None)
-    if moov_box is None or mdat_box is None:
+    if not mp4_path.is_file() or mp4_path.stat().st_size < 32:
         return False
 
-    _, moov_start, moov_ps, moov_end = moov_box
-    _, mdat_start, _, _ = mdat_box
+    with open(mp4_path, "rb") as f:
+        top_boxes = _scan_file_top_boxes(f)
+        moov_box = next((b for b in top_boxes if b[0] == b"moov"), None)
+        mdat_box = next((b for b in top_boxes if b[0] == b"mdat"), None)
+        if moov_box is None or mdat_box is None:
+            return False
 
-    # Locate the video `trak` inside `moov`
-    new_traks: list[bytes] = []
-    rebuilt_any = False
+        _, moov_start, moov_ps, moov_end = moov_box
+        _, mdat_start, _, _ = mdat_box
+        f.seek(moov_start)
+        moov = f.read(moov_end - moov_start)
+        hdr_off = moov_ps - moov_start
 
-    for btype, bs, ps, be in _iter_mp4_boxes(raw, moov_ps, moov_end):
-        if btype != b"trak" or rebuilt_any:
-            new_traks.append(raw[bs:be])
-            continue
+        new_traks: list[bytes] = []
+        rebuilt_any = False
 
-        mdia = next((b for b in _iter_mp4_boxes(raw, ps, be) if b[0] == b"mdia"), None)
-        if mdia is None:
-            new_traks.append(raw[bs:be])
-            continue
-        hdlr = next((b for b in _iter_mp4_boxes(raw, mdia[2], mdia[3]) if b[0] == b"hdlr"), None)
-        if hdlr is None or hdlr[2] + 12 > hdlr[3] or raw[hdlr[2] + 8 : hdlr[2] + 12] != b"vide":
-            new_traks.append(raw[bs:be])
-            continue
+        with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+            file_len = len(mm)
+            for btype, bs, ps, be in _iter_mp4_boxes(moov, hdr_off, len(moov)):
+                if btype != b"trak" or rebuilt_any:
+                    new_traks.append(moov[bs:be])
+                    continue
 
-        minf = next((b for b in _iter_mp4_boxes(raw, mdia[2], mdia[3]) if b[0] == b"minf"), None)
-        if minf is None:
-            new_traks.append(raw[bs:be])
-            continue
-        stbl = next((b for b in _iter_mp4_boxes(raw, minf[2], minf[3]) if b[0] == b"stbl"), None)
-        if stbl is None:
-            new_traks.append(raw[bs:be])
-            continue
+                mdia = next((b for b in _iter_mp4_boxes(moov, ps, be) if b[0] == b"mdia"), None)
+                if mdia is None:
+                    new_traks.append(moov[bs:be])
+                    continue
+                hdlr = next((b for b in _iter_mp4_boxes(moov, mdia[2], mdia[3]) if b[0] == b"hdlr"), None)
+                if hdlr is None or hdlr[2] + 12 > hdlr[3] or moov[hdlr[2] + 8 : hdlr[2] + 12] != b"vide":
+                    new_traks.append(moov[bs:be])
+                    continue
 
-        stbl_children = _iter_mp4_boxes(raw, stbl[2], stbl[3])
-        stsd = next((b for b in stbl_children if b[0] == b"stsd"), None)
-        stts = next((b for b in stbl_children if b[0] == b"stts"), None)
-        stsc = next((b for b in stbl_children if b[0] == b"stsc"), None)
-        stsz = next((b for b in stbl_children if b[0] == b"stsz"), None)
-        stco = next((b for b in stbl_children if b[0] in {b"stco", b"co64"}), None)
-        if not (stsd and stts and stsc and stsz and stco):
-            new_traks.append(raw[bs:be])
-            continue
+                minf = next((b for b in _iter_mp4_boxes(moov, mdia[2], mdia[3]) if b[0] == b"minf"), None)
+                if minf is None:
+                    new_traks.append(moov[bs:be])
+                    continue
+                stbl = next((b for b in _iter_mp4_boxes(moov, minf[2], minf[3]) if b[0] == b"stbl"), None)
+                if stbl is None:
+                    new_traks.append(moov[bs:be])
+                    continue
 
-        # 1. Extract avcC from stsd -> avc1/avc3 -> avcC
-        entry_boxes = _iter_mp4_boxes(raw, stsd[2] + 8, stsd[3])
-        avc_entry = next((b for b in entry_boxes if b[0] in {b"avc1", b"avc3"}), None)
-        if avc_entry is None or avc_entry[2] + 78 > avc_entry[3]:
-            new_traks.append(raw[bs:be])
-            continue
-        avcc_box = next((b for b in _iter_mp4_boxes(raw, avc_entry[2] + 78, avc_entry[3]) if b[0] == b"avcC"), None)
-        if avcc_box is None:
-            new_traks.append(raw[bs:be])
-            continue
-        avcc_payload = raw[avcc_box[2] : avcc_box[3]]
-        if len(avcc_payload) < 7 or avcc_payload[0] != 1:
-            new_traks.append(raw[bs:be])
-            continue
-        nal_len_size = (avcc_payload[4] & 0x03) + 1
-        sps_bytes, _ = extract_h264_sps_pps(avcc_payload)
-        first_sps = sps_bytes.split(b"|")[0] if sps_bytes else b""
-        sps_info = parse_h264_sps_poc_params(first_sps)
-        if sps_info is None:
-            new_traks.append(raw[bs:be])
-            continue
+                stbl_children = _iter_mp4_boxes(moov, stbl[2], stbl[3])
+                stsd = next((b for b in stbl_children if b[0] == b"stsd"), None)
+                stts = next((b for b in stbl_children if b[0] == b"stts"), None)
+                stsc = next((b for b in stbl_children if b[0] == b"stsc"), None)
+                stsz = next((b for b in stbl_children if b[0] == b"stsz"), None)
+                stco = next((b for b in stbl_children if b[0] in {b"stco", b"co64"}), None)
+                if not (stsd and stts and stsc and stsz and stco):
+                    new_traks.append(moov[bs:be])
+                    continue
 
-        # 2. Parse stsz (sample sizes)
-        def_sz, sample_count = struct.unpack(">II", raw[stsz[2] + 4 : stsz[2] + 12])
-        if sample_count <= 1:
-            new_traks.append(raw[bs:be])
-            continue
-        if def_sz > 0:
-            sample_sizes = [def_sz] * sample_count
-        else:
-            sample_sizes = list(struct.unpack(f">{sample_count}I", raw[stsz[2] + 12 : stsz[2] + 12 + 4 * sample_count]))
+                # 1. Extract avcC from stsd -> avc1/avc3 -> avcC
+                entry_boxes = _iter_mp4_boxes(moov, stsd[2] + 8, stsd[3])
+                avc_entry = next((b for b in entry_boxes if b[0] in {b"avc1", b"avc3"}), None)
+                if avc_entry is None or avc_entry[2] + 78 > avc_entry[3]:
+                    new_traks.append(moov[bs:be])
+                    continue
+                avcc_box = next(
+                    (b for b in _iter_mp4_boxes(moov, avc_entry[2] + 78, avc_entry[3]) if b[0] == b"avcC"),
+                    None,
+                )
+                if avcc_box is None:
+                    new_traks.append(moov[bs:be])
+                    continue
+                avcc_payload = moov[avcc_box[2] : avcc_box[3]]
+                if len(avcc_payload) < 7 or avcc_payload[0] != 1:
+                    new_traks.append(moov[bs:be])
+                    continue
+                nal_len_size = (avcc_payload[4] & 0x03) + 1
+                sps_bytes, _ = extract_h264_sps_pps(avcc_payload)
+                first_sps = sps_bytes.split(b"|")[0] if sps_bytes else b""
+                sps_info = parse_h264_sps_poc_params(first_sps)
+                if sps_info is None:
+                    new_traks.append(moov[bs:be])
+                    continue
 
-        # 3. Parse stco / co64 (chunk offsets)
-        chunk_cnt = struct.unpack(">I", raw[stco[2] + 4 : stco[2] + 8])[0]
-        if stco[0] == b"stco":
-            chunk_offsets = list(struct.unpack(f">{chunk_cnt}I", raw[stco[2] + 8 : stco[2] + 8 + 4 * chunk_cnt]))
-        else:
-            chunk_offsets = list(struct.unpack(f">{chunk_cnt}Q", raw[stco[2] + 8 : stco[2] + 8 + 8 * chunk_cnt]))
+                # 2-4. Compute sample layout
+                sample_count, sample_offsets, sample_sizes = _compute_mp4_sample_layout(
+                    moov, stsz, stco, stsc
+                )
+                if sample_count <= 1 or len(sample_offsets) != sample_count:
+                    new_traks.append(moov[bs:be])
+                    continue
 
-        # 4. Parse stsc (sample-to-chunk) -> exact byte offset of each sample
-        stsc_cnt = struct.unpack(">I", raw[stsc[2] + 4 : stsc[2] + 8])[0]
-        stsc_entries: list[tuple[int, int]] = []
-        for idx_e in range(stsc_cnt):
-            e_off = stsc[2] + 8 + idx_e * 12
-            first_chunk, spc, _sdi = struct.unpack(">III", raw[e_off : e_off + 12])
-            stsc_entries.append((first_chunk, spc))
+                # 5. Parse stts -> DTS[0..sample_count-1]
+                stts_cnt = struct.unpack(">I", moov[stts[2] + 4 : stts[2] + 8])[0]
+                dts_list: list[int] = []
+                cur_dts = 0
+                for idx_t in range(stts_cnt):
+                    t_off = stts[2] + 8 + idx_t * 8
+                    sc, sdelta = struct.unpack(">II", moov[t_off : t_off + 8])
+                    for _ in range(sc):
+                        dts_list.append(cur_dts)
+                        cur_dts += sdelta
+                if len(dts_list) < sample_count:
+                    last_delta = (dts_list[-1] - dts_list[-2]) if len(dts_list) >= 2 else 1000
+                    while len(dts_list) < sample_count:
+                        dts_list.append(cur_dts)
+                        cur_dts += last_delta
+                dts_list = dts_list[:sample_count]
 
-        sample_offsets: list[int] = []
-        s_cursor = 0
-        for c_idx in range(chunk_cnt):
-            c_num = c_idx + 1
-            spc = stsc_entries[0][1]
-            for fc, cand_spc in stsc_entries:
-                if fc <= c_num:
-                    spc = cand_spc
-                else:
-                    break
-            byte_cur = chunk_offsets[c_idx]
-            for _ in range(spc):
-                if s_cursor >= sample_count:
-                    break
-                sample_offsets.append(byte_cur)
-                byte_cur += sample_sizes[s_cursor]
-                s_cursor += 1
-            if s_cursor >= sample_count:
-                break
-        if len(sample_offsets) != sample_count:
-            new_traks.append(raw[bs:be])
-            continue
-
-        # 5. Parse stts -> DTS[0..sample_count-1]
-        stts_cnt = struct.unpack(">I", raw[stts[2] + 4 : stts[2] + 8])[0]
-        dts_list: list[int] = []
-        cur_dts = 0
-        for idx_t in range(stts_cnt):
-            t_off = stts[2] + 8 + idx_t * 8
-            sc, sdelta = struct.unpack(">II", raw[t_off : t_off + 8])
-            for _ in range(sc):
-                dts_list.append(cur_dts)
-                cur_dts += sdelta
-        if len(dts_list) < sample_count:
-            last_delta = (dts_list[-1] - dts_list[-2]) if len(dts_list) >= 2 else 1000
-            while len(dts_list) < sample_count:
-                dts_list.append(cur_dts)
-                cur_dts += last_delta
-        dts_list = dts_list[:sample_count]
-
-        # 6. Extract H.264 POC per sample across IDR-delimited GOPs
-        max_poc_lsb = 1 << int(sps_info["log2_max_poc_lsb"])
-        prev_poc_msb = 0
-        prev_poc_lsb = 0
-        gops: list[list[tuple[int, int]]] = []  # list of [(sample_idx, full_poc), ...]
-        cur_gop: list[tuple[int, int]] = []
-
-        parse_failed = False
-        for s_idx in range(sample_count):
-            soff = sample_offsets[s_idx]
-            ssz = sample_sizes[s_idx]
-            pos = soff
-            end_s = soff + ssz
-            found_slice: tuple[bool, int, int] | None = None
-            while pos + nal_len_size < end_s and pos + nal_len_size < len(raw):
-                nlen = int.from_bytes(raw[pos : pos + nal_len_size], "big")
-                pos += nal_len_size
-                if nlen <= 0 or pos + nlen > len(raw):
-                    break
-                ntype = raw[pos] & 0x1F
-                if ntype in (1, 5):
-                    found_slice = parse_h264_slice_poc_lsb(raw[pos : pos + min(nlen, 64)], sps_info)
-                    break
-                pos += nlen
-            if found_slice is None:
-                parse_failed = True
-                break
-            is_idr, nal_ref_idc, poc_lsb = found_slice
-            if is_idr:
-                if cur_gop:
-                    gops.append(cur_gop)
-                    cur_gop = []
+                # 6. Extract H.264 POC per sample across IDR-delimited GOPs
+                max_poc_lsb = 1 << int(sps_info["log2_max_poc_lsb"])
                 prev_poc_msb = 0
                 prev_poc_lsb = 0
-                poc_msb = 0
-            else:
-                if (poc_lsb < prev_poc_lsb) and ((prev_poc_lsb - poc_lsb) >= (max_poc_lsb // 2)):
-                    poc_msb = prev_poc_msb + max_poc_lsb
-                elif (poc_lsb > prev_poc_lsb) and ((poc_lsb - prev_poc_lsb) > (max_poc_lsb // 2)):
-                    poc_msb = prev_poc_msb - max_poc_lsb
-                else:
-                    poc_msb = prev_poc_msb
-            full_poc = poc_msb + poc_lsb
-            if nal_ref_idc != 0:
-                prev_poc_msb = poc_msb
-                prev_poc_lsb = poc_lsb
-            cur_gop.append((s_idx, full_poc))
+                gops: list[list[tuple[int, int]]] = []
+                cur_gop: list[tuple[int, int]] = []
 
-        if parse_failed:
-            new_traks.append(raw[bs:be])
-            continue
-        if cur_gop:
-            gops.append(cur_gop)
+                parse_failed = False
+                for s_idx in range(sample_count):
+                    soff = sample_offsets[s_idx]
+                    ssz = sample_sizes[s_idx]
+                    pos = soff
+                    end_s = soff + ssz
+                    found_slice: tuple[bool, int, int] | None = None
+                    while pos + nal_len_size < end_s and pos + nal_len_size < file_len:
+                        nlen = int.from_bytes(mm[pos : pos + nal_len_size], "big")
+                        pos += nal_len_size
+                        if nlen <= 0 or pos + nlen > file_len:
+                            break
+                        ntype = mm[pos] & 0x1F
+                        if ntype in (1, 5):
+                            found_slice = parse_h264_slice_poc_lsb(mm[pos : pos + min(nlen, 64)], sps_info)
+                            break
+                        pos += nlen
+                    if found_slice is None:
+                        parse_failed = True
+                        break
+                    is_idr, nal_ref_idc, poc_lsb = found_slice
+                    if is_idr:
+                        if cur_gop:
+                            gops.append(cur_gop)
+                            cur_gop = []
+                        prev_poc_msb = 0
+                        prev_poc_lsb = 0
+                        poc_msb = 0
+                    else:
+                        if (poc_lsb < prev_poc_lsb) and ((prev_poc_lsb - poc_lsb) >= (max_poc_lsb // 2)):
+                            poc_msb = prev_poc_msb + max_poc_lsb
+                        elif (poc_lsb > prev_poc_lsb) and ((poc_lsb - prev_poc_lsb) > (max_poc_lsb // 2)):
+                            poc_msb = prev_poc_msb - max_poc_lsb
+                        else:
+                            poc_msb = prev_poc_msb
+                    full_poc = poc_msb + poc_lsb
+                    if nal_ref_idc != 0:
+                        prev_poc_msb = poc_msb
+                        prev_poc_lsb = poc_lsb
+                    cur_gop.append((s_idx, full_poc))
 
-        # 7. Map sorted POC rank within each GOP to that GOP's sorted DTS slots
-        base_pts = [0] * sample_count
-        for gop in gops:
-            gop_indices = [idx for idx, _poc in gop]
-            gop_dts_slots = sorted(dts_list[idx] for idx in gop_indices)
-            ranked = sorted(gop, key=lambda item: (item[1], item[0]))
-            for rank, (s_idx, _poc) in enumerate(ranked):
-                base_pts[s_idx] = gop_dts_slots[rank]
+                if parse_failed:
+                    new_traks.append(moov[bs:be])
+                    continue
+                if cur_gop:
+                    gops.append(cur_gop)
 
-        min_diff = min(base_pts[i] - dts_list[i] for i in range(sample_count))
-        cts_delay = -min_diff if min_diff < 0 else 0
-        ctts_offsets = [(base_pts[i] + cts_delay) - dts_list[i] for i in range(sample_count)]
+                # 7. Map sorted POC rank within each GOP to clean display slots
+                #    (also repairing collapsed 1-tick `stts` B-frame bursts caused by legacy `+igndts` / MKV-to-MP4 muxing!)
+                total_track_ticks = cur_dts
+                clean_dts = list(dts_list)
+                base_pts = [0] * sample_count
+                rebuilt_stts = False
 
-        # Run-length encode `ctts` entries (version 0 unsigned)
-        rle: list[tuple[int, int]] = []
-        for off_val in ctts_offsets:
-            if rle and rle[-1][1] == off_val:
-                rle[-1] = (rle[-1][0] + 1, off_val)
-            else:
-                rle.append((1, off_val))
+                for g_idx, gop in enumerate(gops):
+                    k = len(gop)
+                    g_start_ticks = dts_list[gop[0][0]]
+                    g_end_ticks = (
+                        dts_list[gops[g_idx + 1][0][0]] if (g_idx + 1 < len(gops)) else total_track_ticks
+                    )
+                    if g_end_ticks <= g_start_ticks:
+                        fallback_step = (
+                            max(1, int(round(total_track_ticks / sample_count))) if total_track_ticks > 0 else 1000
+                        )
+                        g_end_ticks = g_start_ticks + k * fallback_step
+                    g_span = g_end_ticks - g_start_ticks
+                    avg_d = g_span / max(1, k)
+                    orig_deltas = [
+                        dts_list[gop[j + 1][0]] - dts_list[gop[j][0]] for j in range(k - 1)
+                    ]
+                    has_collapsed_burst = (k >= 3) and (avg_d >= 20.0) and any(
+                        d < avg_d * 0.15 for d in orig_deltas
+                    )
+                    if has_collapsed_burst:
+                        rebuilt_stts = True
+                        for j, (s_idx, _poc) in enumerate(gop):
+                            clean_dts[s_idx] = g_start_ticks + int(round(j * g_span / k))
+                        gop_dts_slots = [g_start_ticks + int(round(r * g_span / k)) for r in range(k)]
+                    else:
+                        gop_dts_slots = sorted(clean_dts[idx] for idx, _poc in gop)
 
-        ctts_payload = bytearray()
-        ctts_payload.extend(struct.pack(">II", 0, len(rle)))  # version=0, flags=0, entry_count
-        for cnt_v, off_v in rle:
-            ctts_payload.extend(struct.pack(">II", cnt_v, off_v))
-        new_ctts_box = struct.pack(">I4s", 8 + len(ctts_payload), b"ctts") + bytes(ctts_payload)
+                    ranked = sorted(gop, key=lambda item: (item[1], item[0]))
+                    for rank, (s_idx, _poc) in enumerate(ranked):
+                        base_pts[s_idx] = gop_dts_slots[rank]
 
-        # Rebuild stbl replacing any old `ctts` (inserting right after `stts`)
-        stbl_parts: list[bytes] = []
-        inserted_ctts = False
-        for c_type, c_bs, _c_ps, c_be in stbl_children:
-            if c_type == b"ctts":
-                continue
-            stbl_parts.append(raw[c_bs:c_be])
-            if c_type == b"stts":
-                stbl_parts.append(new_ctts_box)
-                inserted_ctts = True
-        if not inserted_ctts:
-            stbl_parts.append(new_ctts_box)
-        new_stbl_body = b"".join(stbl_parts)
-        new_stbl = struct.pack(">I4s", 8 + len(new_stbl_body), b"stbl") + new_stbl_body
+                new_stts_box: bytes | None = None
+                if rebuilt_stts:
+                    stts_deltas: list[int] = []
+                    acc_dts = 0
+                    realigned_dts: list[int] = []
+                    for i in range(sample_count):
+                        realigned_dts.append(acc_dts)
+                        if i + 1 < sample_count:
+                            d_val = max(1, clean_dts[i + 1] - acc_dts)
+                        else:
+                            rem_ticks = total_track_ticks - acc_dts
+                            fallback_last = stts_deltas[-1] if stts_deltas else max(1, int(round(total_track_ticks / sample_count)))
+                            d_val = rem_ticks if rem_ticks > 0 else max(1, fallback_last)
+                        stts_deltas.append(d_val)
+                        acc_dts += d_val
+                    clean_dts = realigned_dts
 
-        # Rebuild minf -> mdia -> trak (dropping stale `elst`/`edts` if cts_delay changed, or updating clean edts)
-        minf_body = b"".join(
-            new_stbl if cb[0] == b"stbl" else raw[cb[1] : cb[3]]
-            for cb in _iter_mp4_boxes(raw, minf[2], minf[3])
-        )
-        new_minf = struct.pack(">I4s", 8 + len(minf_body), b"minf") + minf_body
+                    stts_rle: list[tuple[int, int]] = []
+                    for d_val in stts_deltas:
+                        if stts_rle and stts_rle[-1][1] == d_val:
+                            stts_rle[-1] = (stts_rle[-1][0] + 1, d_val)
+                        else:
+                            stts_rle.append((1, d_val))
+                    stts_payload = bytearray(struct.pack(">II", 0, len(stts_rle)))
+                    for cnt_s, d_s in stts_rle:
+                        stts_payload.extend(struct.pack(">II", cnt_s, d_s))
+                    new_stts_box = struct.pack(">I4s", 8 + len(stts_payload), b"stts") + bytes(stts_payload)
 
-        mdia_body = b"".join(
-            new_minf if cb[0] == b"minf" else raw[cb[1] : cb[3]]
-            for cb in _iter_mp4_boxes(raw, mdia[2], mdia[3])
-        )
-        new_mdia = struct.pack(">I4s", 8 + len(mdia_body), b"mdia") + mdia_body
+                min_diff = min(base_pts[i] - clean_dts[i] for i in range(sample_count))
+                cts_delay = -min_diff if min_diff < 0 else 0
+                ctts_offsets = [(base_pts[i] + cts_delay) - clean_dts[i] for i in range(sample_count)]
 
-        trak_body = b"".join(
-            new_mdia if cb[0] == b"mdia" else raw[cb[1] : cb[3]]
-            for cb in _iter_mp4_boxes(raw, ps, be)
-            if cb[0] != b"edts"
-        )
-        new_trak = struct.pack(">I4s", 8 + len(trak_body), b"trak") + trak_body
-        new_traks.append(new_trak)
-        rebuilt_any = True
+                rle: list[tuple[int, int]] = []
+                for off_val in ctts_offsets:
+                    if rle and rle[-1][1] == off_val:
+                        rle[-1] = (rle[-1][0] + 1, off_val)
+                    else:
+                        rle.append((1, off_val))
+
+                ctts_payload = bytearray()
+                ctts_payload.extend(struct.pack(">II", 0, len(rle)))
+                for cnt_v, off_v in rle:
+                    ctts_payload.extend(struct.pack(">II", cnt_v, off_v))
+                new_ctts_box = struct.pack(">I4s", 8 + len(ctts_payload), b"ctts") + bytes(ctts_payload)
+
+                stbl_parts: list[bytes] = []
+                inserted_ctts = False
+                for c_type, c_bs, _c_ps, c_be in stbl_children:
+                    if c_type == b"ctts":
+                        continue
+                    if c_type == b"stts":
+                        stbl_parts.append(new_stts_box if new_stts_box is not None else moov[c_bs:c_be])
+                        stbl_parts.append(new_ctts_box)
+                        inserted_ctts = True
+                        continue
+                    stbl_parts.append(moov[c_bs:c_be])
+                if not inserted_ctts:
+                    stbl_parts.append(new_ctts_box)
+                new_stbl_body = b"".join(stbl_parts)
+                new_stbl = struct.pack(">I4s", 8 + len(new_stbl_body), b"stbl") + new_stbl_body
+
+                minf_body = b"".join(
+                    new_stbl if cb[0] == b"stbl" else moov[cb[1] : cb[3]]
+                    for cb in _iter_mp4_boxes(moov, minf[2], minf[3])
+                )
+                new_minf = struct.pack(">I4s", 8 + len(minf_body), b"minf") + minf_body
+
+                mdia_body = b"".join(
+                    new_minf if cb[0] == b"minf" else moov[cb[1] : cb[3]]
+                    for cb in _iter_mp4_boxes(moov, mdia[2], mdia[3])
+                )
+                new_mdia = struct.pack(">I4s", 8 + len(mdia_body), b"mdia") + mdia_body
+
+                trak_body = b"".join(
+                    new_mdia if cb[0] == b"mdia" else moov[cb[1] : cb[3]]
+                    for cb in _iter_mp4_boxes(moov, ps, be)
+                    if cb[0] != b"edts"
+                )
+                new_trak = struct.pack(">I4s", 8 + len(trak_body), b"trak") + trak_body
+                new_traks.append(new_trak)
+                rebuilt_any = True
 
     if not rebuilt_any:
         return False
@@ -2052,14 +2711,119 @@ def rebuild_mp4_ctts_from_h264_poc(mp4_path: Path, output_path: Path | None = No
     new_moov_body = b"".join(new_traks)
     new_moov = struct.pack(">I4s", 8 + len(new_moov_body), b"moov") + new_moov_body
 
-    # If `moov` is positioned before `mdat` (+faststart), shift all chunk offsets in `moov` by size delta!
     if moov_start < mdat_start:
         size_delta = len(new_moov) - (moov_end - moov_start)
         new_moov = _shift_chunk_offsets_in_moov(new_moov, size_delta)
 
-    rebuilt_file = raw[:moov_start] + new_moov + raw[moov_end:]
     dest = output_path or mp4_path
-    tmp_dest = dest.with_suffix(f".ctts_fix_{os.getpid()}.tmp")
-    tmp_dest.write_bytes(rebuilt_file)
-    tmp_dest.replace(dest)
+    _write_replaced_moov_streaming(mp4_path, dest, moov_start, moov_end, new_moov)
     return True
+
+
+def is_mp4_already_clean(
+    mp4_path: Path,
+    intro_store: IntroFingerprintStore | None = None,
+) -> tuple[bool, Mp4SanityReport]:
+    """
+    Fast pre-check before repairing an existing `.mp4`:
+      - Verifies raw `tkhd` / `avc1` / `avcC` boxes match `t=0` start frame AND mid-stream frame resolution.
+      - Verifies decoded frame `pts_time` increases strictly (`0` B-frame PTS inversions) at BOTH `t=0` and mid-stream.
+      - Returns `(True, report)` when the `.mp4` is already 100% healthy so Colab skips re-uploading (`0` Drive quota wasted).
+    """
+    rep = verify_mp4_sanity(mp4_path, sample_frames=30, check_start_frames=True)
+    if not rep.ok:
+        return False, rep
+    store = intro_store or get_default_intro_store()
+    try:
+        spec = probe_detailed_stream_spec(mp4_path)
+        dur = float(spec.get("duration") or 0.0)
+        if 0.0 < dur <= DEFAULT_INTRO_SCAN_WINDOW_SECONDS:
+            is_bl, bl_reason, _ = store.is_file_blacklisted(mp4_path, preprobed_spec=spec)
+            if is_bl:
+                rep.ok = False
+                rep.error = f"Phát hiện Intro nằm trong danh sách đen ({bl_reason})"
+                return False, rep
+    except Exception:
+        pass
+    return True, rep
+
+
+def repair_mp4_file_lossless(
+    input_mp4: Path,
+    output_mp4: Path,
+    *,
+    intro_store: IntroFingerprintStore | None = None,
+    video_id: str = "",
+) -> tuple[bool, str, Mp4SanityReport]:
+    """
+    Repair a previously merged broken `.mp4` file (stripping any leading mismatched intro,
+    fixing `tkhd`/`avc1`/`avcC` headers, and rebuilding B-pyramid `ctts` PTS table losslessly).
+    Returns `(changed, status_code, sanity_report)` where `status_code` is `'already_clean'` or `'repaired'`.
+    """
+    if not input_mp4.is_file() or input_mp4.stat().st_size <= 0:
+        raise RuntimeError(f"File MP4 không tồn tại hoặc rỗng: {input_mp4}")
+
+    already_clean, clean_rep = is_mp4_already_clean(input_mp4, intro_store=intro_store)
+    if already_clean:
+        if input_mp4.resolve() != output_mp4.resolve():
+            output_mp4.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(str(input_mp4), str(output_mp4))
+        return False, "already_clean", clean_rep
+
+    from .merger import concat_to_mp4, get_last_mp4_sanity_report, intro_guard_context
+
+    output_mp4.parent.mkdir(parents=True, exist_ok=True)
+    same_path = input_mp4.resolve() == output_mp4.resolve()
+    work_out = (
+        output_mp4.with_name(f".repair_{os.getpid()}_{output_mp4.name}")
+        if same_path
+        else output_mp4
+    )
+    try:
+        with intro_guard_context(intro_store, video_id=video_id or input_mp4.stem):
+            concat_to_mp4([input_mp4], work_out)
+        final_rep = verify_mp4_sanity(work_out, sample_frames=30, check_start_frames=True)
+        last_rep = get_last_mp4_sanity_report()
+        if last_rep is not None:
+            final_rep.repaired_ctts = final_rep.repaired_ctts or last_rep.repaired_ctts
+            final_rep.repaired_header = final_rep.repaired_header or last_rep.repaired_header
+        if not final_rep.ok:
+            raise Mp4SanityCheckError(final_rep.error or "MP4 sau khi sửa vẫn không vượt qua kiểm tra hậu kiểm.")
+        if same_path:
+            work_out.replace(output_mp4)
+        return True, "repaired", final_rep
+    except Exception:
+        if same_path:
+            work_out.unlink(missing_ok=True)
+        raise
+
+
+def _cli_main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="CTBCAP Intro Guard & Lossless B-Pyramid MP4 Repair CLI")
+    parser.add_argument("--repair", nargs=2, metavar=("INPUT_MP4", "OUTPUT_MP4"), help="Losslessly repair a broken MP4")
+    parser.add_argument("--check", metavar="MP4_PATH", help="Check MP4 header + B-frame PTS sanity and print JSON")
+    args = parser.parse_args(argv)
+
+    if args.check:
+        p = Path(args.check)
+        clean, rep = is_mp4_already_clean(p)
+        print(json.dumps({"alreadyClean": clean, "report": asdict(rep)}, ensure_ascii=False))
+        return 0 if clean else 2
+
+    if args.repair:
+        in_p = Path(args.repair[0])
+        out_p = Path(args.repair[1])
+        try:
+            changed, status_code, rep = repair_mp4_file_lossless(in_p, out_p)
+            print(json.dumps({"ok": True, "changed": changed, "status": status_code, "report": asdict(rep)}, ensure_ascii=False))
+            return 0
+        except Exception as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+            return 1
+
+    parser.print_help()
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(_cli_main())

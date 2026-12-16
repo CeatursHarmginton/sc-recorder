@@ -20,6 +20,7 @@ from ..intro_guard import (
     PlaylistIntroAnalysis,
     analyze_hls_playlist_for_intro,
     compute_segment_fingerprint,
+    is_mp4_already_clean,
 )
 from ..merger import (
     PartCoalescer,
@@ -1953,7 +1954,11 @@ class RecordJobManager:
             step="phase2_queued",
         )
         if is_convert:
-            job.log(f"[Convert MP4] Khởi tạo chuyển sang MP4 cho {source_file.get('fileName') or source_file.get('name') or username}")
+            src_disp = str(source_file.get("fileName") or source_file.get("name") or username)
+            is_repair_init = bool(job.options.get("repairMp4")) or src_disp.lower().endswith(".mp4")
+            tag_init = "[Fix MP4]" if is_repair_init else "[Convert MP4]"
+            action_init = "kiểm tra & sửa lỗi Intro/B-frame PTS" if is_repair_init else "chuyển sang MP4"
+            job.log(f"{tag_init} Khởi tạo {action_init} cho {src_disp}")
             self.jobs[job_id] = job
             self._tasks[job_id] = asyncio.create_task(self._run_drive_convert_job(job, payload))
         else:
@@ -1989,10 +1994,14 @@ class RecordJobManager:
                     f"Đĩa Colab trống {free_bytes / (1024**3):.2f} GB, cần khoảng {needed_bytes / (1024**3):.2f} GB để convert MP4."
                 )
 
-            local_src = conv_dir / (safe_name(src_name) or "input.mkv")
+            safe_src_base = safe_name(src_name) or "input.mkv"
+            is_repair_mp4 = bool(job.options.get("repairMp4")) or safe_src_base.lower().endswith(".mp4")
+            action_tag = "[Fix MP4]" if is_repair_mp4 else "[Convert MP4]"
+            # Prefix downloaded source with `src_` so `.mp4` repair inputs NEVER collide with `mp4_path` output!
+            local_src = conv_dir / f"src_{safe_src_base}"
             part_obj = {
                 "fileId": file_id,
-                "fileName": src_name or local_src.name,
+                "fileName": src_name or safe_src_base,
                 "driveAccountId": preferred_acc,
                 "driveAccountEmail": str(src.get("driveAccountEmail") or ""),
                 "driveFolderId": folder_id,
@@ -2007,7 +2016,7 @@ class RecordJobManager:
                 "partCurrent": 0,
                 "partTotal": 1,
             })
-            job.log(f"[Convert MP4] Đang tải {part_obj['fileName']} từ Drive...")
+            job.log(f"{action_tag} Đang tải {part_obj['fileName']} từ Drive...")
             await self._emit("progress", job)
 
             dl_start_t = time.monotonic()
@@ -2045,9 +2054,66 @@ class RecordJobManager:
             dl_bytes = local_src.stat().st_size if local_src.is_file() else src_size
             job.bytes_done = dl_bytes
 
-            stem = Path(src_name or local_src.name).stem or f"{safe_name(job.username)}_video"
+            stem = Path(src_name or safe_src_base).stem or f"{safe_name(job.username)}_video"
             mp4_name = f"{stem}.mp4"
             mp4_path = conv_dir / mp4_name
+
+            # Fast Clean-MP4 Gate: If repairing an existing `.mp4` that ALREADY has clean headers, no intro,
+            # and strictly monotonic B-pyramid PTS (`ctts`), skip FFmpeg AND skip Drive re-upload (0 quota used)!
+            if is_repair_mp4 and local_src.is_file():
+                job.extra_view.update({
+                    "progressPct": 54.5,
+                    "totalBytes": dl_bytes,
+                    "stageLabel": f"Đang kiểm tra Header & bảng B-frame PTS/ctts của {part_obj['fileName']}...",
+                })
+                await self._emit("progress", job)
+                already_clean, clean_rep = await asyncio.to_thread(
+                    is_mp4_already_clean,
+                    local_src,
+                    self.intro_store,
+                )
+                if already_clean:
+                    local_src.unlink(missing_ok=True)
+                    res_dim = (
+                        f"{clean_rep.header_width}x{clean_rep.header_height}"
+                        if clean_rep.header_width > 0 and clean_rep.header_height > 0
+                        else "OK"
+                    )
+                    existing_meta = {
+                        "fileId": file_id,
+                        "fileName": part_obj["fileName"],
+                        "size": dl_bytes,
+                        "driveFolderId": folder_id,
+                        "driveAccountId": getattr(used_acc, "id", "") or preferred_acc,
+                        "driveAccountEmail": getattr(used_acc, "email", "") or str(src.get("driveAccountEmail") or ""),
+                    }
+                    job.bytes_done = dl_bytes
+                    job.current_file = part_obj["fileName"]
+                    job.extra_view = {
+                        "alreadyClean": True,
+                        "driveAccountEmail": existing_meta["driveAccountEmail"],
+                        "driveFolderUrl": (
+                            f"https://drive.google.com/drive/folders/{folder_id}" if folder_id else ""
+                        ),
+                        "mergedFullFile": existing_meta,
+                        "progressPct": 100.0,
+                        "totalBytes": dl_bytes,
+                        "stageLabel": f"✓ Đã chuẩn ({res_dim}, PTS B-frame tốt) — không cần upload lại",
+                        "partCurrent": 1,
+                        "partTotal": 1,
+                    }
+                    job.status = "completed"
+                    job.step = "completed"
+                    job.log(
+                        f"[Fix MP4 ✓] {part_obj['fileName']} đã đạt chuẩn ({res_dim}, B-frame PTS tăng đều) — "
+                        f"giữ nguyên trên Drive, tiết kiệm 100% quota upload!"
+                    )
+                    await self._emit("done", job)
+                    return
+                job.log(
+                    f"[Fix MP4] Phát hiện lỗi trên {part_obj['fileName']} ({clean_rep.error or 'Header/PTS lệch'}) — "
+                    f"bắt đầu cắt Intro & phục hồi bảng ctts lossless..."
+                )
 
             job.status = "merging"
             job.step = "remux_mp4"
@@ -2091,12 +2157,17 @@ class RecordJobManager:
                 loop.call_soon_threadsafe(_apply)
 
             async with self._phase2_ffmpeg_sem:
+                ff_stage_lbl = (
+                    f"Đang cắt Intro & sửa bảng B-frame PTS/ctts cho {mp4_name}..."
+                    if is_repair_mp4
+                    else f"Đang convert sang {mp4_name} (FFmpeg)..."
+                )
                 job.extra_view.update({
                     "progressPct": 55.5,
                     "totalBytes": dl_bytes,
-                    "stageLabel": f"Đang convert sang {mp4_name} (FFmpeg)...",
+                    "stageLabel": ff_stage_lbl,
                 })
-                job.log(f"[Convert MP4] Đang chuyển {part_obj['fileName']} -> {mp4_name}...")
+                job.log(f"{action_tag} Đang xử lý {part_obj['fileName']} -> {mp4_name}...")
                 await self._emit("progress", job)
 
                 try:
@@ -2236,7 +2307,8 @@ class RecordJobManager:
             }
             job.status = "completed"
             job.step = "completed"
-            job.log(f"[Convert MP4] ✓ Hoàn tất thay thế thành {mp4_name}!")
+            done_verb = "sửa lỗi Intro/PTS và cập nhật" if is_repair_mp4 else "thay thế thành"
+            job.log(f"{action_tag} ✓ Hoàn tất {done_verb} {mp4_name}!")
             await self._emit("done", job)
         except Exception as exc:
             job.status = "failed"

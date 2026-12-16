@@ -616,3 +616,190 @@ def test_nodejs_telegram_merger_and_m3u8_filter_strip_intro_and_preserve_bpyrami
     assert (py_sanity.header_width, py_sanity.header_height) == (1920, 1080)
     all_pts = _decode_all_frame_pts(out_mp4)
     assert all(all_pts[i] > all_pts[i - 1] for i in range(1, len(all_pts)))
+
+
+def test_repair_legacy_broken_mp4_from_mkv_and_ts_restores_headers_and_uniform_bpyramid_pts(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """
+    Simulate repairing previously merged broken `.mp4` files (originally concatenated with `-fflags +igndts -c copy`
+    from `[640x480 intro + 1920x1080 B-pyramid main parts]` in `.mkv` or `.ts`, with original parts deleted).
+    Must repair 100% losslessly (zero libx264 re-encode), updating raw `tkhd`/`avc1`/`avcC` boxes to 1920x1080
+    and restoring smooth, strictly increasing B-pyramid frame PTS without 1-tick micro-bursts.
+    """
+    from src.intro_guard import (
+        is_mp4_already_clean,
+        read_mp4_box_video_dimensions,
+        repair_mp4_file_lossless,
+    )
+
+    _require_ffmpeg()
+    normalize_calls: list[bool] = []
+    orig_norm = merger_mod._normalize_parts_and_concat_mp4
+
+    def spy_norm(*args, **kwargs):
+        normalize_calls.append(True)
+        return orig_norm(*args, **kwargs)
+
+    monkeypatch.setattr(merger_mod, "_normalize_parts_and_concat_mp4", spy_norm)
+
+    for ext, mux_fmt in ((".mkv", "matroska"), (".ts", "mpegts")):
+        intro_p = _encode_intro_clip(tmp_path / f"legacy_intro{ext}", duration=2.0, with_jingle_audio=True, fmt=mux_fmt)
+        main1_p = _encode_bpyramid_main_part(tmp_path / f"legacy_m1{ext}", duration=2.0, freq=440, fmt=mux_fmt)
+        main2_p = _encode_bpyramid_main_part(tmp_path / f"legacy_m2{ext}", duration=2.0, freq=660, fmt=mux_fmt)
+
+        concat_txt = tmp_path / f"legacy_bad_{ext[1:]}.txt"
+        concat_txt.write_text("\n".join(f"file '{x.as_posix()}'" for x in (intro_p, main1_p, main2_p)), encoding="utf-8")
+        broken_mp4 = tmp_path / f"legacy_broken_{ext[1:]}.mp4"
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-loglevel",
+                "error",
+                "-fflags",
+                "+igndts",
+                "-f",
+                "concat",
+                "-safe",
+                "0",
+                "-i",
+                str(concat_txt),
+                "-c",
+                "copy",
+                *(["-bsf:a", "aac_adtstoasc"] if ext == ".ts" else []),
+                "-movflags",
+                "+faststart",
+                str(broken_mp4),
+            ],
+            check=True,
+        )
+        # Delete original parts to simulate repairing an archival broken .mp4 on Drive / PC
+        for part_f in (intro_p, main1_p, main2_p):
+            part_f.unlink()
+
+        clean_before, _ = is_mp4_already_clean(broken_mp4)
+        assert clean_before is False
+        assert read_mp4_box_video_dimensions(broken_mp4) == {
+            "tkhd_width": 640,
+            "tkhd_height": 480,
+            "avc1_width": 640,
+            "avc1_height": 480,
+            "avcc_width": 640,
+            "avcc_height": 480,
+        }
+
+        repaired_mp4 = tmp_path / f"repaired_{ext[1:]}.mp4"
+        changed, status_code, rep = repair_mp4_file_lossless(broken_mp4, repaired_mp4)
+        assert changed is True and status_code == "repaired"
+        assert rep.ok is True
+        assert normalize_calls == [], f"Repair from {ext} must be 100% lossless without libx264 re-encoding!"
+
+        assert read_mp4_box_video_dimensions(repaired_mp4) == {
+            "tkhd_width": 1920,
+            "tkhd_height": 1080,
+            "avc1_width": 1920,
+            "avc1_height": 1080,
+            "avcc_width": 1920,
+            "avcc_height": 1080,
+        }
+        clean_after, _ = is_mp4_already_clean(repaired_mp4)
+        assert clean_after is True
+
+        pts = _decode_all_frame_pts(repaired_mp4)
+        assert 110 <= len(pts) <= 130  # ~4.0s main body (2.0s intro stripped!)
+        for i in range(1, len(pts)):
+            step = pts[i] - pts[i - 1]
+            assert step > 0.015, f"Collapsed or inverted B-frame PTS step at frame {i} ({ext}): {pts[i-1]} -> {pts[i]}"
+
+
+@pytest.mark.asyncio
+async def test_colab_drive_convert_job_repairs_broken_mp4_and_skips_upload_when_already_clean(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """
+    Verify Web UI 'Fix MP4' flow on Colab (`mode='convert_video'`, `options={'repairMp4': True}`):
+      1. When input is a broken `.mp4` named `stream.mp4`, avoids input/output `.mp4` path collision,
+         repairs headers + B-pyramid `ctts` losslessly, and uploads the fixed `.mp4` once.
+      2. When input is ALREADY a healthy `1920x1080` B-pyramid `.mp4`, detects `alreadyClean=True`
+         and skips Drive upload completely (0 wasted Drive upload quota).
+    """
+    from types import SimpleNamespace
+    import src.recorder.hls_recorder as hr
+    from src.intro_guard import is_mp4_already_clean, read_mp4_box_video_dimensions
+
+    _require_ffmpeg()
+    monkeypatch.setattr(hr, "BASE_DIR", tmp_path / "work")
+
+    intro_mkv = _encode_intro_clip(tmp_path / "i.mkv", duration=2.0, with_jingle_audio=True, fmt="matroska")
+    main_mkv = _encode_bpyramid_main_part(tmp_path / "m.mkv", duration=3.0, freq=520, fmt="matroska")
+    lst = tmp_path / "bad_drive.txt"
+    lst.write_text(f"file '{intro_mkv.as_posix()}'\nfile '{main_mkv.as_posix()}'\n", encoding="utf-8")
+    drive_mp4 = tmp_path / "drive_cloud_file.mp4"
+    subprocess.run(
+        ["ffmpeg", "-y", "-loglevel", "error", "-fflags", "+igndts", "-f", "concat", "-safe", "0", "-i", str(lst), "-c", "copy", str(drive_mp4)],
+        check=True,
+    )
+
+    sm = SmartSessionManager(base_sessions_dir=tmp_path / "sessions")
+    mgr = RecordJobManager(session_manager=sm)
+    upload_calls: list[Path] = []
+
+    async def fake_download(part_obj, dest_path: Path, **kwargs):
+        shutil.copy2(drive_mp4, dest_path)
+        return SimpleNamespace(id="acc_1", email="test@drive.local")
+
+    async def fake_upload(sess, local_file: Path, remote_name: str, job, **kwargs):
+        upload_calls.append(local_file)
+        shutil.copy2(local_file, drive_mp4)
+        return {
+            "fileId": "fid_same_mp4",
+            "fileName": remote_name,
+            "size": local_file.stat().st_size,
+            "driveFolderId": "folder_1",
+            "driveAccountId": "acc_1",
+            "driveAccountEmail": "test@drive.local",
+        }
+
+    monkeypatch.setattr(mgr, "_download_part_from_any_account", fake_download)
+    monkeypatch.setattr(mgr, "_upload_file_with_pool", fake_upload)
+
+    # Pass 1: Broken MP4 on Drive -> must repair losslessly and upload once
+    job1 = mgr.start_drive_merge({
+        "mode": "convert_video",
+        "options": {"repairMp4": True},
+        "username": "ModelA",
+        "sourceFile": {
+            "fileId": "fid_same_mp4",
+            "fileName": "ModelA_2026-12-16.mp4",
+            "size": drive_mp4.stat().st_size,
+            "folderId": "folder_1",
+            "driveAccountId": "acc_1",
+        },
+    })
+    await asyncio.wait_for(mgr._tasks[job1.job_id], timeout=60.0)
+    assert job1.status == "completed"
+    assert len(upload_calls) == 1
+    assert read_mp4_box_video_dimensions(drive_mp4)["tkhd_width"] == 1920
+    assert is_mp4_already_clean(drive_mp4)[0] is True
+
+    # Pass 2: Clicking Fix MP4 on the now-clean MP4 -> must detect alreadyClean and perform ZERO uploads!
+    upload_calls.clear()
+    job2 = mgr.start_drive_merge({
+        "mode": "convert_video",
+        "options": {"repairMp4": True},
+        "username": "ModelA",
+        "sourceFile": {
+            "fileId": "fid_same_mp4",
+            "fileName": "ModelA_2026-12-16.mp4",
+            "size": drive_mp4.stat().st_size,
+            "folderId": "folder_1",
+            "driveAccountId": "acc_1",
+        },
+    })
+    await asyncio.wait_for(mgr._tasks[job2.job_id], timeout=30.0)
+    assert job2.status == "completed"
+    assert job2.extra_view.get("alreadyClean") is True
+    assert len(upload_calls) == 0, "Already-clean MP4 must skip re-uploading to preserve Google Drive quota!"

@@ -21,9 +21,11 @@ from .intro_guard import (
     IntroFingerprintStore,
     Mp4SanityCheckError,
     Mp4SanityReport,
+    _probe_mid_decoded_frame_resolution,
     compute_segment_fingerprint,
     filter_intro_and_align_parts,
     get_default_intro_store,
+    patch_mp4_video_header_from_inband_sps,
     probe_detailed_stream_spec,
     rebuild_mp4_ctts_from_h264_poc,
     verify_mp4_sanity,
@@ -732,6 +734,10 @@ def _normalize_parts_and_concat_mp4(
     total_in_bytes = sum((int(d.get("size") or 0) for d in details), 0)
     max_w = max((int(d.get("width") or 0) for d in details), default=0)
     max_h = max((int(d.get("height") or 0) for d in details), default=0)
+    if len(valid_paths) == 1 and details:
+        mid_w, mid_h = _probe_mid_decoded_frame_resolution(valid_paths[0], float(details[0].get("duration") or 0.0))
+        if mid_w * mid_h > max_w * max_h:
+            max_w, max_h = mid_w, mid_h
     target_w = max(2, (max_w // 2) * 2) if max_w > 0 else 1280
     target_h = max(2, (max_h // 2) * 2) if max_h > 0 else 720
     # Cap at 1920x1080 on CPU Colab to avoid OOM/timeout during emergency normalization
@@ -912,15 +918,31 @@ def _enforce_post_merge_mp4_sanity(
     if not auto_repair:
         raise Mp4SanityCheckError(report.error or "Post-merge MP4 sanity check failed")
 
-    # Attempt 1: Lossless H.264 POC -> MP4 `ctts` table rebuild when header resolution already matches frame resolution
+    did_patch_header = False
+    # Attempt 1a: Losslessly patch stale `tkhd` / `avc1` / `avcC` MP4 headers from in-band H.264 SPS/PPS
     header_matches_frame = (
         report.header_width == report.frame_width and report.header_height == report.frame_height
     ) or (report.frame_width == 0 and report.frame_height == 0)
+    if not header_matches_frame and output_path.suffix.lower() in {".mp4", ".m4v", ".mov"}:
+        _emit_merge_progress(0.982, "Đang đồng bộ MP4 Header (tkhd/avc1/avcC) theo luồng H.264 gốc...")
+        if patch_mp4_video_header_from_inband_sps(output_path):
+            did_patch_header = True
+            report = verify_mp4_sanity(output_path)
+            report.repaired_header = True
+            _LAST_SANITY_REPORT_CTX.set(report)
+            if report.ok:
+                return report
+            header_matches_frame = (
+                report.header_width == report.frame_width and report.header_height == report.frame_height
+            ) or (report.frame_width == 0 and report.frame_height == 0)
+
+    # Attempt 1b: Lossless H.264 POC -> MP4 `ctts` table rebuild when header resolution matches frame resolution
     if report.pts_inversions > 0 and header_matches_frame:
         _emit_merge_progress(0.985, "Đang phục hồi bảng timestamp B-frame (ctts/POC)...")
         if rebuild_mp4_ctts_from_h264_poc(output_path):
             rechecked = verify_mp4_sanity(output_path)
             rechecked.repaired_ctts = True
+            rechecked.repaired_header = did_patch_header
             _LAST_SANITY_REPORT_CTX.set(rechecked)
             if rechecked.ok:
                 return rechecked
