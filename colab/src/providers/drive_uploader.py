@@ -15,6 +15,7 @@ from typing import Any, Awaitable, Callable
 import httpx
 
 from ..config import RESERVE_DRIVE_BYTES
+from .terabox_uploader import TeraboxAuthError, TeraboxQuotaError, TeraboxUploader
 
 DRIVE_API = "https://www.googleapis.com/drive/v3"
 DRIVE_UPLOAD_API = "https://www.googleapis.com/upload/drive/v3"
@@ -181,6 +182,7 @@ class DriveAccount:
     id: str
     email: str = ""
     displayName: str = ""
+    provider: str = "drive"
     authMode: str = "oauth"
     priority: int = 1
     orderIndex: int = 0
@@ -197,6 +199,10 @@ class DriveAccount:
     apiKeys: dict[str, str] = field(default_factory=dict)
     authHeaders: dict[str, str] = field(default_factory=dict)
     authuser: str = "0"
+    regionHost: str = ""
+    regionPrefix: str = ""
+    bdstoken: str = ""
+    jstoken: str = ""
     status: str = "OK"  # OK | DAILY_LIMIT | QUOTA_FULL | RELOGIN_REQUIRED
     dailyLimitUntil: float = 0.0  # epoch seconds
     dailyUploadedBytes: int = 0
@@ -258,6 +264,7 @@ class DriveAccountPool:
                 id=aid,
                 email=str(item.get("email") or ""),
                 displayName=str(item.get("displayName") or ""),
+                provider=str(item.get("provider") or (prev.provider if prev else "drive") or "drive"),
                 authMode=str(item.get("authMode") or "oauth"),
                 priority=prio,
                 orderIndex=idx,
@@ -274,6 +281,10 @@ class DriveAccountPool:
                 apiKeys=dict(item.get("apiKeys") or (prev.apiKeys if prev else {}) or {}),
                 authHeaders=dict(item.get("authHeaders") or (prev.authHeaders if prev else {}) or {}),
                 authuser=str(item.get("authuser") or "0"),
+                regionHost=str(item.get("regionHost") or (prev.regionHost if prev else "") or ""),
+                regionPrefix=str(item.get("regionPrefix") or (prev.regionPrefix if prev else "") or ""),
+                bdstoken=str(item.get("bdstoken") or (prev.bdstoken if prev else "") or ""),
+                jstoken=str(item.get("jstoken") or (prev.jstoken if prev else "") or ""),
                 status=incoming_status,
                 dailyLimitUntil=daily_until,
                 dailyUploadedBytes=max(prev_daily_bytes, inc_daily_bytes),
@@ -388,6 +399,7 @@ class DriveUploader:
         self._folder_cache: dict[tuple[str, str, str], str] = {}
         self._folder_locks: dict[tuple[str, str, str], asyncio.Lock] = {}
         self._refresh_locks: dict[str, asyncio.Lock] = {}
+        self._terabox = TeraboxUploader()
         self._io_executor = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="drive-io")
         limits = httpx.Limits(max_connections=64, max_keepalive_connections=16, keepalive_expiry=20.0)
         transport: httpx.AsyncBaseTransport | None = None
@@ -605,6 +617,20 @@ class DriveUploader:
     ) -> dict[str, Any]:
         if not local_path.is_file():
             raise FileNotFoundError(f"Local file not found: {local_path}")
+        if getattr(acc, "provider", "drive") == "terabox":
+            try:
+                return await self._terabox.upload_file(
+                    acc,
+                    local_path,
+                    drive_relative_dir,
+                    remote_name=remote_name,
+                    replace_existing=replace_existing,
+                    progress_cb=progress_cb,
+                )
+            except TeraboxQuotaError as tb_q:
+                raise DriveQuotaExceededError(acc.id, str(tb_q)) from tb_q
+            except TeraboxAuthError as tb_a:
+                raise DriveAuthExpiredError(acc.id, str(tb_a)) from tb_a
         parent_id = str(target_folder_id).strip() or await self.ensure_folder_path(acc, drive_relative_dir)
         name = remote_name or local_path.name
         size = local_path.stat().st_size
@@ -1023,6 +1049,8 @@ class DriveUploader:
                 current_pref = ""
 
     async def list_manifest_files(self, acc: DriveAccount, *, page_size: int = 100) -> list[dict[str, Any]]:
+        if getattr(acc, "provider", "drive") == "terabox":
+            return await self._terabox.list_manifest_files(acc)
         if acc.authMode == "web_session":
             key = self._web_key(acc)
             q = "title='_session_manifest.json' and trashed = false"
@@ -1061,6 +1089,8 @@ class DriveUploader:
         return list(resp.json().get("files") or [])
 
     async def read_json_file(self, acc: DriveAccount, file_id: str) -> dict[str, Any]:
+        if getattr(acc, "provider", "drive") == "terabox":
+            return await self._terabox.read_json_file(acc, file_id)
         if acc.authMode == "web_session":
             key = self._web_key(acc)
             resp = await self._client.get(
@@ -1087,6 +1117,8 @@ class DriveUploader:
         *,
         progress_cb: Callable[[int, int], Awaitable[None]] | None = None,
     ) -> Path:
+        if getattr(acc, "provider", "drive") == "terabox":
+            return await self._terabox.download_file(acc, file_id, dest_path, progress_cb=progress_cb)
         dest_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = dest_path.with_suffix(dest_path.suffix + ".part")
         url = (
@@ -1173,6 +1205,11 @@ class DriveUploader:
     async def delete_file(self, acc: DriveAccount, file_id: str) -> bool:
         if not file_id:
             return False
+        if getattr(acc, "provider", "drive") == "terabox":
+            try:
+                return await self._terabox.delete_file(acc, file_id)
+            except Exception:
+                return False
         try:
             if acc.authMode == "web_session":
                 resp = await self._client.delete(
@@ -1819,9 +1856,14 @@ class DriveUploader:
                     "partCount": len(norm_parts),
                     "totalSizeBytes": sum(p["size"] for p in norm_parts),
                     "mergedFullFile": merged_full,
+                    "provider": getattr(acc, "provider", "drive"),
                     "driveAccountId": str(data.get("active_drive_account_id") or acc.id),
                     "driveAccountEmail": str(data.get("active_drive_email") or acc.email),
-                    "driveFolderUrl": f"https://drive.google.com/drive/folders/{active_fid}" if active_fid else "",
+                    "driveFolderUrl": (
+                        f"{(acc.regionHost or 'https://www.terabox.com').rstrip('/')}/main?category=all&path={active_fid}"
+                        if getattr(acc, "provider", "drive") == "terabox" and active_fid
+                        else (f"https://drive.google.com/drive/folders/{active_fid}" if active_fid else "")
+                    ),
                     "manifestFileId": fid,
                 }
                 prev = sessions_by_id.get(sid)

@@ -1,0 +1,505 @@
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import mimetypes
+import re
+import time
+import zlib
+from pathlib import Path, PurePosixPath
+from typing import Any, Awaitable, Callable
+from urllib.parse import quote, urlparse, urlunparse
+
+import httpx
+
+from ..config import DRIVE_ROOT_FOLDER
+
+DEFAULT_HOST = "https://www.terabox.com"
+VALIDATION_HOSTS = (
+    "https://www.terabox.com",
+    "https://www.1024terabox.com",
+    "https://www.terabox.app",
+    "https://dm.terabox.com",
+    "https://dm.terabox.app",
+)
+CHROME_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+)
+CONST_PARAMS = {"app_id": "250528", "web": "1", "channel": "dubox", "clienttype": "0"}
+UPLOAD_PART_SIZE = 4 * 1024 * 1024
+LOCATE_TTL = 600.0
+UPLOAD_CONCURRENCY = 16
+JS_PATTERNS = (
+    r"fn%28%22([0-9A-Fa-f]+)%22%29",
+    r'"jsToken"\s*:\s*"([0-9A-Fa-f]+)"',
+    r"jsToken['\"]?\s*[:=]\s*['\"]([0-9A-Fa-f]+)['\"]",
+)
+BD_PATTERNS = (
+    r'"bdstoken"\s*:\s*"([0-9a-f]{32})"',
+    r"bdstoken['\"]?\s*[:=]\s*['\"]([0-9a-f]{32})['\"]",
+)
+RELOGIN_ERRNOS = {111, -62, 6, -6, 4000023}
+QUOTA_ERRNOS = {11, -11, 31024}
+TOKEN_EXPIRED_ERRNOS = {4000020, 4000023, 450016}
+DLINK_SUFFIXES = ("terabox.com", "nephobox.com")
+DLINK_PREFIXES = ("dm", "kul")
+
+
+class TeraboxQuotaError(RuntimeError):
+    pass
+
+
+class TeraboxAuthError(RuntimeError):
+    pass
+
+
+def _first_match(patterns: tuple[str, ...], text: str) -> str:
+    for pat in patterns:
+        m = re.search(pat, text or "")
+        if m:
+            return m.group(1)
+    return ""
+
+
+def _dlink_candidates(dlink: str, entry: dict[str, Any] | None = None) -> list[str]:
+    parsed = urlparse(dlink)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return [dlink] if dlink else []
+    out = [dlink]
+
+    def add(host: str) -> None:
+        host = host.strip().lower().rstrip(".")
+        if not host or not any(host == s or host.endswith("." + s) for s in DLINK_SUFFIXES):
+            return
+        mirrored = urlunparse((parsed.scheme, host, parsed.path, parsed.params, parsed.query, parsed.fragment))
+        if mirrored not in out:
+            out.append(mirrored)
+
+    prefix, _, suffix = parsed.netloc.lower().partition(".")
+    if not any(suffix == s or suffix.endswith("." + s) for s in DLINK_SUFFIXES):
+        suffix = "terabox.com"
+    src = str((entry or {}).get("src_location") or "").strip().lower()
+    if src and src.replace("-", "").isalnum():
+        for hs in dict.fromkeys([suffix, *DLINK_SUFFIXES]):
+            add(f"{src}-d.{hs}")
+    for hs in dict.fromkeys([suffix, *DLINK_SUFFIXES]):
+        for hp in dict.fromkeys([prefix.removesuffix("-d"), *DLINK_PREFIXES]):
+            if hp:
+                add(f"{hp}-d.{hs}")
+    return out
+
+
+def _compute_hashes(path: Path) -> dict[str, Any]:
+    file_hash = hashlib.md5()
+    slice_hash = hashlib.md5()
+    crc = 0
+    chunks: list[str] = []
+    left = 256 * 1024
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(UPLOAD_PART_SIZE), b""):
+            file_hash.update(chunk)
+            crc = zlib.crc32(chunk, crc)
+            if left > 0:
+                take = min(left, len(chunk))
+                slice_hash.update(chunk[:take])
+                left -= take
+            chunks.append(hashlib.md5(chunk).hexdigest())
+    if not chunks:
+        chunks.append(hashlib.md5(b"").hexdigest())
+    return {
+        "file": file_hash.hexdigest(),
+        "slice": slice_hash.hexdigest(),
+        "crc32": crc & 0xFFFFFFFF,
+        "chunks": chunks,
+    }
+
+
+def _read_part(path: Path, idx: int, part_size: int) -> bytes:
+    with path.open("rb") as fh:
+        fh.seek(idx * UPLOAD_PART_SIZE)
+        return fh.read(part_size)
+
+
+class TeraboxUploader:
+    """Async TeraBox client for Colab (ported from VaultBox/colab/src/providers/terabox.py)."""
+
+    def __init__(self) -> None:
+        self._locate_cache: dict[str, tuple[list[str], float]] = {}
+        self._folder_cache: set[str] = set()
+
+    def _base(self, acc: Any) -> str:
+        return (getattr(acc, "regionHost", "") or DEFAULT_HOST).rstrip("/")
+
+    def _cookies(self, acc: Any) -> dict[str, str]:
+        return dict(getattr(acc, "cookies", {}) or {})
+
+    def _headers(self, acc: Any, extra: dict[str, str] | None = None) -> dict[str, str]:
+        base = self._base(acc)
+        h = {
+            "User-Agent": CHROME_UA,
+            "Referer": f"{base}/",
+            "Accept": "application/json, text/plain, */*",
+        }
+        if extra:
+            h.update(extra)
+        return h
+
+    def _check_errno(self, payload: dict[str, Any], ctx: str) -> None:
+        raw = payload.get("errno") if payload.get("errno") is not None else payload.get("error_code")
+        if raw in (None, 0, "0"):
+            return
+        errno = int(raw)
+        msg = payload.get("errmsg") or payload.get("error_msg") or payload.get("show_msg") or f"errno={errno}"
+        if errno in RELOGIN_ERRNOS:
+            raise TeraboxAuthError(f"{ctx}: phiên TeraBox hết hạn ({msg})")
+        if errno in QUOTA_ERRNOS:
+            raise TeraboxQuotaError(f"{ctx}: hết dung lượng TeraBox ({msg})")
+        raise RuntimeError(f"{ctx}: TeraBox error errno={errno} ({msg})")
+
+    async def _bootstrap_tokens(self, client: httpx.AsyncClient, acc: Any, *, force: bool = False) -> None:
+        if not force and getattr(acc, "jstoken", ""):
+            return
+        base = self._base(acc)
+        resp = await client.get(
+            f"{base}/main?category=all",
+            headers={"User-Agent": CHROME_UA, "Referer": f"{base}/", "Accept": "text/html,*/*"},
+            follow_redirects=True,
+        )
+        js = _first_match(JS_PATTERNS, resp.text)
+        bds = _first_match(BD_PATTERNS, resp.text)
+        if js:
+            acc.jstoken = js
+        if bds:
+            acc.bdstoken = bds
+        if not getattr(acc, "jstoken", ""):
+            raise TeraboxAuthError("Không lấy được jsToken từ TeraBox (cookie ndus có thể đã hết hạn).")
+
+    async def ensure_folder_path(self, acc: Any, relative_dir: str, root_folder: str = DRIVE_ROOT_FOLDER) -> str:
+        segments = [root_folder, *[s.strip() for s in str(relative_dir or "").split("/") if s.strip()]]
+        base = self._base(acc)
+        cur = ""
+        async with httpx.AsyncClient(cookies=self._cookies(acc), timeout=httpx.Timeout(30.0, connect=15.0)) as client:
+            await self._bootstrap_tokens(client, acc)
+            for seg in segments:
+                cur = f"{cur}/{seg}"
+                cache_key = f"{acc.id}:{cur}"
+                if cache_key in self._folder_cache:
+                    continue
+                for attempt in range(2):
+                    resp = await client.post(
+                        f"{base}/api/create",
+                        params={**CONST_PARAMS, "a": "commit", "jsToken": acc.jstoken},
+                        data={"path": cur, "isdir": "1", "block_list": "[]"},
+                        headers=self._headers(acc, {"Content-Type": "application/x-www-form-urlencoded"}),
+                    )
+                    payload = resp.json()
+                    errno = payload.get("errno")
+                    if errno == -8:
+                        break
+                    if errno is not None and int(errno) in TOKEN_EXPIRED_ERRNOS and attempt == 0:
+                        await self._bootstrap_tokens(client, acc, force=True)
+                        continue
+                    self._check_errno(payload, f"mkdir({cur})")
+                    break
+                self._folder_cache.add(cache_key)
+        return cur or "/"
+
+    async def _locate_upload_hosts(self, client: httpx.AsyncClient, acc: Any) -> list[str]:
+        base = self._base(acc)
+        cached = self._locate_cache.get(base)
+        if cached and cached[1] > time.time():
+            return cached[0]
+        hosts = ["https://d.terabox.com", "https://dm-d.terabox.com"]
+        for host in hosts:
+            try:
+                resp = await client.get(
+                    f"{host}/rest/2.0/pcs/file",
+                    params={"method": "locateupload"},
+                    headers=self._headers(acc, {"Referer": f"{base}/main?category=all"}),
+                )
+                payload = resp.json()
+                hv = payload.get("host")
+                if hv:
+                    res = [f"https://{str(hv).removeprefix('https://').removeprefix('http://').strip('/')}"]
+                    self._locate_cache[base] = (res, time.time() + LOCATE_TTL)
+                    return res
+                servers = [str(s) for s in (payload.get("server") or []) if s]
+                if servers:
+                    res = [f"https://{s.removeprefix('https://').removeprefix('http://').strip('/')}" for s in servers]
+                    self._locate_cache[base] = (res, time.time() + LOCATE_TTL)
+                    return res
+            except Exception:
+                continue
+        return ["https://dm1-cdata.terabox.com", "https://dm2-cdata.terabox.com", "https://kul-cdata.terabox.com"]
+
+    async def upload_file(
+        self,
+        acc: Any,
+        local_path: Path,
+        relative_dir: str,
+        *,
+        remote_name: str | None = None,
+        replace_existing: bool = False,
+        progress_cb: Callable[[int, int], Awaitable[None]] | None = None,
+    ) -> dict[str, Any]:
+        name = remote_name or local_path.name
+        size = local_path.stat().st_size
+        folder_path = await self.ensure_folder_path(acc, relative_dir)
+        remote_path = f"{folder_path.rstrip('/')}/{name}"
+        rtype = "3" if replace_existing else "2"
+        hashes = await asyncio.to_thread(_compute_hashes, local_path)
+        block_list = hashes["chunks"]
+        base = self._base(acc)
+
+        async with httpx.AsyncClient(
+            cookies=self._cookies(acc),
+            timeout=httpx.Timeout(None, connect=30.0),
+            headers={"User-Agent": CHROME_UA},
+        ) as client:
+            await self._bootstrap_tokens(client, acc)
+            pre: dict[str, Any] = {}
+            for attempt in range(2):
+                resp = await client.post(
+                    f"{base}/api/precreate",
+                    params={**CONST_PARAMS, "jsToken": acc.jstoken},
+                    data={
+                        "path": remote_path,
+                        "autoinit": "1",
+                        "target_path": folder_path,
+                        "block_list": json.dumps(block_list),
+                        "size": str(size),
+                        "rtype": rtype,
+                        "file_limit_switch_v34": "true",
+                        "g_identity": "",
+                        "local_mtime": "0",
+                        "content-md5": hashes["file"],
+                        "slice-md5": hashes["slice"],
+                        "content-crc32": str(hashes["crc32"]),
+                    },
+                    headers=self._headers(acc, {"Content-Type": "application/x-www-form-urlencoded"}),
+                )
+                pre = resp.json()
+                errno = pre.get("errno")
+                if errno is not None and int(errno) in TOKEN_EXPIRED_ERRNOS and attempt == 0:
+                    await self._bootstrap_tokens(client, acc, force=True)
+                    continue
+                self._check_errno(pre, f"precreate({remote_path})")
+                break
+
+            upload_id = str(pre.get("uploadid") or pre.get("upload_id") or "")
+            if not upload_id:
+                raise RuntimeError(f"TeraBox precreate không trả về uploadid: {pre}")
+
+            part_sizes = [0] if size == 0 else [min(UPLOAD_PART_SIZE, size - off) for off in range(0, size, UPLOAD_PART_SIZE)]
+            mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
+            upload_hosts = await self._locate_upload_hosts(client, acc)
+
+            uploaded_ok = False
+            last_err: Exception | None = None
+            for uhost in upload_hosts:
+                for conc in (UPLOAD_CONCURRENCY, 8, 4, 2, 1):
+                    try:
+                        sem = asyncio.Semaphore(conc)
+                        prog_lock = asyncio.Lock()
+                        done_bytes = 0
+
+                        async def run_part(idx: int, psize: int) -> None:
+                            nonlocal done_bytes
+                            async with sem:
+                                data = await asyncio.to_thread(_read_part, local_path, idx, psize)
+                                for attempt in range(3):
+                                    try:
+                                        r = await client.post(
+                                            f"{uhost}/rest/2.0/pcs/superfile2",
+                                            params={
+                                                "method": "upload",
+                                                **CONST_PARAMS,
+                                                "path": remote_path,
+                                                "uploadid": upload_id,
+                                                "partseq": str(idx),
+                                            },
+                                            files={"file": ("blob", data, mime)},
+                                            headers={"Origin": base, "Referer": f"{base}/"},
+                                        )
+                                        r.raise_for_status()
+                                        p = r.json()
+                                        self._check_errno(p, f"superfile2 part {idx}")
+                                        if progress_cb:
+                                            async with prog_lock:
+                                                done_bytes += psize
+                                                await progress_cb(done_bytes, size)
+                                        return
+                                    except Exception as exc:
+                                        if attempt >= 2:
+                                            raise
+                                        await asyncio.sleep(0.5 * (attempt + 1))
+
+                        await asyncio.gather(*(run_part(i, ps) for i, ps in enumerate(part_sizes)))
+                        uploaded_ok = True
+                        break
+                    except Exception as exc:
+                        last_err = exc
+                        continue
+                if uploaded_ok:
+                    break
+
+            if not uploaded_ok:
+                raise last_err or RuntimeError(f"TeraBox upload thất bại cho {remote_path}")
+
+            commit_resp = await client.post(
+                f"{base}/api/create",
+                params={**CONST_PARAMS, "a": "commit", "jsToken": acc.jstoken},
+                data={
+                    "path": remote_path,
+                    "size": str(size),
+                    "isdir": "0",
+                    "uploadid": upload_id,
+                    "target_path": folder_path,
+                    "block_list": json.dumps(block_list),
+                    "content-md5": hashes["file"],
+                    "slice-md5": hashes["slice"],
+                    "content-crc32": str(hashes["crc32"]),
+                    "rtype": rtype,
+                    "local_mtime": "0",
+                },
+                headers=self._headers(acc, {"Content-Type": "application/x-www-form-urlencoded"}),
+            )
+            created = commit_resp.json()
+            self._check_errno(created, f"commit({remote_path})")
+
+        return {
+            "id": remote_path,
+            "fileId": remote_path,
+            "remotePath": remote_path,
+            "provider": "terabox",
+            "name": name,
+            "size": size,
+            "webViewLink": f"{base}/main?category=all&path={quote(folder_path)}",
+            "driveFolderId": folder_path,
+            "driveAccountId": acc.id,
+            "driveAccountEmail": acc.email or acc.displayName,
+        }
+
+    async def get_dlink(self, acc: Any, remote_path: str) -> dict[str, Any]:
+        base = self._base(acc)
+        async with httpx.AsyncClient(cookies=self._cookies(acc), timeout=httpx.Timeout(30.0, connect=15.0)) as client:
+            resp = await client.get(
+                f"{base}/api/filemetas",
+                params={**CONST_PARAMS, "target": json.dumps([remote_path]), "dlink": "1"},
+                headers=self._headers(acc),
+            )
+            payload = resp.json()
+            self._check_errno(payload, f"filemetas({remote_path})")
+            info = list(payload.get("info") or [])
+            if not info or not info[0].get("dlink"):
+                raise RuntimeError(f"Không lấy được dlink TeraBox cho {remote_path}")
+            return info[0]
+
+    async def download_file(
+        self,
+        acc: Any,
+        remote_path: str,
+        dest_path: Path,
+        *,
+        progress_cb: Callable[[int, int], Awaitable[None]] | None = None,
+    ) -> Path:
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = dest_path.with_suffix(dest_path.suffix + ".part")
+        entry = await self.get_dlink(acc, remote_path)
+        candidates = _dlink_candidates(str(entry["dlink"]), entry)
+        base = self._base(acc)
+        last_err: Exception | None = None
+        async with httpx.AsyncClient(
+            cookies=self._cookies(acc),
+            timeout=httpx.Timeout(None, connect=30.0),
+            follow_redirects=True,
+        ) as client:
+            for url in candidates:
+                try:
+                    async with client.stream(
+                        "GET",
+                        url,
+                        headers={"User-Agent": CHROME_UA, "Referer": f"{base}/", "Accept": "*/*"},
+                    ) as resp:
+                        if resp.status_code >= 400:
+                            continue
+                        ctype = str(resp.headers.get("content-type") or "").lower()
+                        if "application/json" in ctype or "text/html" in ctype:
+                            continue
+                        total = int(resp.headers.get("content-length") or entry.get("size") or 0)
+                        done = 0
+                        with tmp_path.open("wb") as fh:
+                            async for chunk in resp.aiter_bytes(chunk_size=2 * 1024 * 1024):
+                                if not chunk:
+                                    continue
+                                fh.write(chunk)
+                                done += len(chunk)
+                                if progress_cb:
+                                    await progress_cb(done, total)
+                        if done > 0 and (total <= 0 or done >= total):
+                            tmp_path.replace(dest_path)
+                            return dest_path
+                except Exception as exc:
+                    last_err = exc
+                    tmp_path.unlink(missing_ok=True)
+        raise last_err or RuntimeError(f"Không thể tải {remote_path} từ TeraBox CDN")
+
+    async def read_json_file(self, acc: Any, remote_path: str) -> dict[str, Any]:
+        entry = await self.get_dlink(acc, remote_path)
+        base = self._base(acc)
+        async with httpx.AsyncClient(cookies=self._cookies(acc), timeout=httpx.Timeout(30.0, connect=15.0), follow_redirects=True) as client:
+            for url in _dlink_candidates(str(entry["dlink"]), entry):
+                try:
+                    resp = await client.get(url, headers={"User-Agent": CHROME_UA, "Referer": f"{base}/"})
+                    if resp.status_code < 400:
+                        return resp.json()
+                except Exception:
+                    continue
+        raise RuntimeError(f"Không đọc được JSON TeraBox: {remote_path}")
+
+    async def list_manifest_files(self, acc: Any, root_folder: str = DRIVE_ROOT_FOLDER) -> list[dict[str, Any]]:
+        base = self._base(acc)
+        manifests: list[dict[str, Any]] = []
+        stack = [f"/{root_folder.strip('/')}"]
+        visited = 0
+        async with httpx.AsyncClient(cookies=self._cookies(acc), timeout=httpx.Timeout(30.0, connect=15.0)) as client:
+            while stack and visited < 150:
+                cur_dir = stack.pop()
+                visited += 1
+                try:
+                    resp = await client.get(
+                        f"{base}/api/list",
+                        params={**CONST_PARAMS, "dir": cur_dir, "num": 200, "page": 1, "order": "time", "desc": 1},
+                        headers=self._headers(acc),
+                    )
+                    payload = resp.json()
+                    if payload.get("errno") not in (None, 0, "0"):
+                        continue
+                    for item in (payload.get("list") or []):
+                        p = str(item.get("path") or "")
+                        if int(item.get("isdir") or 0) == 1:
+                            if p:
+                                stack.append(p)
+                        elif str(item.get("server_filename") or "") == "_session_manifest.json":
+                            manifests.append({"id": p, "name": "_session_manifest.json", "dir": cur_dir})
+                except Exception:
+                    continue
+        return manifests
+
+    async def delete_file(self, acc: Any, remote_path: str) -> bool:
+        if not remote_path:
+            return False
+        base = self._base(acc)
+        async with httpx.AsyncClient(cookies=self._cookies(acc), timeout=httpx.Timeout(30.0, connect=15.0)) as client:
+            await self._bootstrap_tokens(client, acc)
+            resp = await client.post(
+                f"{base}/api/filemanager",
+                params={**CONST_PARAMS, "opera": "delete", "async": "2", "onnest": "fail", "jsToken": acc.jstoken},
+                data={"filelist": json.dumps([remote_path])},
+                headers=self._headers(acc, {"Content-Type": "application/x-www-form-urlencoded"}),
+            )
+            payload = resp.json()
+            self._check_errno(payload, f"delete({remote_path})")
+        return True
