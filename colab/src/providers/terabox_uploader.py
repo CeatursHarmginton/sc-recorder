@@ -176,7 +176,7 @@ class TeraboxUploader:
         if not getattr(acc, "jstoken", ""):
             raise TeraboxAuthError("Không lấy được jsToken từ TeraBox (cookie ndus có thể đã hết hạn).")
 
-    async ensure_folder_path(self, acc: Any, relative_dir: str, root_folder: str = DRIVE_ROOT_FOLDER) -> str:
+    async def ensure_folder_path(self, acc: Any, relative_dir: str, root_folder: str = DRIVE_ROOT_FOLDER) -> str:
         rel_parts = [s.strip() for s in str(relative_dir or "").split("/") if s.strip()]
         if rel_parts and rel_parts[0].lower() == str(root_folder or "").strip().lower():
             segments = rel_parts
