@@ -176,8 +176,12 @@ class TeraboxUploader:
         if not getattr(acc, "jstoken", ""):
             raise TeraboxAuthError("Không lấy được jsToken từ TeraBox (cookie ndus có thể đã hết hạn).")
 
-    async def ensure_folder_path(self, acc: Any, relative_dir: str, root_folder: str = DRIVE_ROOT_FOLDER) -> str:
-        segments = [root_folder, *[s.strip() for s in str(relative_dir or "").split("/") if s.strip()]]
+    async ensure_folder_path(self, acc: Any, relative_dir: str, root_folder: str = DRIVE_ROOT_FOLDER) -> str:
+        rel_parts = [s.strip() for s in str(relative_dir or "").split("/") if s.strip()]
+        if rel_parts and rel_parts[0].lower() == str(root_folder or "").strip().lower():
+            segments = rel_parts
+        else:
+            segments = [root_folder, *rel_parts] if root_folder else rel_parts
         base = self._base(acc)
         cur = ""
         async with httpx.AsyncClient(cookies=self._cookies(acc), timeout=httpx.Timeout(30.0, connect=15.0)) as client:
@@ -211,8 +215,19 @@ class TeraboxUploader:
         cached = self._locate_cache.get(base)
         if cached and cached[1] > time.time():
             return cached[0]
-        hosts = ["https://d.terabox.com", "https://dm-d.terabox.com"]
+        hosts: list[str] = []
+        try:
+            prefix = (urlparse(base).hostname or "").split(".", 1)[0]
+            if prefix and prefix != "www":
+                hosts.append(f"https://{prefix}-d.terabox.com")
+        except Exception:
+            pass
+        hosts.extend(["https://d.terabox.com", "https://dm-d.terabox.com"])
+        seen: set[str] = set()
         for host in hosts:
+            if host in seen:
+                continue
+            seen.add(host)
             try:
                 resp = await client.get(
                     f"{host}/rest/2.0/pcs/file",
@@ -220,16 +235,18 @@ class TeraboxUploader:
                     headers=self._headers(acc, {"Referer": f"{base}/main?category=all"}),
                 )
                 payload = resp.json()
+                collected: list[str] = []
                 hv = payload.get("host")
                 if hv:
-                    res = [f"https://{str(hv).removeprefix('https://').removeprefix('http://').strip('/')}"]
-                    self._locate_cache[base] = (res, time.time() + LOCATE_TTL)
-                    return res
-                servers = [str(s) for s in (payload.get("server") or []) if s]
-                if servers:
-                    res = [f"https://{s.removeprefix('https://').removeprefix('http://').strip('/')}" for s in servers]
-                    self._locate_cache[base] = (res, time.time() + LOCATE_TTL)
-                    return res
+                    collected.append(f"https://{str(hv).removeprefix('https://').removeprefix('http://').strip('/')}")
+                for s in (payload.get("server") or []):
+                    if s:
+                        u = f"https://{str(s).removeprefix('https://').removeprefix('http://').strip('/')}"
+                        if u not in collected:
+                            collected.append(u)
+                if collected:
+                    self._locate_cache[base] = (collected, time.time() + LOCATE_TTL)
+                    return collected
             except Exception:
                 continue
         return ["https://dm1-cdata.terabox.com", "https://dm2-cdata.terabox.com", "https://kul-cdata.terabox.com"]
