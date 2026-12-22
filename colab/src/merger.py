@@ -718,33 +718,87 @@ def _backfill_missing_audio_parts_in_place(
     return patched_paths
 
 
-def _normalize_parts_and_concat_mp4(
+def _select_dominant_video_resolution(
+    details: list[dict[str, Any]],
     valid_paths: list[Path],
-    output_path: Path,
-    preprobed_details: list[dict[str, Any]] | None = None,
-) -> Path:
+) -> tuple[int, int]:
     """
-    Tier 4 fallback when lossless concat fails (e.g. resolution/codec switch mid-stream
-    or corrupt timestamps/packets): normalize each part cleanly to uniform H.264/AAC MPEG-TS
-    then concatenate losslessly into +faststart MP4.
+    Pick the dominant `(width, height)` weighted by total duration (fallback: size)
+    so 1-2 outlier parts never force the main body to upscale or re-encode unnecessarily.
     """
-    details = preprobed_details if (preprobed_details and len(preprobed_details) == len(valid_paths)) else [
-        _probe_stream_details(p) for p in valid_paths
-    ]
-    total_in_bytes = sum((int(d.get("size") or 0) for d in details), 0)
-    max_w = max((int(d.get("width") or 0) for d in details), default=0)
-    max_h = max((int(d.get("height") or 0) for d in details), default=0)
+    weight_by_dim: dict[tuple[int, int], float] = {}
+    for d in details:
+        w = int(d.get("width") or 0)
+        h = int(d.get("height") or 0)
+        if w <= 0 or h <= 0:
+            continue
+        dur = float(d.get("duration") or 0.0)
+        sz_mb = float(d.get("size") or 0) / (1024.0 * 1024.0)
+        weight_by_dim[(w, h)] = weight_by_dim.get((w, h), 0.0) + max(dur, sz_mb, 1.0)
+
+    if weight_by_dim:
+        best_w, best_h = max(weight_by_dim.items(), key=lambda kv: (kv[1], kv[0][0] * kv[0][1]))[0]
+    else:
+        best_w = max((int(d.get("width") or 0) for d in details), default=0)
+        best_h = max((int(d.get("height") or 0) for d in details), default=0)
+
     if len(valid_paths) == 1 and details:
         mid_w, mid_h = _probe_mid_decoded_frame_resolution(valid_paths[0], float(details[0].get("duration") or 0.0))
-        if mid_w * mid_h > max_w * max_h:
-            max_w, max_h = mid_w, mid_h
-    target_w = max(2, (max_w // 2) * 2) if max_w > 0 else 1280
-    target_h = max(2, (max_h // 2) * 2) if max_h > 0 else 720
+        if mid_w * mid_h > best_w * best_h:
+            best_w, best_h = mid_w, mid_h
+
+    target_w = max(2, (best_w // 2) * 2) if best_w > 0 else 1280
+    target_h = max(2, (best_h // 2) * 2) if best_h > 0 else 720
     # Cap at 1920x1080 on CPU Colab to avoid OOM/timeout during emergency normalization
     if target_w > 1920 or target_h > 1080:
         scale_ratio = min(1920 / target_w, 1080 / target_h)
         target_w = max(2, (int(target_w * scale_ratio) // 2) * 2)
         target_h = max(2, (int(target_h * scale_ratio) // 2) * 2)
+    return target_w, target_h
+
+
+def _can_stream_copy_video_to_ts(d: dict[str, Any], target_w: int, target_h: int) -> bool:
+    """
+    Return True when a part's video stream already matches `(target_w, target_h)` H.264 yuv420p
+    and can be remuxed losslessly into MPEG-TS (`-c:v copy -bsf:v h264_mp4toannexb`) in ~0.1s
+    instead of spending minutes CPU-encoding with libx264!
+    """
+    if not d.get("readable", True) or not d.get("has_video", False):
+        return False
+    vcodec = str(d.get("video_codec") or "").lower()
+    if vcodec != "h264":
+        return False
+    w = int(d.get("width") or 0)
+    h = int(d.get("height") or 0)
+    if w != target_w or h != target_h:
+        return False
+    pfmt = str(d.get("pix_fmt") or "").strip().lower()
+    if pfmt and pfmt not in {"yuv420p", "yuvj420p"}:
+        return False
+    return True
+
+
+def _normalize_parts_and_concat_mp4(
+    valid_paths: list[Path],
+    output_path: Path,
+    preprobed_details: list[dict[str, Any]] | None = None,
+    *,
+    force_reencode_video: bool = False,
+) -> Path:
+    """
+    Tier 4 fallback when direct concat cannot run (e.g. resolution/SPS/codec switch mid-stream
+    or corrupt timestamps/packets):
+      - Parts already matching the dominant H.264 `(target_w, target_h)` yuv420p stream are
+        remuxed losslessly with `-c:v copy` (+ `h264_mp4toannexb` for MP4/MKV -> TS in-band SPS/PPS)
+        instead of re-encoding all parts on CPU!
+      - Only mismatched/corrupt parts are re-encoded with `libx264 -preset ultrafast`, then
+        concatenated losslessly into `+faststart` MP4.
+    """
+    details = preprobed_details if (preprobed_details and len(preprobed_details) == len(valid_paths)) else [
+        _probe_stream_details(p) for p in valid_paths
+    ]
+    total_in_bytes = sum((int(d.get("size") or 0) for d in details), 0)
+    target_w, target_h = _select_dominant_video_resolution(details, valid_paths)
 
     norm_dir = output_path.parent / f".norm_{output_path.stem}"
     norm_dir.mkdir(parents=True, exist_ok=True)
@@ -769,66 +823,112 @@ def _normalize_parts_and_concat_mp4(
             ts_out = norm_dir / f"norm_{idx:03d}.ts"
             has_audio = bool(d.get("has_audio", True))
             has_video = bool(d.get("has_video", True))
-            cmd = [
-                "ffmpeg",
-                "-y",
-                "-loglevel",
-                "error",
-                "-threads",
-                "0",
-                "-err_detect",
-                "ignore_err",
-                "-fflags",
-                "+genpts+discardcorrupt",
-                "-i",
-                str(src_p),
-            ]
-            if not has_audio:
-                cmd.extend(["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"])
-            cmd.extend([
-                "-vf",
-                vf_expr,
-                "-r",
-                "30",
-                "-c:v",
-                "libx264",
-                "-preset",
-                "superfast",
-                "-crf",
-                "22",
-                "-g",
-                "60",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "128k",
-                "-ar",
-                "48000",
-                "-ac",
-                "2",
-            ])
-            if not has_audio:
-                cmd.extend(["-map", "0:v:0", "-map", "1:a:0", "-shortest"])
-            elif has_video:
-                cmd.extend(["-map", "0:v:0", "-map", "0:a:0"])
-            cmd.extend(["-f", "mpegts", str(ts_out)])
+
+            can_copy_video = (not force_reencode_video) and _can_stream_copy_video_to_ts(d, target_w, target_h)
+            is_ts_src = src_p.suffix.lower() == ".ts"
+            audio_already_uniform = (
+                has_audio
+                and str(d.get("audio_codec") or "").lower() == "aac"
+                and int(d.get("sample_rate") or 0) == 48000
+                and int(d.get("channels") or 0) == 2
+            )
+
+            def _build_part_cmd(*, copy_video: bool) -> list[str]:
+                c = [
+                    "ffmpeg",
+                    "-y",
+                    "-loglevel",
+                    "error",
+                    "-threads",
+                    "0",
+                    "-err_detect",
+                    "ignore_err",
+                    "-fflags",
+                    "+genpts+discardcorrupt",
+                    "-i",
+                    str(src_p),
+                ]
+                if not has_audio:
+                    c.extend(["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"])
+                if copy_video:
+                    c.extend(["-c:v", "copy"])
+                    if not is_ts_src:
+                        c.extend(["-bsf:v", "h264_mp4toannexb"])
+                else:
+                    c.extend([
+                        "-vf",
+                        vf_expr,
+                        "-r",
+                        "30",
+                        "-c:v",
+                        "libx264",
+                        "-preset",
+                        "ultrafast",
+                        "-crf",
+                        "22",
+                        "-g",
+                        "60",
+                    ])
+                if audio_already_uniform and copy_video:
+                    c.extend(["-c:a", "copy"])
+                else:
+                    c.extend(["-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-ac", "2"])
+                if not has_audio:
+                    c.extend(["-map", "0:v:0", "-map", "1:a:0", "-shortest"])
+                elif has_video:
+                    c.extend(["-map", "0:v:0", "-map", "0:a:0"])
+                c.extend(["-f", "mpegts", str(ts_out)])
+                return c
+
             p_frac_start = 0.08 + 0.80 * ((idx - 1) / n_parts)
             p_frac_end = 0.08 + 0.80 * (idx / n_parts)
             try:
-                with _CPU_ENCODE_SEM:
-                    _run_ffmpeg_with_progress(
-                        cmd,
-                        f"Chuẩn hóa part {idx}/{len(valid_paths)} ({src_p.name})",
-                        base_label=f"Đang đồng bộ độ phân giải part {idx}/{len(valid_paths)} ({target_w}x{target_h})",
-                        output_path=ts_out,
-                        total_duration_sec=float(d.get("duration") or 0.0),
-                        total_input_bytes=int(d.get("size") or total_in_bytes),
-                        frac_start=p_frac_start,
-                        frac_end=p_frac_end,
-                        part_current=idx,
-                        part_total=len(valid_paths),
-                        has_faststart=False,
-                    )
+                if can_copy_video:
+                    try:
+                        _run_ffmpeg_with_progress(
+                            _build_part_cmd(copy_video=True),
+                            f"Đồng bộ luồng part {idx}/{len(valid_paths)} ({src_p.name})",
+                            base_label=f"Đang đồng bộ luồng (giữ nguyên video gốc) part {idx}/{len(valid_paths)} ({target_w}x{target_h})",
+                            output_path=ts_out,
+                            total_duration_sec=float(d.get("duration") or 0.0),
+                            total_input_bytes=int(d.get("size") or total_in_bytes),
+                            frac_start=p_frac_start,
+                            frac_end=p_frac_end,
+                            part_current=idx,
+                            part_total=len(valid_paths),
+                            has_faststart=False,
+                        )
+                    except Exception:
+                        ts_out.unlink(missing_ok=True)
+                        with _CPU_ENCODE_SEM:
+                            _run_ffmpeg_with_progress(
+                                _build_part_cmd(copy_video=False),
+                                f"Chuẩn hóa part {idx}/{len(valid_paths)} ({src_p.name})",
+                                base_label=f"Đang đồng bộ độ phân giải part {idx}/{len(valid_paths)} ({target_w}x{target_h})",
+                                output_path=ts_out,
+                                total_duration_sec=float(d.get("duration") or 0.0),
+                                total_input_bytes=int(d.get("size") or total_in_bytes),
+                                frac_start=p_frac_start,
+                                frac_end=p_frac_end,
+                                part_current=idx,
+                                part_total=len(valid_paths),
+                                has_faststart=False,
+                            )
+                else:
+                    with _CPU_ENCODE_SEM:
+                        _run_ffmpeg_with_progress(
+                            _build_part_cmd(copy_video=False),
+                            f"Chuẩn hóa part {idx}/{len(valid_paths)} ({src_p.name})",
+                            base_label=f"Đang đồng bộ độ phân giải part {idx}/{len(valid_paths)} ({target_w}x{target_h})",
+                            output_path=ts_out,
+                            total_duration_sec=float(d.get("duration") or 0.0),
+                            total_input_bytes=int(d.get("size") or total_in_bytes),
+                            frac_start=p_frac_start,
+                            frac_end=p_frac_end,
+                            part_current=idx,
+                            part_total=len(valid_paths),
+                            has_faststart=False,
+                        )
             except Exception as part_exc:
                 ts_out.unlink(missing_ok=True)
                 if len(valid_paths) == 1:
@@ -951,7 +1051,12 @@ def _enforce_post_merge_mp4_sanity(
     # Attempt 2: Full uniform normalization fallback if allowed and sources are available
     if allow_normalize_fallback and source_paths:
         output_path.unlink(missing_ok=True)
-        _normalize_parts_and_concat_mp4(source_paths, output_path, preprobed_details=source_details)
+        _normalize_parts_and_concat_mp4(
+            source_paths,
+            output_path,
+            preprobed_details=source_details,
+            force_reencode_video=True,
+        )
         norm_report = verify_mp4_sanity(output_path)
         _LAST_SANITY_REPORT_CTX.set(norm_report)
         if norm_report.ok:

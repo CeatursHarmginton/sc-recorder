@@ -245,6 +245,8 @@ async def test_recorder_preflight_skips_manifest_intro_via_live_start_index(tmp_
 
     sm = SmartSessionManager(base_sessions_dir=tmp_path / "sessions")
     mgr = RecordJobManager(session_manager=sm)
+    isolated_store = IntroFingerprintStore(db_path=tmp_path / "intro_drive_test.json")
+    mgr.intro_store = isolated_store
     hr._get_ffmpeg_hls_extra_args()
 
     async def fake_fetch_m3u8(_url: str, _hdrs: dict, _proxy: str = "") -> str:
@@ -635,6 +637,7 @@ def test_repair_legacy_broken_mp4_from_mkv_and_ts_restores_headers_and_uniform_b
     )
 
     _require_ffmpeg()
+    isolated_store = IntroFingerprintStore(db_path=tmp_path / "intro_repair_test.json")
     normalize_calls: list[bool] = []
     orig_norm = merger_mod._normalize_parts_and_concat_mp4
 
@@ -679,7 +682,7 @@ def test_repair_legacy_broken_mp4_from_mkv_and_ts_restores_headers_and_uniform_b
         for part_f in (intro_p, main1_p, main2_p):
             part_f.unlink()
 
-        clean_before, _ = is_mp4_already_clean(broken_mp4)
+        clean_before, _ = is_mp4_already_clean(broken_mp4, intro_store=isolated_store)
         assert clean_before is False
         assert read_mp4_box_video_dimensions(broken_mp4) == {
             "tkhd_width": 640,
@@ -691,7 +694,7 @@ def test_repair_legacy_broken_mp4_from_mkv_and_ts_restores_headers_and_uniform_b
         }
 
         repaired_mp4 = tmp_path / f"repaired_{ext[1:]}.mp4"
-        changed, status_code, rep = repair_mp4_file_lossless(broken_mp4, repaired_mp4)
+        changed, status_code, rep = repair_mp4_file_lossless(broken_mp4, repaired_mp4, intro_store=isolated_store)
         assert changed is True and status_code == "repaired"
         assert rep.ok is True
         assert normalize_calls == [], f"Repair from {ext} must be 100% lossless without libx264 re-encoding!"
@@ -704,7 +707,7 @@ def test_repair_legacy_broken_mp4_from_mkv_and_ts_restores_headers_and_uniform_b
             "avcc_width": 1920,
             "avcc_height": 1080,
         }
-        clean_after, _ = is_mp4_already_clean(repaired_mp4)
+        clean_after, _ = is_mp4_already_clean(repaired_mp4, intro_store=isolated_store)
         assert clean_after is True
 
         pts = _decode_all_frame_pts(repaired_mp4)
@@ -745,6 +748,8 @@ async def test_colab_drive_convert_job_repairs_broken_mp4_and_skips_upload_when_
 
     sm = SmartSessionManager(base_sessions_dir=tmp_path / "sessions")
     mgr = RecordJobManager(session_manager=sm)
+    isolated_store = IntroFingerprintStore(db_path=tmp_path / "intro_drive_test.json")
+    mgr.intro_store = isolated_store
     upload_calls: list[Path] = []
 
     async def fake_download(part_obj, dest_path: Path, **kwargs):
@@ -783,7 +788,7 @@ async def test_colab_drive_convert_job_repairs_broken_mp4_and_skips_upload_when_
     assert job1.status == "completed"
     assert len(upload_calls) == 1
     assert read_mp4_box_video_dimensions(drive_mp4)["tkhd_width"] == 1920
-    assert is_mp4_already_clean(drive_mp4)[0] is True
+    assert is_mp4_already_clean(drive_mp4, intro_store=isolated_store)[0] is True
 
     # Pass 2: Clicking Fix MP4 on the now-clean MP4 -> must detect alreadyClean and perform ZERO uploads!
     upload_calls.clear()
@@ -803,3 +808,69 @@ async def test_colab_drive_convert_job_repairs_broken_mp4_and_skips_upload_when_
     assert job2.status == "completed"
     assert job2.extra_view.get("alreadyClean") is True
     assert len(upload_calls) == 0, "Already-clean MP4 must skip re-uploading to preserve Google Drive quota!"
+
+
+def test_selective_normalization_copies_matching_1080p_parts_and_only_reencodes_outlier(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    """
+    When a long multi-part session hits heterogeneous stream fallback (e.g. 1 outlier 720p part
+    or an SPS/level shift between 1080p parts), `_normalize_parts_and_concat_mp4` MUST:
+      - Stream-copy (`-c:v copy`) all parts already matching dominant 1920x1080 H.264 yuv420p
+      - Only invoke `libx264` on the 1 outlier part
+      - Output a valid 1920x1080 +faststart MP4 passing `verify_mp4_sanity`.
+    """
+    _require_ffmpeg()
+
+    p1 = _encode_bpyramid_main_part(tmp_path / "p01_1080p.mkv", duration=2.0, freq=440, fmt="matroska")
+    # p02 is a genuine 1280x720 outlier dip in the middle of the stream
+    p2_720 = tmp_path / "p02_720p_outlier.mkv"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc=size=1280x720:rate=30:duration=1.5",
+            "-f", "lavfi", "-i", "sine=frequency=659:sample_rate=44100:duration=1.5",
+            "-pix_fmt", "yuv420p", "-c:v", "libx264", "-profile:v", "high", "-level:v", "3.1",
+            "-bf", "0", "-g", "30", "-c:a", "aac", "-b:a", "128k", str(p2_720),
+        ],
+        check=True,
+    )
+    # p03 is 1920x1080 H.264 yuv420p with a different SPS/level
+    p3_diff_sps = tmp_path / "p03_1080p_diff_sps.mkv"
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc=size=1920x1080:rate=30:duration=2.0",
+            "-f", "lavfi", "-i", "sine=frequency=554:sample_rate=48000:duration=2.0",
+            "-pix_fmt", "yuv420p", "-c:v", "libx264", "-profile:v", "high", "-level:v", "4.1",
+            "-bf", "3", "-x264-params", "b-pyramid=normal:sps-id=1", "-g", "30",
+            "-c:a", "aac", "-b:a", "128k", str(p3_diff_sps),
+        ],
+        check=True,
+    )
+    p4 = _encode_bpyramid_main_part(tmp_path / "p04_1080p.mkv", duration=2.0, freq=523, fmt="matroska")
+
+    recorded_cmds: list[list[str]] = []
+    orig_run = merger_mod._run_ffmpeg_with_progress
+
+    def spy_run(cmd, *args, **kwargs):
+        recorded_cmds.append(list(cmd))
+        return orig_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(merger_mod, "_run_ffmpeg_with_progress", spy_run)
+
+    out_mp4 = tmp_path / "hybrid_fast_merged.mp4"
+    concat_to_mp4([p1, p2_720, p3_diff_sps, p4], out_mp4, intro_store=IntroFingerprintStore(db_path=tmp_path / "intro.json"))
+
+    libx264_cmds = [c for c in recorded_cmds if "libx264" in c]
+    copy_video_ts_cmds = [c for c in recorded_cmds if "-c:v" in c and c[c.index("-c:v") + 1] == "copy"]
+    assert len(copy_video_ts_cmds) == 3, (
+        f"Expected all 3 matching 1080p parts to use -c:v copy, got {len(copy_video_ts_cmds)}; recorded={recorded_cmds}"
+    )
+    assert len(libx264_cmds) == 1, f"Expected only 1 outlier 720p part to use libx264, got {len(libx264_cmds)}"
+
+    rep = verify_mp4_sanity(out_mp4, check_start_frames=True)
+    assert rep.ok is True
+    assert (rep.header_width, rep.header_height) == (1920, 1080)
+    assert rep.pts_inversions == 0
