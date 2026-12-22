@@ -365,26 +365,34 @@ class TeraboxUploader:
             if not uploaded_ok:
                 raise last_err or RuntimeError(f"TeraBox upload thất bại cho {remote_path}")
 
-            commit_resp = await client.post(
-                f"{base}/api/create",
-                params={**CONST_PARAMS, "a": "commit", "jsToken": acc.jstoken},
-                data={
-                    "path": remote_path,
-                    "size": str(size),
-                    "isdir": "0",
-                    "uploadid": upload_id,
-                    "target_path": folder_path,
-                    "block_list": json.dumps(block_list),
-                    "content-md5": hashes["file"],
-                    "slice-md5": hashes["slice"],
-                    "content-crc32": str(hashes["crc32"]),
-                    "rtype": rtype,
-                    "local_mtime": "0",
-                },
-                headers=self._headers(acc, {"Content-Type": "application/x-www-form-urlencoded"}),
-            )
-            created = commit_resp.json()
-            self._check_errno(created, f"commit({remote_path})")
+            commit_resp = None
+            created: dict[str, Any] = {}
+            for c_attempt in range(2):
+                commit_resp = await client.post(
+                    f"{base}/api/create",
+                    params={**CONST_PARAMS, "a": "commit", "jsToken": acc.jstoken},
+                    data={
+                        "path": remote_path,
+                        "size": str(size),
+                        "isdir": "0",
+                        "uploadid": upload_id,
+                        "target_path": folder_path,
+                        "block_list": json.dumps(block_list),
+                        "content-md5": hashes["file"],
+                        "slice-md5": hashes["slice"],
+                        "content-crc32": str(hashes["crc32"]),
+                        "rtype": rtype,
+                        "local_mtime": "0",
+                    },
+                    headers=self._headers(acc, {"Content-Type": "application/x-www-form-urlencoded"}),
+                )
+                created = commit_resp.json()
+                c_errno = created.get("errno")
+                if c_errno is not None and int(c_errno) in TOKEN_EXPIRED_ERRNOS and c_attempt == 0:
+                    await self._bootstrap_tokens(client, acc, force=True)
+                    continue
+                self._check_errno(created, f"commit({remote_path})")
+                break
 
         return {
             "id": remote_path,
@@ -402,17 +410,23 @@ class TeraboxUploader:
     async def get_dlink(self, acc: Any, remote_path: str) -> dict[str, Any]:
         base = self._base(acc)
         async with httpx.AsyncClient(cookies=self._cookies(acc), timeout=httpx.Timeout(30.0, connect=15.0)) as client:
-            resp = await client.get(
-                f"{base}/api/filemetas",
-                params={**CONST_PARAMS, "target": json.dumps([remote_path]), "dlink": "1"},
-                headers=self._headers(acc),
-            )
-            payload = resp.json()
-            self._check_errno(payload, f"filemetas({remote_path})")
-            info = list(payload.get("info") or [])
-            if not info or not info[0].get("dlink"):
-                raise RuntimeError(f"Không lấy được dlink TeraBox cho {remote_path}")
-            return info[0]
+            for attempt in range(2):
+                resp = await client.get(
+                    f"{base}/api/filemetas",
+                    params={**CONST_PARAMS, "target": json.dumps([remote_path]), "dlink": "1"},
+                    headers=self._headers(acc),
+                )
+                payload = resp.json()
+                errno = payload.get("errno")
+                if errno is not None and int(errno) in TOKEN_EXPIRED_ERRNOS and attempt == 0:
+                    await self._bootstrap_tokens(client, acc, force=True)
+                    continue
+                self._check_errno(payload, f"filemetas({remote_path})")
+                info = list(payload.get("info") or [])
+                if not info or not info[0].get("dlink"):
+                    raise RuntimeError(f"Không lấy được dlink TeraBox cho {remote_path}")
+                return info[0]
+        raise RuntimeError(f"Không lấy được dlink TeraBox cho {remote_path}")
 
     async def download_file(
         self,
@@ -511,12 +525,18 @@ class TeraboxUploader:
         base = self._base(acc)
         async with httpx.AsyncClient(cookies=self._cookies(acc), timeout=httpx.Timeout(30.0, connect=15.0)) as client:
             await self._bootstrap_tokens(client, acc)
-            resp = await client.post(
-                f"{base}/api/filemanager",
-                params={**CONST_PARAMS, "opera": "delete", "async": "2", "onnest": "fail", "jsToken": acc.jstoken},
-                data={"filelist": json.dumps([remote_path])},
-                headers=self._headers(acc, {"Content-Type": "application/x-www-form-urlencoded"}),
-            )
-            payload = resp.json()
-            self._check_errno(payload, f"delete({remote_path})")
+            for attempt in range(2):
+                resp = await client.post(
+                    f"{base}/api/filemanager",
+                    params={**CONST_PARAMS, "opera": "delete", "async": "2", "onnest": "fail", "jsToken": acc.jstoken},
+                    data={"filelist": json.dumps([remote_path])},
+                    headers=self._headers(acc, {"Content-Type": "application/x-www-form-urlencoded"}),
+                )
+                payload = resp.json()
+                errno = payload.get("errno")
+                if errno is not None and int(errno) in TOKEN_EXPIRED_ERRNOS and attempt == 0:
+                    await self._bootstrap_tokens(client, acc, force=True)
+                    continue
+                self._check_errno(payload, f"delete({remote_path})")
+                break
         return True
