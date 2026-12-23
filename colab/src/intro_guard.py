@@ -1520,10 +1520,8 @@ def verify_mp4_sanity(
                 "ffprobe",
                 "-v",
                 "error",
-                "-select_streams",
-                "v:0",
                 "-show_entries",
-                "format=duration:stream=codec_name,width,height,has_b_frames",
+                "format=duration:stream=codec_type,codec_name,width,height,has_b_frames,start_time",
                 "-of",
                 "json",
                 str(mp4_path),
@@ -1540,13 +1538,21 @@ def verify_mp4_sanity(
                 error=f"ffprobe header failed: {(hdr_res.stderr or '').strip()[:160]}",
             )
         hdr_json = json.loads(hdr_res.stdout or "{}")
-        v_streams = hdr_json.get("streams") or []
+        all_streams = hdr_json.get("streams") or []
+        v_streams = [s for s in all_streams if str(s.get("codec_type") or "").lower() == "video"]
+        a_streams = [s for s in all_streams if str(s.get("codec_type") or "").lower() == "audio"]
         if not v_streams:
             # Audio-only MP4 has no video ctts/header to check
             return Mp4SanityReport(ok=True, elapsed_ms=(time.monotonic() - t0) * 1000.0)
 
         hdr_w = int(v_streams[0].get("width") or 0)
         hdr_h = int(v_streams[0].get("height") or 0)
+        v_start_time = float(v_streams[0].get("start_time") or 0.0) if v_streams[0].get("start_time") is not None else 0.0
+        a_start_time = (
+            float(a_streams[0].get("start_time") or 0.0)
+            if (a_streams and a_streams[0].get("start_time") is not None)
+            else None
+        )
         dur = float((hdr_json.get("format") or {}).get("duration") or 0.0)
 
         # Seek ~65% into video (well past any leading intro bumper even on short 5s-35s clips);
@@ -1667,6 +1673,23 @@ def verify_mp4_sanity(
                 sample_pts=[round(x, 6) for x in pts_list[:12]],
                 elapsed_ms=elapsed_ms,
                 error=f"Sai MP4 Header resolution: {detail_lbl} != decoded mid-frame={frame_w}x{frame_h}",
+            )
+
+        if a_start_time is not None and abs(v_start_time - a_start_time) > 1.0:
+            return Mp4SanityReport(
+                ok=False,
+                header_width=eff_hdr_w,
+                header_height=eff_hdr_h,
+                frame_width=frame_w,
+                frame_height=frame_h,
+                checked_frames=len(pts_list),
+                pts_inversions=1,
+                sample_pts=[round(x, 6) for x in pts_list[:12]],
+                elapsed_ms=elapsed_ms,
+                error=(
+                    f"Lệch start_time Video/Audio ({v_start_time:.3f}s vs {a_start_time:.3f}s) "
+                    f"do ctts_delay quá lớn — gây đứng hình khi seek"
+                ),
             )
 
         inversions = 0
@@ -2586,11 +2609,27 @@ def rebuild_mp4_ctts_from_h264_poc(mp4_path: Path, output_path: Path | None = No
                     gops.append(cur_gop)
 
                 # 7. Map sorted POC rank within each GOP to clean display slots
-                #    (also repairing collapsed 1-tick `stts` B-frame bursts caused by legacy `+igndts` / MKV-to-MP4 muxing!)
+                #    (also repairing collapsed 1-tick `stts` B-frame bursts caused by legacy `+igndts` / MKV-to-MP4 muxing,
+                #     while NEVER letting a mid-GOP network stall inflate global `cts_delay` across the entire video!)
                 total_track_ticks = cur_dts
                 clean_dts = list(dts_list)
                 base_pts = [0] * sample_count
                 rebuilt_stts = False
+
+                sample_deltas = [
+                    dts_list[i + 1] - dts_list[i]
+                    for i in range(min(sample_count - 1, 500))
+                    if dts_list[i + 1] > dts_list[i]
+                ]
+                non_burst_deltas = sorted(d for d in sample_deltas if d >= 10)
+                if non_burst_deltas:
+                    global_med_delta = non_burst_deltas[len(non_burst_deltas) // 2]
+                elif sample_deltas:
+                    s_sd = sorted(sample_deltas)
+                    global_med_delta = s_sd[len(s_sd) // 2]
+                else:
+                    global_med_delta = max(1, int(round(total_track_ticks / max(1, sample_count))))
+                max_reorder_ticks = max(4, global_med_delta * 6)
 
                 for g_idx, gop in enumerate(gops):
                     k = len(gop)
@@ -2599,20 +2638,29 @@ def rebuild_mp4_ctts_from_h264_poc(mp4_path: Path, output_path: Path | None = No
                         dts_list[gops[g_idx + 1][0][0]] if (g_idx + 1 < len(gops)) else total_track_ticks
                     )
                     if g_end_ticks <= g_start_ticks:
-                        fallback_step = (
-                            max(1, int(round(total_track_ticks / sample_count))) if total_track_ticks > 0 else 1000
-                        )
-                        g_end_ticks = g_start_ticks + k * fallback_step
-                    g_span = g_end_ticks - g_start_ticks
-                    avg_d = g_span / max(1, k)
+                        g_end_ticks = g_start_ticks + k * global_med_delta
                     orig_deltas = [
                         dts_list[gop[j + 1][0]] - dts_list[gop[j][0]] for j in range(k - 1)
                     ]
-                    has_collapsed_burst = (k >= 3) and (avg_d >= 20.0) and any(
-                        d < avg_d * 0.15 for d in orig_deltas
+                    sorted_od = sorted(orig_deltas)
+                    gop_med_delta = sorted_od[len(sorted_od) // 2] if sorted_od else global_med_delta
+                    burst_thresh = max(2, int(max(gop_med_delta, global_med_delta) * 0.08))
+                    has_collapsed_burst = (
+                        k >= 3
+                        and max(gop_med_delta, global_med_delta) >= 20
+                        and any(d <= burst_thresh for d in orig_deltas)
                     )
                     if has_collapsed_burst:
                         rebuilt_stts = True
+                        # Cap trailing gap so a network stall between GOPs isn't smeared into frame timing
+                        last_gop_dts = dts_list[gop[-1][0]]
+                        raw_tail_gap = g_end_ticks - last_gop_dts
+                        eff_end = (
+                            last_gop_dts + min(raw_tail_gap, max(global_med_delta * 2, gop_med_delta * 2))
+                            if raw_tail_gap > max(global_med_delta * 4, 20)
+                            else g_end_ticks
+                        )
+                        g_span = max(k, eff_end - g_start_ticks)
                         for j, (s_idx, _poc) in enumerate(gop):
                             clean_dts[s_idx] = g_start_ticks + int(round(j * g_span / k))
                         gop_dts_slots = [g_start_ticks + int(round(r * g_span / k)) for r in range(k)]
@@ -2620,8 +2668,16 @@ def rebuild_mp4_ctts_from_h264_poc(mp4_path: Path, output_path: Path | None = No
                         gop_dts_slots = sorted(clean_dts[idx] for idx, _poc in gop)
 
                     ranked = sorted(gop, key=lambda item: (item[1], item[0]))
+                    prev_slot_pts: int | None = None
                     for rank, (s_idx, _poc) in enumerate(ranked):
-                        base_pts[s_idx] = gop_dts_slots[rank]
+                        slot_pts = gop_dts_slots[rank]
+                        min_allowed = clean_dts[s_idx] - max_reorder_ticks
+                        if slot_pts < min_allowed:
+                            slot_pts = min_allowed
+                        if prev_slot_pts is not None and slot_pts <= prev_slot_pts:
+                            slot_pts = prev_slot_pts + max(1, global_med_delta)
+                        base_pts[s_idx] = slot_pts
+                        prev_slot_pts = slot_pts
 
                 new_stts_box: bytes | None = None
                 if rebuilt_stts:

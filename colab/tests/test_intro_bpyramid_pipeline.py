@@ -874,3 +874,59 @@ def test_selective_normalization_copies_matching_1080p_parts_and_only_reencodes_
     assert rep.ok is True
     assert (rep.header_width, rep.header_height) == (1920, 1080)
     assert rep.pts_inversions == 0
+
+
+def test_poc_ctts_rebuild_does_not_inflate_global_delay_on_mid_gop_stall(tmp_path: Path) -> None:
+    """
+    Regression test for D:\\2026-12-15_21-26_Stripchat_f0702d.mp4 seek-freeze bug:
+    When a B-pyramid MP4 has a multi-second network stall (`stts` delta = 4.0s) in the middle of a GOP,
+    `rebuild_mp4_ctts_from_h264_poc` must NOT inflate global `cts_delay` across the entire video
+    (which pushed `video start_time` seconds ahead of `audio start_time` and froze video on every seek).
+    """
+    import struct
+    from src.intro_guard import _iter_mp4_boxes
+
+    _require_ffmpeg()
+    src_mp4 = _encode_bpyramid_main_part(tmp_path / "bpyr_stall.mp4", duration=3.0, width=1280, height=720, fmt="mp4")
+    raw = bytearray(src_mp4.read_bytes())
+    top = _iter_mp4_boxes(raw)
+    moov_b = next(b for b in top if b[0] == b"moov")
+    # Inject a 4-second `stts` stall inside GOP 1 (around sample #4) inside the video track
+    for btype, bs, ps, be in _iter_mp4_boxes(raw, moov_b[2], moov_b[3]):
+        if btype != b"trak":
+            continue
+        mdia = next(b for b in _iter_mp4_boxes(raw, ps, be) if b[0] == b"mdia")
+        hdlr = next(b for b in _iter_mp4_boxes(raw, mdia[2], mdia[3]) if b[0] == b"hdlr")
+        if raw[hdlr[2] + 8 : hdlr[2] + 12] != b"vide":
+            continue
+        minf = next(b for b in _iter_mp4_boxes(raw, mdia[2], mdia[3]) if b[0] == b"minf")
+        stbl = next(b for b in _iter_mp4_boxes(raw, minf[2], minf[3]) if b[0] == b"stbl")
+        stts = next(b for b in _iter_mp4_boxes(raw, stbl[2], stbl[3]) if b[0] == b"stts")
+        cnt = struct.unpack(">I", raw[stts[2] + 4 : stts[2] + 8])[0]
+        if cnt >= 1:
+            sc0, sd0 = struct.unpack(">II", raw[stts[2] + 8 : stts[2] + 16])
+            if sc0 >= 6:
+                new_entries = [(3, sd0), (1, sd0 * 120), (sc0 - 4, sd0)]
+                new_stts_body = struct.pack(">II", 0, len(new_entries)) + b"".join(
+                    struct.pack(">II", c, d) for c, d in new_entries
+                )
+                new_stts = struct.pack(">I4s", 8 + len(new_stts_body), b"stts") + new_stts_body
+                delta = len(new_stts) - (stts[3] - stts[1])
+                raw[stts[1] : stts[3]] = new_stts
+                # Update parent box sizes (stbl, minf, mdia, trak, moov) + shift stco if moov < mdat
+                for box_start in (stbl[1], minf[1], mdia[1], bs, moov_b[1]):
+                    old_sz = struct.unpack(">I", raw[box_start : box_start + 4])[0]
+                    struct.pack_into(">I", raw, box_start, old_sz + delta)
+                src_mp4.write_bytes(bytes(raw))
+                from src.intro_guard import _shift_chunk_offsets_in_moov
+                new_raw = src_mp4.read_bytes()
+                mb = next(b for b in _iter_mp4_boxes(new_raw) if b[0] == b"moov")
+                mdb = next(b for b in _iter_mp4_boxes(new_raw) if b[0] == b"mdat")
+                if mb[1] < mdb[1]:
+                    shifted = _shift_chunk_offsets_in_moov(new_raw[mb[1] : mb[3]], delta)
+                    src_mp4.write_bytes(new_raw[: mb[1]] + shifted + new_raw[mb[3] :])
+        break
+
+    assert rebuild_mp4_ctts_from_h264_poc(src_mp4) is True
+    rep = verify_mp4_sanity(src_mp4, check_start_frames=True)
+    assert rep.ok is True, f"Expected clean A/V start_time & monotonic PTS after stall repair, got: {rep.error}"
