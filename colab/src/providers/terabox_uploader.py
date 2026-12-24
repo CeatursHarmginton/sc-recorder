@@ -134,6 +134,7 @@ class TeraboxUploader:
     def __init__(self) -> None:
         self._locate_cache: dict[str, tuple[list[str], float]] = {}
         self._folder_cache: set[str] = set()
+        self._ready_accounts: set[str] = set()
 
     def _base(self, acc: Any) -> str:
         return (getattr(acc, "regionHost", "") or DEFAULT_HOST).rstrip("/")
@@ -141,16 +142,59 @@ class TeraboxUploader:
     def _cookies(self, acc: Any) -> dict[str, str]:
         return dict(getattr(acc, "cookies", {}) or {})
 
+    def _remember_cookies(self, acc: Any, resp: Any) -> None:
+        rc = getattr(resp, "cookies", None)
+        if not rc:
+            return
+        cur = getattr(acc, "cookies", None)
+        if not isinstance(cur, dict):
+            cur = {}
+            acc.cookies = cur
+        for k, v in rc.items():
+            if k and v:
+                cur[k] = v
+
     def _headers(self, acc: Any, extra: dict[str, str] | None = None) -> dict[str, str]:
         base = self._base(acc)
         h = {
             "User-Agent": CHROME_UA,
-            "Referer": f"{base}/",
+            "Referer": f"{base}/main?category=all",
             "Accept": "application/json, text/plain, */*",
+            "Accept-Language": "en-US,en;q=0.9",
+            "X-Requested-With": "XMLHttpRequest",
         }
         if extra:
             h.update(extra)
         return h
+
+    async def _ensure_ready(self, client: httpx.AsyncClient, acc: Any) -> None:
+        acc_id = str(getattr(acc, "id", "") or "")
+        if acc_id and acc_id in self._ready_accounts:
+            await self._bootstrap_tokens(client, acc)
+            return
+        cur_base = self._base(acc)
+        hosts = [cur_base, *[h for h in VALIDATION_HOSTS if h != cur_base]]
+        for host in hosts:
+            try:
+                params = dict(CONST_PARAMS)
+                if getattr(acc, "jstoken", ""):
+                    params["jsToken"] = acc.jstoken
+                resp = await client.get(
+                    f"{host}/passport/get_info",
+                    params=params,
+                    headers=self._headers(acc, {"Referer": f"{host}/main?category=all"}),
+                    timeout=15.0,
+                )
+                self._remember_cookies(acc, resp)
+                data = resp.json()
+                if isinstance(data, dict) and "data" in data:
+                    acc.regionHost = host
+                    break
+            except Exception:
+                continue
+        if acc_id:
+            self._ready_accounts.add(acc_id)
+        await self._bootstrap_tokens(client, acc)
 
     def _check_errno(self, payload: dict[str, Any], ctx: str) -> None:
         raw = payload.get("errno") if payload.get("errno") is not None else payload.get("error_code")
@@ -170,9 +214,10 @@ class TeraboxUploader:
         base = self._base(acc)
         resp = await client.get(
             f"{base}/main?category=all",
-            headers={"User-Agent": CHROME_UA, "Referer": f"{base}/", "Accept": "text/html,*/*"},
+            headers={"User-Agent": CHROME_UA, "Referer": f"{base}/", "Accept": "text/html,*/*", "Accept-Language": "en-US,en;q=0.9"},
             follow_redirects=True,
         )
+        self._remember_cookies(acc, resp)
         js = _first_match(JS_PATTERNS, resp.text)
         bds = _first_match(BD_PATTERNS, resp.text)
         if js:
@@ -239,8 +284,12 @@ class TeraboxUploader:
                 resp = await client.get(
                     f"{host}/rest/2.0/pcs/file",
                     params={"method": "locateupload", **CONST_PARAMS},
-                    headers=self._headers(acc, {"Referer": f"{base}/main?category=all"}),
+                    headers={
+                        **self._headers(acc, {"Referer": f"{base}/vietnamese/main?category=all"}),
+                        "Content-Type": "application/json;charset=UTF-8",
+                    },
                 )
+                self._remember_cookies(acc, resp)
                 payload = resp.json()
                 collected: list[str] = []
                 hv = payload.get("host")
@@ -261,6 +310,52 @@ class TeraboxUploader:
                 continue
         return list(FALLBACK_UPLOAD_HOSTS)
 
+    async def _precreate_upload(
+        self,
+        client: httpx.AsyncClient,
+        acc: Any,
+        remote_path: str,
+        folder_path: str,
+        size: int,
+        hashes: dict[str, Any],
+        rtype: str,
+    ) -> str:
+        base = self._base(acc)
+        pre: dict[str, Any] = {}
+        for attempt in range(2):
+            resp = await client.post(
+                f"{base}/api/precreate",
+                params={**CONST_PARAMS, "jsToken": acc.jstoken},
+                data={
+                    "path": remote_path,
+                    "autoinit": "1",
+                    "target_path": folder_path,
+                    "block_list": json.dumps(hashes["chunks"]),
+                    "size": str(size),
+                    "rtype": rtype,
+                    "file_limit_switch_v34": "true",
+                    "g_identity": "",
+                    "local_mtime": "0",
+                    "content-md5": hashes["file"],
+                    "slice-md5": hashes["slice"],
+                    "content-crc32": str(hashes["crc32"]),
+                },
+                headers=self._headers(acc, {"Content-Type": "application/x-www-form-urlencoded"}),
+            )
+            self._remember_cookies(acc, resp)
+            pre = resp.json()
+            errno = pre.get("errno")
+            if errno is not None and int(errno) in TOKEN_EXPIRED_ERRNOS and attempt == 0:
+                await self._bootstrap_tokens(client, acc, force=True)
+                continue
+            self._check_errno(pre, f"precreate({remote_path})")
+            break
+
+        upload_id = str(pre.get("uploadid") or pre.get("upload_id") or "")
+        if not upload_id:
+            raise RuntimeError(f"TeraBox precreate không trả về uploadid: {pre}")
+        return upload_id
+
     async def upload_file(
         self,
         acc: Any,
@@ -278,46 +373,16 @@ class TeraboxUploader:
         rtype = "3" if replace_existing else "2"
         hashes = await asyncio.to_thread(_compute_hashes, local_path)
         block_list = hashes["chunks"]
-        base = self._base(acc)
 
         async with httpx.AsyncClient(
             cookies=self._cookies(acc),
             timeout=httpx.Timeout(None, connect=30.0),
             headers={"User-Agent": CHROME_UA},
+            limits=httpx.Limits(max_connections=64, max_keepalive_connections=32),
         ) as client:
-            await self._bootstrap_tokens(client, acc)
-            pre: dict[str, Any] = {}
-            for attempt in range(2):
-                resp = await client.post(
-                    f"{base}/api/precreate",
-                    params={**CONST_PARAMS, "jsToken": acc.jstoken},
-                    data={
-                        "path": remote_path,
-                        "autoinit": "1",
-                        "target_path": folder_path,
-                        "block_list": json.dumps(block_list),
-                        "size": str(size),
-                        "rtype": rtype,
-                        "file_limit_switch_v34": "true",
-                        "g_identity": "",
-                        "local_mtime": "0",
-                        "content-md5": hashes["file"],
-                        "slice-md5": hashes["slice"],
-                        "content-crc32": str(hashes["crc32"]),
-                    },
-                    headers=self._headers(acc, {"Content-Type": "application/x-www-form-urlencoded"}),
-                )
-                pre = resp.json()
-                errno = pre.get("errno")
-                if errno is not None and int(errno) in TOKEN_EXPIRED_ERRNOS and attempt == 0:
-                    await self._bootstrap_tokens(client, acc, force=True)
-                    continue
-                self._check_errno(pre, f"precreate({remote_path})")
-                break
-
-            upload_id = str(pre.get("uploadid") or pre.get("upload_id") or "")
-            if not upload_id:
-                raise RuntimeError(f"TeraBox precreate không trả về uploadid: {pre}")
+            await self._ensure_ready(client, acc)
+            base = self._base(acc)
+            upload_id = await self._precreate_upload(client, acc, remote_path, folder_path, size, hashes, rtype)
 
             part_sizes = [0] if size == 0 else [min(UPLOAD_PART_SIZE, size - off) for off in range(0, size, UPLOAD_PART_SIZE)]
             upload_hosts = await self._locate_upload_hosts(client, acc)
@@ -325,7 +390,10 @@ class TeraboxUploader:
             uploaded_ok = False
             last_err: Exception | None = None
             for locate_pass in range(2):
-                for uhost in upload_hosts:
+                for host_idx, uhost in enumerate(upload_hosts):
+                    if locate_pass > 0 or host_idx > 0:
+                        # A different host will not accept the previous host's uploadid.
+                        upload_id = await self._precreate_upload(client, acc, remote_path, folder_path, size, hashes, rtype)
                     for conc in (UPLOAD_CONCURRENCY, 4, 2, 1):
                         try:
                             sem = asyncio.Semaphore(conc)
@@ -348,8 +416,9 @@ class TeraboxUploader:
                                                     "partseq": str(idx),
                                                 },
                                                 files={"file": ("blob", data, "application/octet-stream")},
-                                                headers=self._headers(acc, {"Origin": base}),
+                                                headers={"Origin": base, "Referer": f"{base}/"},
                                             )
+                                            self._remember_cookies(acc, r)
                                             r.raise_for_status()
                                             p = r.json()
                                             self._check_errno(p, f"superfile2 part {idx}")
@@ -469,7 +538,6 @@ class TeraboxUploader:
         dest_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = dest_path.with_suffix(dest_path.suffix + ".part")
         entry = await self.get_dlink(acc, remote_path)
-        candidates = _dlink_candidates(str(entry["dlink"]), entry)
         base = self._base(acc)
         last_err: Exception | None = None
         async with httpx.AsyncClient(
@@ -477,34 +545,42 @@ class TeraboxUploader:
             timeout=httpx.Timeout(None, connect=30.0),
             follow_redirects=True,
         ) as client:
-            for url in candidates:
-                try:
-                    async with client.stream(
-                        "GET",
-                        url,
-                        headers={"User-Agent": CHROME_UA, "Referer": f"{base}/", "Accept": "*/*"},
-                    ) as resp:
-                        if resp.status_code >= 400:
-                            continue
-                        ctype = str(resp.headers.get("content-type") or "").lower()
-                        if "application/json" in ctype or "text/html" in ctype:
-                            continue
-                        total = int(resp.headers.get("content-length") or entry.get("size") or 0)
-                        done = 0
-                        with tmp_path.open("wb") as fh:
-                            async for chunk in resp.aiter_bytes(chunk_size=2 * 1024 * 1024):
-                                if not chunk:
-                                    continue
-                                fh.write(chunk)
-                                done += len(chunk)
-                                if progress_cb:
-                                    await progress_cb(done, total)
-                        if done > 0 and (total <= 0 or done >= total):
-                            tmp_path.replace(dest_path)
-                            return dest_path
-                except Exception as exc:
-                    last_err = exc
-                    tmp_path.unlink(missing_ok=True)
+            for dl_round in range(2):
+                if dl_round > 0:
+                    await self._bootstrap_tokens(client, acc, force=True)
+                    entry = await self.get_dlink(acc, remote_path)
+                candidates = _dlink_candidates(str(entry["dlink"]), entry)
+                cookie_hdr = "; ".join(f"{k}={v}" for k, v in self._cookies(acc).items())
+                dl_headers = {
+                    "User-Agent": CHROME_UA,
+                    "Referer": f"{base}/",
+                    "Accept": "*/*",
+                    **({"Cookie": cookie_hdr} if cookie_hdr else {}),
+                }
+                for url in candidates:
+                    try:
+                        async with client.stream("GET", url, headers=dl_headers) as resp:
+                            if resp.status_code >= 400:
+                                continue
+                            ctype = str(resp.headers.get("content-type") or "").lower()
+                            if "application/json" in ctype or "text/html" in ctype:
+                                continue
+                            total = int(resp.headers.get("content-length") or entry.get("size") or 0)
+                            done = 0
+                            with tmp_path.open("wb") as fh:
+                                async for chunk in resp.aiter_bytes(chunk_size=2 * 1024 * 1024):
+                                    if not chunk:
+                                        continue
+                                    fh.write(chunk)
+                                    done += len(chunk)
+                                    if progress_cb:
+                                        await progress_cb(done, total)
+                            if done > 0 and (total <= 0 or done >= total):
+                                tmp_path.replace(dest_path)
+                                return dest_path
+                    except Exception as exc:
+                        last_err = exc
+                        tmp_path.unlink(missing_ok=True)
         raise last_err or RuntimeError(f"Không thể tải {remote_path} từ TeraBox CDN")
 
     async def read_json_file(self, acc: Any, remote_path: str) -> dict[str, Any]:
