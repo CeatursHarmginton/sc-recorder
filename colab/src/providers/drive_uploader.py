@@ -15,7 +15,7 @@ from typing import Any, Awaitable, Callable
 import httpx
 
 from ..config import RESERVE_DRIVE_BYTES
-from .terabox_uploader import TeraboxAuthError, TeraboxQuotaError, TeraboxUploader
+from .terabox_uploader import TeraboxAuthError, TeraboxFileSizeLimitError, TeraboxQuotaError, TeraboxUploader
 
 DRIVE_API = "https://www.googleapis.com/drive/v3"
 DRIVE_UPLOAD_API = "https://www.googleapis.com/upload/drive/v3"
@@ -86,6 +86,12 @@ class DriveQuotaExceededError(RuntimeError):
         super().__init__(message)
         self.account_id = account_id
         self.reason_code = reason_code
+
+
+class DriveFileSizeLimitError(RuntimeError):
+    def __init__(self, account_id: str, message: str = "Single file size limit exceeded") -> None:
+        super().__init__(message)
+        self.account_id = account_id
 
 
 class DriveDailyUploadLimitError(DriveQuotaExceededError):
@@ -629,6 +635,8 @@ class DriveUploader:
                 )
             except TeraboxQuotaError as tb_q:
                 raise DriveQuotaExceededError(acc.id, str(tb_q)) from tb_q
+            except TeraboxFileSizeLimitError as tb_fs:
+                raise DriveFileSizeLimitError(acc.id, str(tb_fs)) from tb_fs
             except TeraboxAuthError as tb_a:
                 raise DriveAuthExpiredError(acc.id, str(tb_a)) from tb_a
         parent_id = str(target_folder_id).strip() or await self.ensure_folder_path(acc, drive_relative_dir)
@@ -1022,6 +1030,20 @@ class DriveUploader:
                     )
                 if on_failover:
                     await on_failover(acc.id, next_acc.id if next_acc else "", "DAILY_LIMIT")
+                current_pref = ""
+            except DriveFileSizeLimitError as fs_err:
+                tried_ids.add(acc.id)
+                old_slot = pool.account_slot_number(acc.id)
+                next_acc = pool.pick_account(required_bytes=size, preferred_id="", exclude_ids=tried_ids)
+                next_slot = pool.account_slot_number(next_acc.id) if next_acc else 0
+                if on_log:
+                    next_desc = f"#{next_slot} ({next_acc.email or next_acc.id})" if next_acc else "hết tài khoản khả dụng"
+                    on_log(
+                        f"[Drive Pool] Tài khoản #{old_slot} ({acc.email or acc.id}) giới hạn dung lượng 1 file ({fs_err}). "
+                        f"Chuyển sang {next_desc}..."
+                    )
+                if on_failover:
+                    await on_failover(acc.id, next_acc.id if next_acc else "", "FILE_SIZE_LIMIT")
                 current_pref = ""
             except DriveQuotaExceededError as q_err:
                 tried_ids.add(acc.id)

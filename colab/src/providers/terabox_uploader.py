@@ -62,12 +62,17 @@ BD_PATTERNS = (
 )
 RELOGIN_ERRNOS = {111, -62, 6, -6, 4000023}
 QUOTA_ERRNOS = {11, -11, 31024}
+FILE_SIZE_LIMIT_ERRNOS = {58}
 TOKEN_EXPIRED_ERRNOS = {4000020, 4000023, 450016}
 DLINK_SUFFIXES = ("terabox.com", "nephobox.com")
 DLINK_PREFIXES = ("dm", "kul")
 
 
 class TeraboxQuotaError(RuntimeError):
+    pass
+
+
+class TeraboxFileSizeLimitError(RuntimeError):
     pass
 
 
@@ -250,6 +255,8 @@ class TeraboxUploader:
             raise TeraboxAuthError(f"{ctx}: phiên TeraBox hết hạn ({msg})")
         if errno in QUOTA_ERRNOS:
             raise TeraboxQuotaError(f"{ctx}: hết dung lượng TeraBox ({msg})")
+        if errno in FILE_SIZE_LIMIT_ERRNOS or "vip limit" in str(msg).lower():
+            raise TeraboxFileSizeLimitError(f"{ctx}: vượt giới hạn dung lượng 1 file của TeraBox Free ({msg})")
         raise RuntimeError(f"{ctx}: TeraBox error errno={errno} ({msg})")
 
     async def _bootstrap_tokens(self, client: httpx.AsyncClient, acc: Any, *, force: bool = False) -> None:

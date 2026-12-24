@@ -1846,6 +1846,59 @@ def test_terabox_adaptive_part_size_keeps_large_files_under_1024_parts() -> None
     assert (24 * 1024**3 + ps_24gb - 1) // ps_24gb <= MAX_TERABOX_PARTS
 
 
+def test_terabox_errno_58_vip_limit_fails_over_to_next_account(tmp_path: Path) -> None:
+    from src.providers.drive_uploader import DriveAccount, DriveAccountPool, DriveUploader
+    from src.providers.terabox_uploader import TeraboxFileSizeLimitError
+
+    sample = tmp_path / "big_5gb.mp4"
+    sample.write_bytes(b"X" * 1024)
+
+    pool = DriveAccountPool()
+    pool.sync_accounts([
+        {"id": "acc_tb_free", "email": "free@terabox.com", "provider": "terabox", "priority": 1, "cookies": {"ndus": "ndus_free"}},
+        {"id": "acc_gd_backup", "email": "backup@gmail.com", "provider": "drive", "priority": 2, "authMode": "oauth", "accessToken": "tok_gd"},
+    ])
+    tb_acc = pool.accounts["acc_tb_free"]
+    uploader = DriveUploader()
+    called_accounts: list[str] = []
+
+    async def fake_upload_file(acc, local_path, drive_relative_dir, **kwargs):
+        called_accounts.append(acc.id)
+        if acc.id == "acc_tb_free":
+            raise TeraboxFileSizeLimitError("precreate: TeraBox error errno=58 (upload single file vip limit)")
+        return {"fileId": "gd_file_ok", "size": 1024, "driveAccountId": acc.id}
+
+    # Wrap via upload_file's TeraboxFileSizeLimitError -> DriveFileSizeLimitError conversion
+    orig_tb_upload = uploader._terabox.upload_file
+
+    async def fake_tb_upload(acc, local_path, relative_dir, **kwargs):
+        called_accounts.append(acc.id)
+        raise TeraboxFileSizeLimitError("precreate: TeraBox error errno=58 (upload single file vip limit)")
+
+    async def fake_gd_upload(acc, local_path, drive_relative_dir, **kwargs):
+        called_accounts.append(acc.id)
+        return {"fileId": "gd_file_ok", "size": 1024, "driveAccountId": acc.id}
+
+    uploader._terabox.upload_file = fake_tb_upload  # type: ignore[method-assign]
+    uploader.ensure_folder_path = lambda acc, rel: asyncio.sleep(0, result="fld_gd")  # type: ignore[assignment]
+    uploader._oauth_request = lambda *a, **kw: None  # type: ignore[assignment]
+
+    # Patch upload_file only for non-terabox so TeraboxFileSizeLimitError -> DriveFileSizeLimitError path is exercised
+    orig_upload_file = uploader.upload_file
+
+    async def patched_upload_file(acc, local_path, drive_relative_dir, **kwargs):
+        if getattr(acc, "provider", "drive") == "terabox":
+            return await orig_upload_file(acc, local_path, drive_relative_dir, **kwargs)
+        return await fake_gd_upload(acc, local_path, drive_relative_dir, **kwargs)
+
+    uploader.upload_file = patched_upload_file  # type: ignore[method-assign]
+
+    res = asyncio.run(uploader.upload_with_failover(pool, sample, "CtbCap_Recordings/Test"))
+    assert res["fileId"] == "gd_file_ok"
+    assert called_accounts == ["acc_tb_free", "acc_gd_backup"]
+    assert tb_acc.status == "OK", "errno=58 only skips this >4GB file, must not mark TeraBox account permanently quota-full"
+
+
 def test_terabox_ensure_folder_path_checks_existing_and_prevents_duplicates(monkeypatch) -> None:
     """
     ensure_folder_path must list existing folders on TeraBox before calling /api/create
