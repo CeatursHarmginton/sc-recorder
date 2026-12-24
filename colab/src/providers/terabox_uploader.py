@@ -135,6 +135,32 @@ class TeraboxUploader:
         self._locate_cache: dict[str, tuple[list[str], float]] = {}
         self._folder_cache: set[str] = set()
         self._ready_accounts: set[str] = set()
+        self._clients: dict[str, httpx.AsyncClient] = {}
+
+    def _get_client(self, acc: Any, *, upload: bool = False) -> httpx.AsyncClient:
+        acc_id = str(getattr(acc, "id", "") or id(acc))
+        key = f"{acc_id}:{'up' if upload else 'api'}"
+        c = self._clients.get(key)
+        if c is not None and not getattr(c, "is_closed", False):
+            for ck, cv in self._cookies(acc).items():
+                c.cookies.set(ck, cv)
+            return c
+        if upload:
+            c = httpx.AsyncClient(
+                cookies=self._cookies(acc),
+                timeout=httpx.Timeout(60.0, connect=15.0, write=60.0, pool=30.0),
+                headers={"User-Agent": CHROME_UA},
+                limits=httpx.Limits(max_connections=64, max_keepalive_connections=32),
+            )
+        else:
+            c = httpx.AsyncClient(
+                cookies=self._cookies(acc),
+                timeout=httpx.Timeout(30.0, connect=15.0),
+                headers={"User-Agent": CHROME_UA},
+                follow_redirects=True,
+            )
+        self._clients[key] = c
+        return c
 
     def _base(self, acc: Any) -> str:
         return (getattr(acc, "regionHost", "") or DEFAULT_HOST).rstrip("/")
@@ -374,128 +400,143 @@ class TeraboxUploader:
         hashes = await asyncio.to_thread(_compute_hashes, local_path)
         block_list = hashes["chunks"]
 
-        async with httpx.AsyncClient(
-            cookies=self._cookies(acc),
-            timeout=httpx.Timeout(120.0, connect=30.0, write=120.0, pool=60.0),
-            headers={"User-Agent": CHROME_UA},
-            limits=httpx.Limits(max_connections=64, max_keepalive_connections=32),
-        ) as client:
-            await self._ensure_ready(client, acc)
-            base = self._base(acc)
-            upload_id = await self._precreate_upload(client, acc, remote_path, folder_path, size, hashes, rtype)
+        client = self._get_client(acc, upload=True)
+        await self._ensure_ready(client, acc)
+        base = self._base(acc)
+        upload_id = await self._precreate_upload(client, acc, remote_path, folder_path, size, hashes, rtype)
 
-            part_sizes = [0] if size == 0 else [min(UPLOAD_PART_SIZE, size - off) for off in range(0, size, UPLOAD_PART_SIZE)]
-            upload_hosts = await self._locate_upload_hosts(client, acc)
+        part_sizes = [0] if size == 0 else [min(UPLOAD_PART_SIZE, size - off) for off in range(0, size, UPLOAD_PART_SIZE)]
+        upload_hosts = await self._locate_upload_hosts(client, acc)
 
-            uploaded_ok = False
-            last_err: Exception | None = None
-            for locate_pass in range(2):
-                for host_idx, uhost in enumerate(upload_hosts):
-                    if locate_pass > 0 or host_idx > 0:
-                        # A different host will not accept the previous host's uploadid.
-                        upload_id = await self._precreate_upload(client, acc, remote_path, folder_path, size, hashes, rtype)
-                    for conc in (UPLOAD_CONCURRENCY, 16, 8, 4, 2, 1):
-                        try:
-                            sem = asyncio.Semaphore(conc)
-                            prog_lock = asyncio.Lock()
-                            done_bytes = 0
+        uploaded_ok = False
+        last_err: Exception | None = None
+        for locate_pass in range(2):
+            for host_idx, uhost in enumerate(upload_hosts):
+                if locate_pass > 0 or host_idx > 0:
+                    # A different host will not accept the previous host's uploadid.
+                    upload_id = await self._precreate_upload(client, acc, remote_path, folder_path, size, hashes, rtype)
+                done_parts: set[int] = set()
+                done_bytes = 0
+                prog_lock = asyncio.Lock()
+                for conc in (UPLOAD_CONCURRENCY, 8):
+                    try:
+                        sem = asyncio.Semaphore(conc)
 
-                            async def run_part(idx: int, psize: int) -> None:
-                                nonlocal done_bytes
-                                async with sem:
-                                    data = await asyncio.to_thread(_read_part, local_path, idx, psize)
-                                    for attempt in range(3):
-                                        try:
-                                            r = await client.post(
-                                                f"{uhost}/rest/2.0/pcs/superfile2",
-                                                params={
-                                                    "method": "upload",
-                                                    **CONST_PARAMS,
-                                                    "path": remote_path,
-                                                    "uploadid": upload_id,
-                                                    "partseq": str(idx),
-                                                },
-                                                files={"file": ("blob", data, "application/octet-stream")},
-                                                headers={"Origin": base, "Referer": f"{base}/"},
-                                            )
-                                            self._remember_cookies(acc, r)
-                                            r.raise_for_status()
-                                            p = r.json()
-                                            self._check_errno(p, f"superfile2 part {idx}")
-                                            if progress_cb:
-                                                async with prog_lock:
-                                                    done_bytes += psize
-                                                    await progress_cb(done_bytes, size)
-                                            return
-                                        except httpx.HTTPStatusError as exc:
-                                            if exc.response is not None and exc.response.status_code in (401, 403):
-                                                raise
-                                            if attempt >= 2:
-                                                raise
-                                            await asyncio.sleep(0.5 * (attempt + 1))
-                                        except Exception:
-                                            if attempt >= 2:
-                                                raise
-                                            await asyncio.sleep(0.5 * (attempt + 1))
+                        async def run_part(idx: int, psize: int) -> None:
+                            nonlocal done_bytes
+                            if idx in done_parts:
+                                return
+                            async with sem:
+                                if idx in done_parts:
+                                    return
+                                data = await asyncio.to_thread(_read_part, local_path, idx, psize)
+                                for attempt in range(3):
+                                    try:
+                                        r = await client.post(
+                                            f"{uhost}/rest/2.0/pcs/superfile2",
+                                            params={
+                                                "method": "upload",
+                                                **CONST_PARAMS,
+                                                "path": remote_path,
+                                                "uploadid": upload_id,
+                                                "partseq": str(idx),
+                                            },
+                                            files={"file": ("blob", data, "application/octet-stream")},
+                                            headers={"Origin": base, "Referer": f"{base}/"},
+                                        )
+                                        self._remember_cookies(acc, r)
+                                        r.raise_for_status()
+                                        p = r.json()
+                                        self._check_errno(p, f"superfile2 part {idx}")
+                                        done_parts.add(idx)
+                                        if progress_cb:
+                                            async with prog_lock:
+                                                done_bytes += psize
+                                                await progress_cb(done_bytes, size)
+                                        return
+                                    except httpx.HTTPStatusError as exc:
+                                        if exc.response is not None and exc.response.status_code in (401, 403):
+                                            raise
+                                        if attempt >= 2:
+                                            raise
+                                        await asyncio.sleep(0.5 * (attempt + 1))
+                                    except Exception:
+                                        if attempt >= 2:
+                                            raise
+                                        await asyncio.sleep(0.5 * (attempt + 1))
 
-                            await asyncio.gather(*(run_part(i, ps) for i, ps in enumerate(part_sizes)))
-                            uploaded_ok = True
-                            break
-                        except httpx.HTTPStatusError as exc:
-                            last_err = exc
-                            if exc.response is not None and exc.response.status_code in (401, 403):
-                                break
-                            continue
-                        except Exception as exc:
-                            last_err = exc
-                            continue
-                    if uploaded_ok:
+                        pending_tasks = [
+                            asyncio.create_task(run_part(i, ps))
+                            for i, ps in enumerate(part_sizes)
+                            if i not in done_parts
+                        ]
+                        if pending_tasks:
+                            done_t, pending_t = await asyncio.wait(pending_tasks, return_when=asyncio.FIRST_EXCEPTION)
+                            for pt in pending_t:
+                                pt.cancel()
+                            if pending_t:
+                                await asyncio.gather(*pending_t, return_exceptions=True)
+                            for dt in done_t:
+                                exc = dt.exception()
+                                if exc is not None:
+                                    raise exc
+                        uploaded_ok = True
                         break
+                    except httpx.HTTPStatusError as exc:
+                        last_err = exc
+                        if exc.response is not None and exc.response.status_code in (401, 403):
+                            break
+                        continue
+                    except Exception as exc:
+                        last_err = exc
+                        continue
                 if uploaded_ok:
                     break
-                # All upload hosts failed (e.g. 403 on cached CDN node): invalidate cache, refresh tokens & locate hosts once
-                self._locate_cache.pop(base, None)
-                if locate_pass == 0 and isinstance(last_err, httpx.HTTPStatusError) and last_err.response is not None and last_err.response.status_code in (401, 403):
-                    await self._bootstrap_tokens(client, acc, force=True)
-                    upload_hosts = await self._locate_upload_hosts(client, acc, force=True)
-                    continue
+            if uploaded_ok:
                 break
+            # All upload hosts failed (e.g. 403 on cached CDN node): invalidate cache, refresh tokens & locate hosts once
+            self._locate_cache.pop(base, None)
+            if locate_pass == 0 and isinstance(last_err, httpx.HTTPStatusError) and last_err.response is not None and last_err.response.status_code in (401, 403):
+                await self._bootstrap_tokens(client, acc, force=True)
+                upload_hosts = await self._locate_upload_hosts(client, acc, force=True)
+                continue
+            break
 
-            if not uploaded_ok:
-                raise last_err or RuntimeError(f"TeraBox upload thất bại cho {remote_path}")
+        if not uploaded_ok:
+            raise last_err or RuntimeError(f"TeraBox upload thất bại cho {remote_path}")
 
-            commit_resp = None
-            created: dict[str, Any] = {}
-            for c_attempt in range(3):
-                commit_resp = await client.post(
-                    f"{base}/api/create",
-                    params={**CONST_PARAMS, "a": "commit", "jsToken": acc.jstoken},
-                    data={
-                        "path": remote_path,
-                        "size": str(size),
-                        "isdir": "0",
-                        "uploadid": upload_id,
-                        "target_path": folder_path,
-                        "block_list": json.dumps(block_list),
-                        "content-md5": hashes["file"],
-                        "slice-md5": hashes["slice"],
-                        "content-crc32": str(hashes["crc32"]),
-                        "rtype": rtype,
-                        "local_mtime": "0",
-                    },
-                    headers=self._headers(acc, {"Content-Type": "application/x-www-form-urlencoded"}),
-                )
-                self._remember_cookies(acc, commit_resp)
-                created = commit_resp.json()
-                c_errno = created.get("errno")
-                if c_errno is not None and int(c_errno) in TOKEN_EXPIRED_ERRNOS and c_attempt < 2:
-                    await self._bootstrap_tokens(client, acc, force=True)
-                    continue
-                if c_errno is not None and int(c_errno) == 10 and c_attempt < 2:
-                    await asyncio.sleep(1.0)
-                    continue
-                self._check_errno(created, f"commit({remote_path})")
-                break
+        commit_resp = None
+        created: dict[str, Any] = {}
+        for c_attempt in range(3):
+            commit_resp = await client.post(
+                f"{base}/api/create",
+                params={**CONST_PARAMS, "a": "commit", "jsToken": acc.jstoken},
+                data={
+                    "path": remote_path,
+                    "size": str(size),
+                    "isdir": "0",
+                    "uploadid": upload_id,
+                    "target_path": folder_path,
+                    "block_list": json.dumps(block_list),
+                    "content-md5": hashes["file"],
+                    "slice-md5": hashes["slice"],
+                    "content-crc32": str(hashes["crc32"]),
+                    "rtype": rtype,
+                    "local_mtime": "0",
+                },
+                headers=self._headers(acc, {"Content-Type": "application/x-www-form-urlencoded"}),
+            )
+            self._remember_cookies(acc, commit_resp)
+            created = commit_resp.json()
+            c_errno = created.get("errno")
+            if c_errno is not None and int(c_errno) in TOKEN_EXPIRED_ERRNOS and c_attempt < 2:
+                await self._bootstrap_tokens(client, acc, force=True)
+                continue
+            if c_errno is not None and int(c_errno) == 10 and c_attempt < 2:
+                await asyncio.sleep(1.0)
+                continue
+            self._check_errno(created, f"commit({remote_path})")
+            break
 
         return {
             "id": remote_path,
