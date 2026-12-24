@@ -2068,6 +2068,85 @@ def test_drain_emits_streamer_handoff_immediately_while_background_uploads_conti
     asyncio.run(run_test())
 
 
+def test_terabox_commit_errno10_and_31355_switches_and_demotes_upload_host(tmp_path: Path, monkeypatch) -> None:
+    """
+    When commit returns errno=10 (create super file failed) or errno=31355 (pcs service failed)
+    on the first upload host, TeraboxUploader must demote that host and immediately retry on
+    the next upload host within the same upload_file call.
+    """
+    import httpx
+    from src.providers.terabox_uploader import TeraboxUploader
+    from src.providers.drive_uploader import DriveAccount
+
+    sample = tmp_path / "sample_commit.mkv"
+    sample.write_bytes(b"hello-terabox" * 100)
+
+    acc = DriveAccount(
+        id="tb_commit",
+        email="tb@terabox.com",
+        provider="terabox",
+        authMode="cookie",
+        cookies={"ndus": "fake_ndus"},
+        regionHost="https://www.terabox.com",
+        jstoken="fake_js",
+    )
+
+    uploader = TeraboxUploader()
+    uploader._folder_cache.add("tb_commit:/CtbCap_Recordings/Agnelynn")
+    superfile_hosts: list[str] = []
+
+    class FakeResp:
+        def __init__(self, status_code: int, json_data: dict | None = None, url: str = "https://example.com"):
+            self.status_code = status_code
+            self._json = json_data or {}
+            self.text = ""
+            self.request = httpx.Request("POST", url)
+
+        def json(self):
+            return self._json
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise httpx.HTTPStatusError(f"Error '{self.status_code}'", request=self.request, response=self)
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url, **kwargs):
+            if (kwargs.get("params") or {}).get("method") == "locateupload":
+                return FakeResp(200, {"host": "flaky-edge.terabox.com", "server": ["https://flaky-edge.terabox.com", "https://dm1-cdata.terabox.com"]}, url=url)
+            return FakeResp(200, {}, url=url)
+
+        async def post(self, url, **kwargs):
+            data = kwargs.get("data") or {}
+            if "/api/precreate" in url:
+                idx = len(superfile_hosts)
+                return FakeResp(200, {"errno": 0, "uploadid": f"UP-{idx}"}, url=url)
+            if "/rest/2.0/pcs/superfile2" in url:
+                superfile_hosts.append(url.split("/rest/")[0])
+                return FakeResp(200, {"errno": 0, "md5": "abc"}, url=url)
+            if "/api/create" in url:
+                if data.get("uploadid") == "UP-0":
+                    return FakeResp(200, {"errno": 10, "errmsg": "create super file failed"}, url=url)
+                return FakeResp(200, {"errno": 0, "fs_id": 999}, url=url)
+            return FakeResp(200, {}, url=url)
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
+
+    res = asyncio.run(uploader.upload_file(acc, sample, "CtbCap_Recordings/Agnelynn"))
+    assert res["provider"] == "terabox"
+    assert superfile_hosts == ["https://flaky-edge.terabox.com", "https://dm1-cdata.terabox.com"]
+    assert uploader._locate_cache["https://www.terabox.com"][0][0] == "https://dm1-cdata.terabox.com"
+
+
+
 
 
 

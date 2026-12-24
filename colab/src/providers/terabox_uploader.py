@@ -518,24 +518,23 @@ class TeraboxUploader:
         client = self._get_client(acc, upload=True)
         await self._ensure_ready(client, acc)
         base = self._base(acc)
-        upload_id = await self._precreate_upload(client, acc, remote_path, folder_path, size, hashes, rtype)
 
         part_sizes = [0] if size == 0 else [min(part_size, size - off) for off in range(0, size, part_size)]
         conc_tiers = (UPLOAD_CONCURRENCY, 16, 8) if part_size <= UPLOAD_PART_SIZE else ((12, 4) if part_size <= 16 * 1024 * 1024 else (6, 3))
         part_timeout_s = max(45.0, (part_size / (4 * 1024 * 1024)) * 45.0)
         part_timeout = httpx.Timeout(part_timeout_s, connect=10.0, write=part_timeout_s, pool=30.0)
-        upload_hosts = await self._locate_upload_hosts(client, acc)
+        upload_hosts = list(await self._locate_upload_hosts(client, acc))
 
-        uploaded_ok = False
+        created: dict[str, Any] = {}
+        committed_ok = False
         last_err: Exception | None = None
         for locate_pass in range(2):
             for host_idx, uhost in enumerate(upload_hosts):
-                if locate_pass > 0 or host_idx > 0:
-                    # A different host will not accept the previous host's uploadid.
-                    upload_id = await self._precreate_upload(client, acc, remote_path, folder_path, size, hashes, rtype)
+                upload_id = await self._precreate_upload(client, acc, remote_path, folder_path, size, hashes, rtype)
                 done_parts: set[int] = set()
                 done_bytes = 0
                 prog_lock = asyncio.Lock()
+                uploaded_ok = False
                 for conc in conc_tiers:
                     try:
                         sem = asyncio.Semaphore(conc)
@@ -610,62 +609,89 @@ class TeraboxUploader:
                     except Exception as exc:
                         last_err = exc
                         continue
-                if uploaded_ok:
-                    break
-            if uploaded_ok:
-                break
-            # All upload hosts failed (e.g. 403 on cached CDN node): invalidate cache, refresh tokens & locate hosts once
-            self._locate_cache.pop(base, None)
-            if locate_pass == 0 and isinstance(last_err, httpx.HTTPStatusError) and last_err.response is not None and last_err.response.status_code in (401, 403):
-                await self._bootstrap_tokens(client, acc, force=True)
-                upload_hosts = await self._locate_upload_hosts(client, acc, force=True)
-                continue
-            break
 
-        if not uploaded_ok:
-            raise last_err or RuntimeError(f"TeraBox upload thất bại cho {remote_path}")
-
-        commit_resp = None
-        created: dict[str, Any] = {}
-        for c_attempt in range(4):
-            base = self._base(acc)
-            try:
-                commit_resp = await client.post(
-                    f"{base}/api/create",
-                    params={**CONST_PARAMS, "a": "commit", "jsToken": acc.jstoken},
-                    data={
-                        "path": remote_path,
-                        "size": str(size),
-                        "isdir": "0",
-                        "uploadid": upload_id,
-                        "target_path": folder_path,
-                        "block_list": json.dumps(block_list),
-                        "content-md5": hashes["file"],
-                        "slice-md5": hashes["slice"],
-                        "content-crc32": str(hashes["crc32"]),
-                        "rtype": rtype,
-                        "local_mtime": "0",
-                    },
-                    headers=self._headers(acc, {"Content-Type": "application/x-www-form-urlencoded"}),
-                )
-            except (httpx.HTTPError, TimeoutError, OSError):
-                if c_attempt < 3:
-                    await self._reset_client(acc, upload=True)
-                    client = self._get_client(acc, upload=True)
-                    await asyncio.sleep(0.6 * (c_attempt + 1))
+                if not uploaded_ok:
                     continue
-                raise
-            self._remember_cookies(acc, commit_resp)
-            created = commit_resp.json()
-            c_errno = created.get("errno")
-            if c_errno is not None and int(c_errno) in TOKEN_EXPIRED_ERRNOS and c_attempt < 3:
+
+                # Commit the uploaded superfile; if PCS returns transient errno 10 / 31355, retry briefly,
+                # and if it persists on this upload host, demote this host and try the next upload host.
+                commit_host_failed = False
+                for c_attempt in range(3):
+                    base = self._base(acc)
+                    try:
+                        commit_resp = await client.post(
+                            f"{base}/api/create",
+                            params={**CONST_PARAMS, "a": "commit", "jsToken": acc.jstoken},
+                            data={
+                                "path": remote_path,
+                                "size": str(size),
+                                "isdir": "0",
+                                "uploadid": upload_id,
+                                "target_path": folder_path,
+                                "block_list": json.dumps(block_list),
+                                "content-md5": hashes["file"],
+                                "slice-md5": hashes["slice"],
+                                "content-crc32": str(hashes["crc32"]),
+                                "rtype": rtype,
+                                "local_mtime": "0",
+                            },
+                            headers=self._headers(acc, {"Content-Type": "application/x-www-form-urlencoded"}),
+                        )
+                    except (httpx.HTTPError, TimeoutError, OSError) as exc:
+                        last_err = exc
+                        if c_attempt < 2:
+                            await self._reset_client(acc, upload=True)
+                            client = self._get_client(acc, upload=True)
+                            await asyncio.sleep(0.6 * (c_attempt + 1))
+                            continue
+                        commit_host_failed = True
+                        break
+                    self._remember_cookies(acc, commit_resp)
+                    created = commit_resp.json()
+                    c_errno = created.get("errno")
+                    if c_errno is not None and int(c_errno) in TOKEN_EXPIRED_ERRNOS and c_attempt < 2:
+                        await self._bootstrap_tokens(client, acc, force=True)
+                        continue
+                    if c_errno is not None and int(c_errno) in {10, 31355}:
+                        if c_attempt < 1:
+                            await asyncio.sleep(1.0)
+                            continue
+                        try:
+                            self._check_errno(created, f"commit({remote_path})")
+                        except Exception as c_exc:
+                            last_err = c_exc
+                        commit_host_failed = True
+                        break
+                    self._check_errno(created, f"commit({remote_path})")
+                    committed_ok = True
+                    break
+
+                if committed_ok:
+                    break
+                if commit_host_failed:
+                    # Demote flaky upload host so subsequent parts & retries prefer healthy edges first
+                    cached = self._locate_cache.get(base)
+                    if cached and uhost in cached[0] and len(cached[0]) > 1:
+                        rotated = [h for h in cached[0] if h != uhost] + [uhost]
+                        self._locate_cache[base] = (rotated, cached[1])
+                    continue
+
+            if committed_ok:
+                break
+            # All upload hosts failed: invalidate cache, refresh tokens & locate hosts once
+            self._locate_cache.pop(base, None)
+            if locate_pass == 0 and (
+                (isinstance(last_err, httpx.HTTPStatusError) and last_err.response is not None and last_err.response.status_code in (401, 403))
+                or "errno=10" in str(last_err or "")
+                or "errno=31355" in str(last_err or "")
+            ):
                 await self._bootstrap_tokens(client, acc, force=True)
+                upload_hosts = list(await self._locate_upload_hosts(client, acc, force=True))
                 continue
-            if c_errno is not None and int(c_errno) == 10 and c_attempt < 3:
-                await asyncio.sleep(1.0)
-                continue
-            self._check_errno(created, f"commit({remote_path})")
             break
+
+        if not committed_ok:
+            raise last_err or RuntimeError(f"TeraBox upload thất bại cho {remote_path}")
 
         return {
             "id": remote_path,
