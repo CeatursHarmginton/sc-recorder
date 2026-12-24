@@ -1833,6 +1833,19 @@ def test_terabox_superfile2_403_switches_upload_host_immediately(tmp_path: Path,
     assert superfile_hosts_called == ["https://c2-jp.terabox.com", "https://dm1-cdata.terabox.com"]
 
 
+def test_terabox_adaptive_part_size_keeps_large_files_under_1024_parts() -> None:
+    from src.providers.terabox_uploader import _pick_terabox_part_size, MAX_TERABOX_PARTS
+
+    assert _pick_terabox_part_size(500 * 1024 * 1024) == 4 * 1024 * 1024
+    assert _pick_terabox_part_size(4 * 1024**3) == 4 * 1024 * 1024
+    ps_12gb = _pick_terabox_part_size(12 * 1024**3)
+    assert ps_12gb == 16 * 1024 * 1024
+    assert (12 * 1024**3 + ps_12gb - 1) // ps_12gb <= MAX_TERABOX_PARTS
+    ps_24gb = _pick_terabox_part_size(24 * 1024**3)
+    assert ps_24gb == 32 * 1024 * 1024
+    assert (24 * 1024**3 + ps_24gb - 1) // ps_24gb <= MAX_TERABOX_PARTS
+
+
 def test_terabox_ensure_folder_path_checks_existing_and_prevents_duplicates(monkeypatch) -> None:
     """
     ensure_folder_path must list existing folders on TeraBox before calling /api/create

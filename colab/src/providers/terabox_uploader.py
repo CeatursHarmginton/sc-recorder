@@ -29,6 +29,20 @@ CHROME_UA = (
 )
 CONST_PARAMS = {"app_id": "250528", "web": "1", "channel": "dubox", "clienttype": "0"}
 UPLOAD_PART_SIZE = 4 * 1024 * 1024
+MAX_TERABOX_PARTS = 1024
+
+
+def _pick_terabox_part_size(file_size: int) -> int:
+    sz = max(0, int(file_size or 0))
+    if sz <= 4 * 1024 * 1024 * 1024:
+        return UPLOAD_PART_SIZE
+    if sz <= 16 * 1024 * 1024 * 1024:
+        return 16 * 1024 * 1024
+    if sz <= 32 * 1024 * 1024 * 1024:
+        return 32 * 1024 * 1024
+    raw = (sz + MAX_TERABOX_PARTS - 1) // MAX_TERABOX_PARTS
+    aligned = ((raw + UPLOAD_PART_SIZE - 1) // UPLOAD_PART_SIZE) * UPLOAD_PART_SIZE
+    return min(128 * 1024 * 1024, max(32 * 1024 * 1024, aligned))
 LOCATE_TTL = 600.0
 UPLOAD_CONCURRENCY = 32
 FALLBACK_UPLOAD_HOSTS = (
@@ -97,14 +111,15 @@ def _dlink_candidates(dlink: str, entry: dict[str, Any] | None = None) -> list[s
     return out
 
 
-def _compute_hashes(path: Path) -> dict[str, Any]:
+def _compute_hashes(path: Path, part_size: int = UPLOAD_PART_SIZE) -> dict[str, Any]:
     file_hash = hashlib.md5()
     slice_hash = hashlib.md5()
     crc = 0
     chunks: list[str] = []
     left = 256 * 1024
+    step = max(UPLOAD_PART_SIZE, int(part_size or UPLOAD_PART_SIZE))
     with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(UPLOAD_PART_SIZE), b""):
+        for chunk in iter(lambda: fh.read(step), b""):
             file_hash.update(chunk)
             crc = zlib.crc32(chunk, crc)
             if left > 0:
@@ -122,10 +137,11 @@ def _compute_hashes(path: Path) -> dict[str, Any]:
     }
 
 
-def _read_part(path: Path, idx: int, part_size: int) -> bytes:
+def _read_part(path: Path, idx: int, read_len: int, part_size: int = UPLOAD_PART_SIZE) -> bytes:
+    step = max(UPLOAD_PART_SIZE, int(part_size or UPLOAD_PART_SIZE))
     with path.open("rb") as fh:
-        fh.seek(idx * UPLOAD_PART_SIZE)
-        return fh.read(part_size)
+        fh.seek(idx * step)
+        return fh.read(read_len)
 
 
 class TeraboxUploader:
@@ -150,7 +166,7 @@ class TeraboxUploader:
         if upload:
             c = httpx.AsyncClient(
                 cookies=self._cookies(acc),
-                timeout=httpx.Timeout(60.0, connect=15.0, write=60.0, pool=30.0),
+                timeout=httpx.Timeout(120.0, connect=15.0, write=120.0, pool=60.0),
                 headers={"User-Agent": CHROME_UA},
                 limits=httpx.Limits(max_connections=64, max_keepalive_connections=32),
             )
@@ -456,7 +472,8 @@ class TeraboxUploader:
         folder_path = await self.ensure_folder_path(acc, relative_dir)
         remote_path = f"{folder_path.rstrip('/')}/{name}"
         rtype = "3" if replace_existing else "2"
-        hashes = await asyncio.to_thread(_compute_hashes, local_path)
+        part_size = _pick_terabox_part_size(size)
+        hashes = await asyncio.to_thread(_compute_hashes, local_path, part_size)
         block_list = hashes["chunks"]
 
         client = self._get_client(acc, upload=True)
@@ -464,7 +481,8 @@ class TeraboxUploader:
         base = self._base(acc)
         upload_id = await self._precreate_upload(client, acc, remote_path, folder_path, size, hashes, rtype)
 
-        part_sizes = [0] if size == 0 else [min(UPLOAD_PART_SIZE, size - off) for off in range(0, size, UPLOAD_PART_SIZE)]
+        part_sizes = [0] if size == 0 else [min(part_size, size - off) for off in range(0, size, part_size)]
+        conc_tiers = (UPLOAD_CONCURRENCY, 8) if part_size <= UPLOAD_PART_SIZE else ((12, 4) if part_size <= 16 * 1024 * 1024 else (6, 3))
         upload_hosts = await self._locate_upload_hosts(client, acc)
 
         uploaded_ok = False
@@ -477,7 +495,7 @@ class TeraboxUploader:
                 done_parts: set[int] = set()
                 done_bytes = 0
                 prog_lock = asyncio.Lock()
-                for conc in (UPLOAD_CONCURRENCY, 8):
+                for conc in conc_tiers:
                     try:
                         sem = asyncio.Semaphore(conc)
 
@@ -488,7 +506,7 @@ class TeraboxUploader:
                             async with sem:
                                 if idx in done_parts:
                                     return
-                                data = await asyncio.to_thread(_read_part, local_path, idx, psize)
+                                data = await asyncio.to_thread(_read_part, local_path, idx, psize, part_size)
                                 for attempt in range(3):
                                     try:
                                         r = await client.post(
