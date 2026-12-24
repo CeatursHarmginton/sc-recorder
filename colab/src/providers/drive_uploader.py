@@ -962,6 +962,7 @@ class DriveUploader:
         *,
         preferred_account_id: str = "",
         preferred_folder_id: str = "",
+        preferred_folder_account_id: str = "",
         remote_name: str | None = None,
         replace_existing: bool = False,
         on_log: Callable[[str], None] | None = None,
@@ -988,7 +989,8 @@ class DriveUploader:
                     "Tất cả tài khoản Google Drive trong Pool đã hết dung lượng hoặc hết hạn đăng nhập."
                 )
 
-            use_folder_id = preferred_folder_id if (preferred_folder_id and preferred_account_id and acc.id == preferred_account_id) else ""
+            folder_acc_id = preferred_folder_account_id or preferred_account_id
+            use_folder_id = preferred_folder_id if (preferred_folder_id and folder_acc_id and acc.id == folder_acc_id) else ""
             try:
                 res = await self.upload_file(
                     acc,
@@ -1253,6 +1255,10 @@ class DriveUploader:
     async def get_file_parents(self, acc: DriveAccount, file_id: str) -> list[str]:
         if not file_id:
             return []
+        if getattr(acc, "provider", "drive") == "terabox":
+            norm = "/" + str(file_id).strip("/")
+            parent = norm.rsplit("/", 1)[0] or "/"
+            return [parent] if norm != "/" else []
         try:
             if acc.authMode == "web_session":
                 key = self._web_key(acc)
@@ -1290,6 +1296,8 @@ class DriveUploader:
 
     async def find_all_existing_folder_paths(self, acc: DriveAccount, relative_dir: str, root_id: str = "root") -> list[str]:
         """Read-only folder path lookup returning all matching leaf folder IDs without creating missing folders."""
+        if getattr(acc, "provider", "drive") == "terabox":
+            return await self._terabox.find_existing_folder_path(acc, relative_dir)
         parts = [p for p in str(relative_dir or "").replace("\\", "/").strip("/").split("/") if p and p not in {".", ".."}]
         if not parts:
             return []
@@ -1336,6 +1344,8 @@ class DriveUploader:
         return found[0] if found else None
 
     async def find_folder_by_name(self, acc: DriveAccount, folder_name: str) -> list[dict[str, Any]]:
+        if getattr(acc, "provider", "drive") == "terabox":
+            return []
         clean_name = str(folder_name or "").strip()
         if not clean_name:
             return []
@@ -1384,6 +1394,8 @@ class DriveUploader:
                 return True, list(res or [])
             except Exception:
                 return False, []
+        if getattr(acc, "provider", "drive") == "terabox":
+            return await self._terabox.list_files_in_folder(acc, folder_id)
         try:
             out: list[dict[str, Any]] = []
             page_token = ""

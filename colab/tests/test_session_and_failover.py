@@ -1676,5 +1676,163 @@ def test_drive_merge_pipelines_parallel_download_upload_with_single_ffmpeg_slot(
     assert len(queued_labels) >= 1, "Queued files waiting for the single FFmpeg slot must emit clear queue status"
 
 
+def test_drive_merge_uploads_to_highest_priority_account_even_when_parts_on_other_drives(tmp_path: Path, monkeypatch) -> None:
+    """
+    When parts are stored across older Google Drive accounts (acc_gd1, acc_gd2),
+    and the user's highest-priority account is now TeraBox (priority=1),
+    merging must still merge the old parts and upload the merged video to TeraBox (#1).
+    """
+    from src.recorder import hls_recorder as hr
+
+    sm = SmartSessionManager(base_sessions_dir=tmp_path / "sessions")
+    mgr = hr.RecordJobManager(session_manager=sm)
+    mgr.drive_pool.sync_accounts([
+        {"id": "acc_tb", "email": "tb@terabox.com", "provider": "terabox", "priority": 1, "authState": "OK", "quotaTotal": 1024 * 1024**3, "quotaFree": 900 * 1024**3, "cookies": {"ndus": "fake"}},
+        {"id": "acc_gd1", "email": "gd1@gmail.com", "provider": "drive", "priority": 2, "authState": "OK", "quotaTotal": 15 * 1024**3, "quotaFree": 10 * 1024**3, "accessToken": "t1"},
+        {"id": "acc_gd2", "email": "gd2@gmail.com", "provider": "drive", "priority": 3, "authState": "OK", "quotaTotal": 15 * 1024**3, "quotaFree": 10 * 1024**3, "accessToken": "t2"},
+    ])
+
+    async def fake_discover(pool, *, drive_relative_dir="", folder_name="", username="", known_parts=None, known_folders_by_account=None):
+        return {
+            "parts": [
+                {"index": 1, "fileName": "part001.mkv", "fileId": "p1", "size": 500, "driveFolderId": "fld_1", "driveAccountId": "acc_gd1"},
+                {"index": 2, "fileName": "part002.mkv", "fileId": "p2", "size": 500, "driveFolderId": "fld_2", "driveAccountId": "acc_gd2"},
+            ],
+            "missingManifestParts": [],
+            "partFolders": [(pool.accounts["acc_gd1"], "fld_1"), (pool.accounts["acc_gd2"], "fld_2")],
+            "primaryAccountId": "acc_gd1",
+            "primaryParentFolderId": "fld_parent_gd1",
+            "parentRelativeDir": "CtbCap_Recordings/Bellacle",
+            "folderName": "2026-12-24_17-00_Stripchat_abc123",
+        }
+
+    async def fake_dl(part_item, dest, *, preferred_acc_id="", progress_cb=None):
+        dest.write_bytes(b"part-bytes" * 50)
+        return mgr.drive_pool.accounts[part_item["driveAccountId"]]
+
+    async def fake_concat_mp4(inputs, out_path):
+        out_path.write_bytes(b"merged-mp4-bytes" * 500)
+        return out_path
+
+    uploaded_to: list[tuple[str, str, str]] = []
+
+    async def fake_upload(acc, local_path, rel_dir, *, remote_name=None, replace_existing=False, target_folder_id="", progress_cb=None):
+        uploaded_to.append((acc.id, rel_dir, target_folder_id))
+        return {
+            "fileId": "tb_full_mp4",
+            "name": remote_name or local_path.name,
+            "size": local_path.stat().st_size,
+            "driveFolderId": "/CtbCap_Recordings/Bellacle",
+            "driveAccountId": acc.id,
+            "driveAccountEmail": acc.email,
+        }
+
+    deleted_folders: list[tuple[str, str]] = []
+
+    async def fake_delete_tree(acc, fid):
+        deleted_folders.append((acc.id, fid))
+        return True
+
+    monkeypatch.setattr(mgr.drive_uploader, "discover_session_parts_across_accounts", fake_discover)
+    monkeypatch.setattr(mgr, "_download_part_from_any_account", fake_dl)
+    monkeypatch.setattr(hr, "async_concat_to_mp4", fake_concat_mp4)
+    monkeypatch.setattr(mgr.drive_uploader, "upload_file", fake_upload)
+    monkeypatch.setattr(mgr.drive_uploader, "delete_folder_tree", fake_delete_tree)
+    monkeypatch.setattr(mgr.drive_uploader, "delete_file", lambda acc, fid: asyncio.sleep(0, result=True))
+
+    async def run_merge():
+        job = mgr.start_drive_merge({
+            "sessionId": "sess_tb_prio",
+            "username": "Bellacle",
+            "folderName": "2026-12-24_17-00_Stripchat_abc123",
+            "deleteSourceParts": True,
+            "parts": [{"index": 1, "fileId": "p1", "fileName": "part001.mkv", "size": 500, "driveAccountId": "acc_gd1"}],
+        })
+        await mgr._tasks[job.job_id]
+        return job
+
+    done_job = asyncio.run(run_merge())
+    assert done_job.status == "completed"
+    assert uploaded_to == [("acc_tb", "CtbCap_Recordings/Bellacle", "")]
+    assert ("acc_gd1", "fld_1") in deleted_folders
+    assert ("acc_gd2", "fld_2") in deleted_folders
+
+
+def test_terabox_superfile2_403_switches_upload_host_immediately(tmp_path: Path, monkeypatch) -> None:
+    """
+    When the first locateupload host (e.g. c2-jp.terabox.com) returns 403 Forbidden on superfile2,
+    TeraboxUploader must immediately switch to the next upload host instead of retrying 403 15 times
+    on the same blocked host.
+    """
+    import httpx
+    from src.providers.terabox_uploader import TeraboxUploader
+    from src.providers.drive_uploader import DriveAccount
+
+    sample = tmp_path / "sample.mkv"
+    sample.write_bytes(b"hello-terabox" * 100)
+
+    acc = DriveAccount(
+        id="tb1",
+        email="tb@terabox.com",
+        provider="terabox",
+        authMode="cookie",
+        cookies={"ndus": "fake_ndus"},
+        regionHost="https://www.terabox.com",
+        jstoken="fake_js",
+    )
+
+    uploader = TeraboxUploader()
+    uploader._folder_cache.add("tb1:/CtbCap_Recordings/Bellacle")
+    superfile_hosts_called: list[str] = []
+
+    class FakeResp:
+        def __init__(self, status_code: int, json_data: dict | None = None, url: str = "https://example.com"):
+            self.status_code = status_code
+            self._json = json_data or {}
+            self.text = ""
+            self.request = httpx.Request("POST", url)
+
+        def json(self):
+            return self._json
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise httpx.HTTPStatusError(f"Client error '{self.status_code}'", request=self.request, response=self)
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url, **kwargs):
+            if (kwargs.get("params") or {}).get("method") == "locateupload":
+                return FakeResp(200, {"host": "c2-jp.terabox.com", "server": ["https://c2-jp.terabox.com", "https://dm1-cdata.terabox.com"]}, url=url)
+            return FakeResp(200, {}, url=url)
+
+        async def post(self, url, **kwargs):
+            if "/api/precreate" in url:
+                return FakeResp(200, {"errno": 0, "uploadid": "P1-FAKE-UPLOAD-ID"}, url=url)
+            if "/rest/2.0/pcs/superfile2" in url:
+                superfile_hosts_called.append(url.split("/rest/")[0])
+                if "c2-jp.terabox.com" in url:
+                    return FakeResp(403, {}, url=url)
+                return FakeResp(200, {"errno": 0, "md5": "abc"}, url=url)
+            if "/api/create" in url:
+                return FakeResp(200, {"errno": 0, "fs_id": 123}, url=url)
+            return FakeResp(200, {}, url=url)
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
+
+    res = asyncio.run(uploader.upload_file(acc, sample, "CtbCap_Recordings/Bellacle"))
+    assert res["provider"] == "terabox"
+    assert superfile_hosts_called == ["https://c2-jp.terabox.com", "https://dm1-cdata.terabox.com"]
+
+
+
 
 

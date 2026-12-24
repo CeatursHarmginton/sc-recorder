@@ -1044,8 +1044,9 @@ class RecordJobManager:
                                     folder_name=parent_rel.rsplit("/", 1)[-1],
                                     drive_relative_dir=parent_rel,
                                     local_dir=sess.local_dir,
-                                    active_drive_account_id=primary_acc_id,
+                                    active_drive_account_id="",
                                 )
+                                parent_sess._preferred_folder_account_id = primary_acc_id  # type: ignore[attr-defined]
                                 if job:
                                     job.status = "uploading"
                                     job.current_file = full_video_name
@@ -1158,6 +1159,7 @@ class RecordJobManager:
                         sess.drive_relative_dir,
                         preferred_account_id=sess.active_drive_account_id,
                         preferred_folder_id=preferred_folder_id,
+                        preferred_folder_account_id=str(getattr(sess, "_preferred_folder_account_id", "") or ""),
                         remote_name=remote_name,
                         replace_existing=replace_existing,
                         on_log=job.log if job else None,
@@ -2662,8 +2664,9 @@ class RecordJobManager:
                 folder_name=parent_rel.rsplit("/", 1)[-1],
                 drive_relative_dir=parent_rel,
                 local_dir=str(merge_dir),
-                active_drive_account_id=primary_acc_id,
+                active_drive_account_id="",
             )
+            temp_sess._preferred_folder_account_id = primary_acc_id  # type: ignore[attr-defined]
 
             up_res = await self._upload_file_with_pool(
                 temp_sess,

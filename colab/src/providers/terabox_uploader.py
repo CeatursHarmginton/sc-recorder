@@ -30,7 +30,13 @@ CHROME_UA = (
 CONST_PARAMS = {"app_id": "250528", "web": "1", "channel": "dubox", "clienttype": "0"}
 UPLOAD_PART_SIZE = 4 * 1024 * 1024
 LOCATE_TTL = 600.0
-UPLOAD_CONCURRENCY = 16
+UPLOAD_CONCURRENCY = 8
+FALLBACK_UPLOAD_HOSTS = (
+    "https://d.terabox.com",
+    "https://dm1-cdata.terabox.com",
+    "https://dm2-cdata.terabox.com",
+    "https://kul-cdata.terabox.com",
+)
 JS_PATTERNS = (
     r"fn%28%22([0-9A-Fa-f]+)%22%29",
     r'"jsToken"\s*:\s*"([0-9A-Fa-f]+)"',
@@ -210,11 +216,12 @@ class TeraboxUploader:
                 self._folder_cache.add(cache_key)
         return cur or "/"
 
-    async def _locate_upload_hosts(self, client: httpx.AsyncClient, acc: Any) -> list[str]:
+    async def _locate_upload_hosts(self, client: httpx.AsyncClient, acc: Any, *, force: bool = False) -> list[str]:
         base = self._base(acc)
-        cached = self._locate_cache.get(base)
-        if cached and cached[1] > time.time():
-            return cached[0]
+        if not force:
+            cached = self._locate_cache.get(base)
+            if cached and cached[1] > time.time():
+                return cached[0]
         hosts: list[str] = []
         try:
             prefix = (urlparse(base).hostname or "").split(".", 1)[0]
@@ -231,7 +238,7 @@ class TeraboxUploader:
             try:
                 resp = await client.get(
                     f"{host}/rest/2.0/pcs/file",
-                    params={"method": "locateupload"},
+                    params={"method": "locateupload", **CONST_PARAMS},
                     headers=self._headers(acc, {"Referer": f"{base}/main?category=all"}),
                 )
                 payload = resp.json()
@@ -245,11 +252,14 @@ class TeraboxUploader:
                         if u not in collected:
                             collected.append(u)
                 if collected:
+                    for fb in FALLBACK_UPLOAD_HOSTS:
+                        if fb not in collected:
+                            collected.append(fb)
                     self._locate_cache[base] = (collected, time.time() + LOCATE_TTL)
                     return collected
             except Exception:
                 continue
-        return ["https://dm1-cdata.terabox.com", "https://dm2-cdata.terabox.com", "https://kul-cdata.terabox.com"]
+        return list(FALLBACK_UPLOAD_HOSTS)
 
     async def upload_file(
         self,
@@ -310,57 +320,77 @@ class TeraboxUploader:
                 raise RuntimeError(f"TeraBox precreate không trả về uploadid: {pre}")
 
             part_sizes = [0] if size == 0 else [min(UPLOAD_PART_SIZE, size - off) for off in range(0, size, UPLOAD_PART_SIZE)]
-            mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
             upload_hosts = await self._locate_upload_hosts(client, acc)
 
             uploaded_ok = False
             last_err: Exception | None = None
-            for uhost in upload_hosts:
-                for conc in (UPLOAD_CONCURRENCY, 8, 4, 2, 1):
-                    try:
-                        sem = asyncio.Semaphore(conc)
-                        prog_lock = asyncio.Lock()
-                        done_bytes = 0
+            for locate_pass in range(2):
+                for uhost in upload_hosts:
+                    for conc in (UPLOAD_CONCURRENCY, 4, 2, 1):
+                        try:
+                            sem = asyncio.Semaphore(conc)
+                            prog_lock = asyncio.Lock()
+                            done_bytes = 0
 
-                        async def run_part(idx: int, psize: int) -> None:
-                            nonlocal done_bytes
-                            async with sem:
-                                data = await asyncio.to_thread(_read_part, local_path, idx, psize)
-                                for attempt in range(3):
-                                    try:
-                                        r = await client.post(
-                                            f"{uhost}/rest/2.0/pcs/superfile2",
-                                            params={
-                                                "method": "upload",
-                                                **CONST_PARAMS,
-                                                "path": remote_path,
-                                                "uploadid": upload_id,
-                                                "partseq": str(idx),
-                                            },
-                                            files={"file": ("blob", data, mime)},
-                                            headers={"Origin": base, "Referer": f"{base}/"},
-                                        )
-                                        r.raise_for_status()
-                                        p = r.json()
-                                        self._check_errno(p, f"superfile2 part {idx}")
-                                        if progress_cb:
-                                            async with prog_lock:
-                                                done_bytes += psize
-                                                await progress_cb(done_bytes, size)
-                                        return
-                                    except Exception as exc:
-                                        if attempt >= 2:
-                                            raise
-                                        await asyncio.sleep(0.5 * (attempt + 1))
+                            async def run_part(idx: int, psize: int) -> None:
+                                nonlocal done_bytes
+                                async with sem:
+                                    data = await asyncio.to_thread(_read_part, local_path, idx, psize)
+                                    for attempt in range(3):
+                                        try:
+                                            r = await client.post(
+                                                f"{uhost}/rest/2.0/pcs/superfile2",
+                                                params={
+                                                    "method": "upload",
+                                                    **CONST_PARAMS,
+                                                    "path": remote_path,
+                                                    "uploadid": upload_id,
+                                                    "partseq": str(idx),
+                                                },
+                                                files={"file": ("blob", data, "application/octet-stream")},
+                                                headers=self._headers(acc, {"Origin": base}),
+                                            )
+                                            r.raise_for_status()
+                                            p = r.json()
+                                            self._check_errno(p, f"superfile2 part {idx}")
+                                            if progress_cb:
+                                                async with prog_lock:
+                                                    done_bytes += psize
+                                                    await progress_cb(done_bytes, size)
+                                            return
+                                        except httpx.HTTPStatusError as exc:
+                                            if exc.response is not None and exc.response.status_code in (401, 403):
+                                                raise
+                                            if attempt >= 2:
+                                                raise
+                                            await asyncio.sleep(0.5 * (attempt + 1))
+                                        except Exception:
+                                            if attempt >= 2:
+                                                raise
+                                            await asyncio.sleep(0.5 * (attempt + 1))
 
-                        await asyncio.gather(*(run_part(i, ps) for i, ps in enumerate(part_sizes)))
-                        uploaded_ok = True
+                            await asyncio.gather(*(run_part(i, ps) for i, ps in enumerate(part_sizes)))
+                            uploaded_ok = True
+                            break
+                        except httpx.HTTPStatusError as exc:
+                            last_err = exc
+                            if exc.response is not None and exc.response.status_code in (401, 403):
+                                break
+                            continue
+                        except Exception as exc:
+                            last_err = exc
+                            continue
+                    if uploaded_ok:
                         break
-                    except Exception as exc:
-                        last_err = exc
-                        continue
                 if uploaded_ok:
                     break
+                # All upload hosts failed (e.g. 403 on cached CDN node): invalidate cache, refresh tokens & locate hosts once
+                self._locate_cache.pop(base, None)
+                if locate_pass == 0 and isinstance(last_err, httpx.HTTPStatusError) and last_err.response is not None and last_err.response.status_code in (401, 403):
+                    await self._bootstrap_tokens(client, acc, force=True)
+                    upload_hosts = await self._locate_upload_hosts(client, acc, force=True)
+                    continue
+                break
 
             if not uploaded_ok:
                 raise last_err or RuntimeError(f"TeraBox upload thất bại cho {remote_path}")
@@ -540,3 +570,65 @@ class TeraboxUploader:
                 self._check_errno(payload, f"delete({remote_path})")
                 break
         return True
+
+    async def list_files_in_folder(self, acc: Any, folder_path: str) -> tuple[bool, list[dict[str, Any]]]:
+        if not folder_path:
+            return False, []
+        base = self._base(acc)
+        target = "/" + str(folder_path).strip("/")
+        out: list[dict[str, Any]] = []
+        async with httpx.AsyncClient(cookies=self._cookies(acc), timeout=httpx.Timeout(30.0, connect=15.0)) as client:
+            for page in range(1, 11):
+                resp = await client.get(
+                    f"{base}/api/list",
+                    params={**CONST_PARAMS, "dir": target, "num": 500, "page": page, "order": "name", "desc": 0},
+                    headers=self._headers(acc),
+                )
+                payload = resp.json()
+                errno = payload.get("errno")
+                if errno not in (None, 0, "0"):
+                    return (page > 1), out
+                items = list(payload.get("list") or [])
+                for item in items:
+                    if int(item.get("isdir") or 0) == 1:
+                        continue
+                    p = str(item.get("path") or "")
+                    fname = str(item.get("server_filename") or PurePosixPath(p).name)
+                    out.append({
+                        "id": p,
+                        "name": fname,
+                        "size": int(item.get("size") or 0),
+                        "mimeType": mimetypes.guess_type(fname)[0] or "application/octet-stream",
+                    })
+                if len(items) < 500:
+                    break
+        return True, out
+
+    async def find_existing_folder_path(self, acc: Any, relative_dir: str, root_folder: str = DRIVE_ROOT_FOLDER) -> list[str]:
+        rel_parts = [s.strip() for s in str(relative_dir or "").replace("\\", "/").split("/") if s.strip() and s.strip() not in {".", ".."}]
+        if not rel_parts:
+            return []
+        if rel_parts[0].lower() == str(root_folder or "").strip().lower():
+            target = "/" + "/".join(rel_parts)
+        else:
+            target = "/" + "/".join(([root_folder] if root_folder else []) + rel_parts)
+        parent = str(PurePosixPath(target).parent)
+        leaf = PurePosixPath(target).name
+        base = self._base(acc)
+        async with httpx.AsyncClient(cookies=self._cookies(acc), timeout=httpx.Timeout(30.0, connect=15.0)) as client:
+            try:
+                resp = await client.get(
+                    f"{base}/api/list",
+                    params={**CONST_PARAMS, "dir": parent, "num": 500, "page": 1, "order": "name", "desc": 0},
+                    headers=self._headers(acc),
+                )
+                payload = resp.json()
+                if payload.get("errno") not in (None, 0, "0"):
+                    return []
+                for item in (payload.get("list") or []):
+                    if int(item.get("isdir") or 0) == 1 and str(item.get("server_filename") or "") == leaf:
+                        p = str(item.get("path") or target)
+                        return [p]
+            except Exception:
+                return []
+        return []
