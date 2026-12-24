@@ -1833,6 +1833,86 @@ def test_terabox_superfile2_403_switches_upload_host_immediately(tmp_path: Path,
     assert superfile_hosts_called == ["https://c2-jp.terabox.com", "https://dm1-cdata.terabox.com"]
 
 
+def test_terabox_ensure_folder_path_checks_existing_and_prevents_duplicates(monkeypatch) -> None:
+    """
+    ensure_folder_path must list existing folders on TeraBox before calling /api/create
+    and serialize concurrent calls per (parent, segment) so root/streamer folders are never duplicated.
+    """
+    import httpx
+    from src.providers.terabox_uploader import TeraboxUploader
+    from src.providers.drive_uploader import DriveAccount
+
+    acc = DriveAccount(
+        id="tb_fld",
+        email="tb@terabox.com",
+        provider="terabox",
+        authMode="cookie",
+        cookies={"ndus": "fake_ndus"},
+        regionHost="https://www.terabox.com",
+        jstoken="fake_js",
+    )
+
+    existing_dirs: dict[str, list[dict]] = {
+        "/": [{"isdir": 1, "server_filename": "CtbCap_Recordings", "path": "/CtbCap_Recordings"}],
+        "/CtbCap_Recordings": [{"isdir": 1, "server_filename": "Bellacle", "path": "/CtbCap_Recordings/Bellacle"}],
+        "/CtbCap_Recordings/Bellacle": [],
+    }
+    created_calls: list[str] = []
+
+    class FakeResp:
+        def __init__(self, json_data: dict):
+            self._json = json_data
+            self.cookies = {}
+            self.text = ""
+
+        def json(self):
+            return self._json
+
+    class FakeClient:
+        def __init__(self, *args, **kwargs):
+            self.cookies = httpx.Cookies()
+            self.is_closed = False
+
+        async def get(self, url, **kwargs):
+            if "/passport/get_info" in url:
+                return FakeResp({"errno": 0, "data": {"uk": 1}})
+            if "/api/list" in url:
+                d = (kwargs.get("params") or {}).get("dir") or "/"
+                return FakeResp({"errno": 0, "list": existing_dirs.get(d, [])})
+            return FakeResp({})
+
+        async def post(self, url, **kwargs):
+            if "/api/create" in url:
+                p = (kwargs.get("data") or {}).get("path", "")
+                created_calls.append(p)
+                parent = p.rsplit("/", 1)[0] or "/"
+                leaf = p.rsplit("/", 1)[-1]
+                existing_dirs.setdefault(parent, []).append({"isdir": 1, "server_filename": leaf, "path": p})
+                existing_dirs.setdefault(p, [])
+                return FakeResp({"errno": 0, "path": p})
+            return FakeResp({})
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeClient)
+    uploader = TeraboxUploader()
+
+    async def run_both():
+        return await asyncio.gather(
+            uploader.ensure_folder_path(acc, "CtbCap_Recordings/Bellacle/sess_1"),
+            uploader.ensure_folder_path(acc, "CtbCap_Recordings/Sumi_y/sess_2"),
+            uploader.ensure_folder_path(acc, "CtbCap_Recordings/Sumi_y/sess_3"),
+        )
+
+    p1, p2, p3 = asyncio.run(run_both())
+    assert p1 == "/CtbCap_Recordings/Bellacle/sess_1"
+    assert p2 == "/CtbCap_Recordings/Sumi_y/sess_2"
+    assert p3 == "/CtbCap_Recordings/Sumi_y/sess_3"
+    # CtbCap_Recordings and Bellacle already existed -> MUST NOT be created; Sumi_y must be created only ONCE
+    assert "/CtbCap_Recordings" not in created_calls
+    assert "/CtbCap_Recordings/Bellacle" not in created_calls
+    assert created_calls.count("/CtbCap_Recordings/Sumi_y") == 1
+
+
+
 
 
 

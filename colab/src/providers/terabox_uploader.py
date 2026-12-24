@@ -134,6 +134,8 @@ class TeraboxUploader:
     def __init__(self) -> None:
         self._locate_cache: dict[str, tuple[list[str], float]] = {}
         self._folder_cache: set[str] = set()
+        self._folder_paths: dict[str, str] = {}
+        self._folder_locks: dict[str, asyncio.Lock] = {}
         self._ready_accounts: set[str] = set()
         self._clients: dict[str, httpx.AsyncClient] = {}
 
@@ -253,38 +255,95 @@ class TeraboxUploader:
         if not getattr(acc, "jstoken", ""):
             raise TeraboxAuthError("Không lấy được jsToken từ TeraBox (cookie ndus có thể đã hết hạn).")
 
+    async def _find_child_folder(self, client: httpx.AsyncClient, acc: Any, parent: str, name: str) -> str:
+        base = self._base(acc)
+        target_low = name.strip().lower()
+        for page in range(1, 11):
+            try:
+                resp = await client.get(
+                    f"{base}/api/list",
+                    params={**CONST_PARAMS, "order": "time", "desc": 1, "dir": parent or "/", "num": 500, "page": page, "showempty": 0},
+                    headers=self._headers(acc),
+                )
+                self._remember_cookies(acc, resp)
+                payload = resp.json()
+                if payload.get("errno") not in (None, 0, "0"):
+                    break
+                items = list(payload.get("list") or [])
+                for item in items:
+                    if int(item.get("isdir") or 0) == 1:
+                        fname = str(item.get("server_filename") or "").strip()
+                        if fname.lower() == target_low and item.get("path"):
+                            return str(item["path"])
+                if len(items) < 500:
+                    break
+            except Exception:
+                break
+        return ""
+
     async def ensure_folder_path(self, acc: Any, relative_dir: str, root_folder: str = DRIVE_ROOT_FOLDER) -> str:
         rel_parts = [s.strip() for s in str(relative_dir or "").split("/") if s.strip()]
         if rel_parts and rel_parts[0].lower() == str(root_folder or "").strip().lower():
             segments = rel_parts
         else:
             segments = [root_folder, *rel_parts] if root_folder else rel_parts
+        if not segments:
+            return "/"
+        full_candidate = "/" + "/".join(segments)
+        full_cache_key = f"{acc.id}:{full_candidate}"
+        if full_cache_key in self._folder_cache:
+            return self._folder_paths.get(full_cache_key.lower(), full_candidate)
+
+        client = self._get_client(acc, upload=False)
+        await self._ensure_ready(client, acc)
         base = self._base(acc)
         cur = ""
-        async with httpx.AsyncClient(cookies=self._cookies(acc), timeout=httpx.Timeout(30.0, connect=15.0)) as client:
-            await self._bootstrap_tokens(client, acc)
-            for seg in segments:
-                cur = f"{cur}/{seg}"
-                cache_key = f"{acc.id}:{cur}"
-                if cache_key in self._folder_cache:
+        for seg in segments:
+            parent_dir = cur or "/"
+            next_candidate = f"{cur}/{seg}"
+            cache_key = f"{acc.id}:{next_candidate}"
+            low_key = cache_key.lower()
+            if cache_key in self._folder_cache or low_key in self._folder_paths:
+                cur = self._folder_paths.get(low_key, next_candidate)
+                continue
+            lock_key = f"{acc.id}:{parent_dir.lower()}:{seg.lower()}"
+            lock = self._folder_locks.setdefault(lock_key, asyncio.Lock())
+            async with lock:
+                if cache_key in self._folder_cache or low_key in self._folder_paths:
+                    cur = self._folder_paths.get(low_key, next_candidate)
                     continue
+                existing = await self._find_child_folder(client, acc, parent_dir, seg)
+                if existing:
+                    cur = existing
+                    self._folder_cache.add(cache_key)
+                    self._folder_paths[low_key] = existing
+                    continue
+                created_path = next_candidate
                 for attempt in range(2):
                     resp = await client.post(
                         f"{base}/api/create",
                         params={**CONST_PARAMS, "a": "commit", "jsToken": acc.jstoken},
-                        data={"path": cur, "isdir": "1", "block_list": "[]"},
+                        data={"path": next_candidate, "isdir": "1", "block_list": "[]"},
                         headers=self._headers(acc, {"Content-Type": "application/x-www-form-urlencoded"}),
                     )
+                    self._remember_cookies(acc, resp)
                     payload = resp.json()
                     errno = payload.get("errno")
                     if errno == -8:
+                        found = await self._find_child_folder(client, acc, parent_dir, seg)
+                        if found:
+                            created_path = found
                         break
                     if errno is not None and int(errno) in TOKEN_EXPIRED_ERRNOS and attempt == 0:
                         await self._bootstrap_tokens(client, acc, force=True)
                         continue
-                    self._check_errno(payload, f"mkdir({cur})")
+                    self._check_errno(payload, f"mkdir({next_candidate})")
+                    if payload.get("path"):
+                        created_path = str(payload["path"])
                     break
+                cur = created_path
                 self._folder_cache.add(cache_key)
+                self._folder_paths[low_key] = cur
         return cur or "/"
 
     async def _locate_upload_hosts(self, client: httpx.AsyncClient, acc: Any, *, force: bool = False) -> list[str]:
