@@ -452,6 +452,14 @@ async def _relay_loop(manager: RecordJobManager, watcher: Any = None) -> None:
                 max_wait_sec=float(msg.get("maxWaitSec") or (42 * 60.0)),
             )
             await notify_cb("drain_ack", {**drain_res, "metrics": get_server_metrics(manager, watcher)})
+        elif typ == "handoff_job":
+            target_jid = str(msg.get("jobId") or "").strip()
+            if target_jid and hasattr(manager, "request_job_handoff"):
+                manager.request_job_handoff(
+                    target_jid,
+                    replacement_room_id=str(msg.get("replacementRoomId") or ""),
+                    reason=str(msg.get("reason") or "autoscale_rebalance"),
+                )
         elif typ == "import_session":
             sess_data = msg.get("session")
             if isinstance(sess_data, dict):

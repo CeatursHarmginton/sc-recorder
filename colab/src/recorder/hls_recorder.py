@@ -669,6 +669,31 @@ class RecordJobManager:
             "activeJobs": self.active_job_count(),
         }
 
+    def request_job_handoff(
+        self,
+        job_id: str,
+        *,
+        replacement_room_id: str = "",
+        reason: str = "autoscale_rebalance",
+        max_wait_sec: float = 42 * 60.0,
+    ) -> dict[str, Any]:
+        """Gracefully hand off a single active job at its next part boundary without draining the whole server."""
+        j = self.jobs.get(job_id)
+        if not j or j.status not in {"queued", "recording", "waiting_target_account"} or j.job_id.startswith("merge_"):
+            return {"ok": False, "jobId": job_id}
+        if not j.drain_after_current_part:
+            j.drain_after_current_part = True
+            j.drain_requested_at = time.monotonic()
+            j.drain_max_wait_sec = max(60.0, float(max_wait_sec or 42 * 60.0))
+            if replacement_room_id:
+                j.replacement_room_id = str(replacement_room_id)
+            j.log(
+                f"[Auto-Scale] Chia tải sang server {j.replacement_room_id or 'mới'}: "
+                f"ghi nốt part hiện tại rồi bàn giao ngay không gián đoạn..."
+            )
+            asyncio.create_task(self._emit("progress", j))
+        return {"ok": True, "jobId": job_id, "replacementRoomId": j.replacement_room_id, "reason": reason}
+
     async def _check_and_emit_server_drained(self) -> None:
         if not self.draining or self._server_drained_emitted:
             return
@@ -1183,6 +1208,8 @@ class RecordJobManager:
                 job.step = "recording" if job.job_id in self._active_procs else "uploading"
 
     async def _sync_manifest_to_drive(self, sess: StreamSession, job: RecordJobState | None = None) -> None:
+        if sess.status == "handed_off":
+            return
         if not sess.manifest_path().is_file() or not self.drive_pool.accounts:
             return
         if not sess.uploaded_parts and not sess.merged_full_file:
@@ -1399,19 +1426,34 @@ class RecordJobManager:
         processed_raw: set[str] = set()
         upload_queue: asyncio.Queue[list[PendingFragment] | None] = asyncio.Queue()
         self._upload_queues[job.job_id] = upload_queue
+        unallocated_groups = 0
+        handed_off_in_bg = False
+
+        def _enqueue_upload_group(grp: list[PendingFragment]) -> None:
+            nonlocal unallocated_groups
+            unallocated_groups += 1
+            upload_queue.put_nowait(grp)
 
         async def _upload_worker() -> None:
-            while True:
-                grp = await upload_queue.get()
-                try:
-                    if grp is None:
-                        return
-                    await self._build_and_upload_group(sess, grp, job)
-                except Exception as u_exc:
-                    job.log(f"[Drive Upload] Lỗi upload background: {u_exc}")
-                    await self._emit("progress", job)
-                finally:
-                    upload_queue.task_done()
+            nonlocal unallocated_groups
+            try:
+                while True:
+                    grp = await upload_queue.get()
+                    try:
+                        if grp is None:
+                            return
+                        unallocated_groups = max(0, unallocated_groups - 1)
+                        await self._build_and_upload_group(sess, grp, job)
+                    except Exception as u_exc:
+                        job.log(f"[Drive Upload] Lỗi upload background: {u_exc}")
+                        await self._emit("progress", job)
+                    finally:
+                        upload_queue.task_done()
+            finally:
+                self._upload_queues.pop(job.job_id, None)
+                self._upload_workers.pop(job.job_id, None)
+                if self.draining:
+                    asyncio.create_task(self._check_and_emit_server_drained())
 
         upload_task = asyncio.create_task(_upload_worker())
         self._upload_workers[job.job_id] = upload_task
@@ -1631,14 +1673,14 @@ class RecordJobManager:
                             )
                             groups = coalescer.push_fragment(frag)
                             for grp in groups:
-                                upload_queue.put_nowait(grp)
+                                _enqueue_upload_group(grp)
 
                         if job.drain_after_current_part:
                             # Exact part boundary reached! Flush coalescer so this completed part uploads immediately,
                             # discard any <2s newly opened segment stub, and hand off streamer right after upload.
                             flushed = coalescer.flush_all()
                             if flushed:
-                                upload_queue.put_nowait(flushed)
+                                _enqueue_upload_group(flushed)
                             newest_stub = raw_files[-1]
                             job.handed_off = True
                             job.stop_requested = True
@@ -1778,13 +1820,13 @@ class RecordJobManager:
                     )
                     groups = coalescer.push_fragment(frag)
                     for grp in groups:
-                        upload_queue.put_nowait(grp)
+                        _enqueue_upload_group(grp)
 
                 if job.force_upload_requested:
                     job.force_upload_requested = False
                     flushed = coalescer.flush_all()
                     if flushed:
-                        upload_queue.put_nowait(flushed)
+                        _enqueue_upload_group(flushed)
                     job.log(
                         f"[Force Upload ✓] Đã đóng part hiện tại và đưa vào hàng đợi upload Google Drive "
                         f"({upload_queue.qsize()} part chờ). Ghi tiếp luồng không gián đoạn..."
@@ -1865,23 +1907,33 @@ class RecordJobManager:
                     if fresh.get("unblockedRegion"):
                         job.options["unblockedRegion"] = str(fresh["unblockedRegion"])
 
-            # Wait for all queued background segment uploads to finish before finalizing or entering grace_period
-            upload_queue.put_nowait(None)
-            await upload_task
-
             if job.handed_off or (self.draining and not job.finalize_on_stop):
                 leftover = coalescer.flush_all()
                 if leftover:
-                    await self._build_and_upload_group(sess, leftover, job)
+                    _enqueue_upload_group(leftover)
+                upload_queue.put_nowait(None)
+                # Hand off streamer immediately so the new server records the next part without waiting
+                # for pending uploads on the old server; upload_task continues in background until drained.
+                handed_off_in_bg = True
+                pending_up_count = max(0, int(unallocated_groups))
+                handoff_sess_dict = sess.to_dict()
+                handoff_sess_dict["next_part_index"] = int(sess.next_part_index or 1) + pending_up_count
+                handoff_sess_dict["status"] = "handed_off"
                 sess.status = "handed_off"
                 self.session_manager.save_session(sess)
                 job.status = "completed"
                 job.step = "handed_off"
-                done_part_num = max(0, sess.next_part_index - 1)
-                job.log(
-                    f"[Handoff ✓] Đã tải & upload xong part #{done_part_num} lên Drive. "
-                    f"Chuyển ngay {job.username} sang server mới ghi tiếp part #{sess.next_part_index}!"
-                )
+                next_idx = handoff_sess_dict["next_part_index"]
+                if pending_up_count > 0:
+                    job.log(
+                        f"[Handoff ✓] Đã đóng part hiện tại ({pending_up_count} part đang upload nền). "
+                        f"Bàn giao ngay {job.username} sang server mới ghi tiếp part #{next_idx}!"
+                    )
+                else:
+                    job.log(
+                        f"[Handoff ✓] Đã đóng part hiện tại. "
+                        f"Bàn giao ngay {job.username} sang server mới ghi tiếp part #{next_idx}!"
+                    )
                 await self._emit("done", job)
                 if self.notify_cb:
                     try:
@@ -1895,25 +1947,29 @@ class RecordJobManager:
                             "options": job.options,
                             "replacementRoomId": job.replacement_room_id or self.replacement_room_id,
                             "streamOnline": not stream_went_offline,
-                            "session": sess.to_dict(),
+                            "session": handoff_sess_dict,
                         })
                     except Exception:
                         pass
-            elif job.finalize_on_stop:
-                await self.finalize_session(sess.session_id, job)
             else:
-                # Flush buffered short fragments into a safe part on Drive so nothing is lost,
-                # while keeping session in grace_period for 20 minutes in case streamer comes right back.
-                leftover = coalescer.flush_all()
-                if leftover:
-                    await self._build_and_upload_group(sess, leftover, job)
-                sess.status = "grace_period"
-                self.session_manager.save_session(sess)
-                await self._sync_manifest_to_drive(sess, job)
-                job.status = "completed"
-                job.step = "grace_period"
-                job.log(f"Tạm xong lượt ghi. Folder {sess.folder_name} giữ mở {SESSION_GAP_MINUTES}p để tự gộp nếu stream quay lại.")
-                await self._emit("done", job)
+                # Wait for all queued background segment uploads to finish before finalizing or entering grace_period
+                upload_queue.put_nowait(None)
+                await upload_task
+                if job.finalize_on_stop:
+                    await self.finalize_session(sess.session_id, job)
+                else:
+                    # Flush buffered short fragments into a safe part on Drive so nothing is lost,
+                    # while keeping session in grace_period for 20 minutes in case streamer comes right back.
+                    leftover = coalescer.flush_all()
+                    if leftover:
+                        await self._build_and_upload_group(sess, leftover, job)
+                    sess.status = "grace_period"
+                    self.session_manager.save_session(sess)
+                    await self._sync_manifest_to_drive(sess, job)
+                    job.status = "completed"
+                    job.step = "grace_period"
+                    job.log(f"Tạm xong lượt ghi. Folder {sess.folder_name} giữ mở {SESSION_GAP_MINUTES}p để tự gộp nếu stream quay lại.")
+                    await self._emit("done", job)
 
         except Exception as exc:
             if not upload_task.done():
@@ -1929,10 +1985,11 @@ class RecordJobManager:
             await self._emit("error", job)
         finally:
             await _close_socks_bridge()
-            self._upload_queues.pop(job.job_id, None)
-            self._upload_workers.pop(job.job_id, None)
-            if self.draining:
-                asyncio.create_task(self._check_and_emit_server_drained())
+            if not handed_off_in_bg:
+                self._upload_queues.pop(job.job_id, None)
+                self._upload_workers.pop(job.job_id, None)
+                if self.draining:
+                    asyncio.create_task(self._check_and_emit_server_drained())
 
     async def scan_drive_sessions(self) -> list[dict[str, Any]]:
         return await self.drive_uploader.scan_sessions(self.drive_pool)

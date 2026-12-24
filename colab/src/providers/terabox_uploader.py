@@ -46,7 +46,6 @@ def _pick_terabox_part_size(file_size: int) -> int:
 LOCATE_TTL = 600.0
 UPLOAD_CONCURRENCY = 32
 FALLBACK_UPLOAD_HOSTS = (
-    "https://d.terabox.com",
     "https://dm1-cdata.terabox.com",
     "https://dm2-cdata.terabox.com",
     "https://kul-cdata.terabox.com",
@@ -171,19 +170,34 @@ class TeraboxUploader:
         if upload:
             c = httpx.AsyncClient(
                 cookies=self._cookies(acc),
-                timeout=httpx.Timeout(120.0, connect=15.0, write=120.0, pool=60.0),
+                timeout=httpx.Timeout(60.0, connect=10.0, write=60.0, pool=30.0),
                 headers={"User-Agent": CHROME_UA},
                 limits=httpx.Limits(max_connections=64, max_keepalive_connections=32),
             )
         else:
             c = httpx.AsyncClient(
                 cookies=self._cookies(acc),
-                timeout=httpx.Timeout(30.0, connect=15.0),
+                timeout=httpx.Timeout(20.0, connect=10.0),
                 headers={"User-Agent": CHROME_UA},
                 follow_redirects=True,
             )
         self._clients[key] = c
         return c
+
+    async def _reset_client(self, acc: Any, *, upload: bool | None = None) -> None:
+        acc_id = str(getattr(acc, "id", "") or id(acc))
+        keys = (
+            [f"{acc_id}:up", f"{acc_id}:api"]
+            if upload is None
+            else [f"{acc_id}:{'up' if upload else 'api'}"]
+        )
+        for key in keys:
+            c = self._clients.pop(key, None)
+            if c is not None and hasattr(c, "aclose"):
+                try:
+                    await c.aclose()
+                except Exception:
+                    pass
 
     def _base(self, acc: Any) -> str:
         return (getattr(acc, "regionHost", "") or DEFAULT_HOST).rstrip("/")
@@ -396,6 +410,7 @@ class TeraboxUploader:
                         **self._headers(acc, {"Referer": f"{base}/vietnamese/main?category=all"}),
                         "Content-Type": "application/json;charset=UTF-8",
                     },
+                    timeout=5.0,
                 )
                 self._remember_cookies(acc, resp)
                 payload = resp.json()
@@ -428,36 +443,53 @@ class TeraboxUploader:
         hashes: dict[str, Any],
         rtype: str,
     ) -> str:
-        base = self._base(acc)
         pre: dict[str, Any] = {}
-        for attempt in range(2):
-            resp = await client.post(
-                f"{base}/api/precreate",
-                params={**CONST_PARAMS, "jsToken": acc.jstoken},
-                data={
-                    "path": remote_path,
-                    "autoinit": "1",
-                    "target_path": folder_path,
-                    "block_list": json.dumps(hashes["chunks"]),
-                    "size": str(size),
-                    "rtype": rtype,
-                    "file_limit_switch_v34": "true",
-                    "g_identity": "",
-                    "local_mtime": "0",
-                    "content-md5": hashes["file"],
-                    "slice-md5": hashes["slice"],
-                    "content-crc32": str(hashes["crc32"]),
-                },
-                headers=self._headers(acc, {"Content-Type": "application/x-www-form-urlencoded"}),
-            )
+        last_exc: Exception | None = None
+        for attempt in range(4):
+            base = self._base(acc)
+            try:
+                resp = await client.post(
+                    f"{base}/api/precreate",
+                    params={**CONST_PARAMS, "jsToken": acc.jstoken},
+                    data={
+                        "path": remote_path,
+                        "autoinit": "1",
+                        "target_path": folder_path,
+                        "block_list": json.dumps(hashes["chunks"]),
+                        "size": str(size),
+                        "rtype": rtype,
+                        "file_limit_switch_v34": "true",
+                        "g_identity": "",
+                        "local_mtime": "0",
+                        "content-md5": hashes["file"],
+                        "slice-md5": hashes["slice"],
+                        "content-crc32": str(hashes["crc32"]),
+                    },
+                    headers=self._headers(acc, {"Content-Type": "application/x-www-form-urlencoded"}),
+                )
+            except (httpx.HTTPError, TimeoutError, OSError) as exc:
+                last_exc = exc
+                if attempt < 3:
+                    await self._reset_client(acc, upload=True)
+                    client = self._get_client(acc, upload=True)
+                    acc_id = str(getattr(acc, "id", "") or "")
+                    if acc_id:
+                        self._ready_accounts.discard(acc_id)
+                    await self._ensure_ready(client, acc)
+                    await asyncio.sleep(0.5 * (attempt + 1))
+                    continue
+                raise
             self._remember_cookies(acc, resp)
             pre = resp.json()
             errno = pre.get("errno")
-            if errno is not None and int(errno) in TOKEN_EXPIRED_ERRNOS and attempt == 0:
+            if errno is not None and int(errno) in TOKEN_EXPIRED_ERRNOS and attempt < 2:
                 await self._bootstrap_tokens(client, acc, force=True)
                 continue
             self._check_errno(pre, f"precreate({remote_path})")
             break
+        else:
+            if last_exc:
+                raise last_exc
 
         upload_id = str(pre.get("uploadid") or pre.get("upload_id") or "")
         if not upload_id:
@@ -489,7 +521,9 @@ class TeraboxUploader:
         upload_id = await self._precreate_upload(client, acc, remote_path, folder_path, size, hashes, rtype)
 
         part_sizes = [0] if size == 0 else [min(part_size, size - off) for off in range(0, size, part_size)]
-        conc_tiers = (UPLOAD_CONCURRENCY, 8) if part_size <= UPLOAD_PART_SIZE else ((12, 4) if part_size <= 16 * 1024 * 1024 else (6, 3))
+        conc_tiers = (UPLOAD_CONCURRENCY, 16, 8) if part_size <= UPLOAD_PART_SIZE else ((12, 4) if part_size <= 16 * 1024 * 1024 else (6, 3))
+        part_timeout_s = max(45.0, (part_size / (4 * 1024 * 1024)) * 45.0)
+        part_timeout = httpx.Timeout(part_timeout_s, connect=10.0, write=part_timeout_s, pool=30.0)
         upload_hosts = await self._locate_upload_hosts(client, acc)
 
         uploaded_ok = False
@@ -505,16 +539,19 @@ class TeraboxUploader:
                 for conc in conc_tiers:
                     try:
                         sem = asyncio.Semaphore(conc)
+                        abort_host = False
 
                         async def run_part(idx: int, psize: int) -> None:
-                            nonlocal done_bytes
-                            if idx in done_parts:
+                            nonlocal done_bytes, abort_host
+                            if idx in done_parts or abort_host:
                                 return
                             async with sem:
-                                if idx in done_parts:
+                                if idx in done_parts or abort_host:
                                     return
                                 data = await asyncio.to_thread(_read_part, local_path, idx, psize, part_size)
-                                for attempt in range(3):
+                                for attempt in range(4):
+                                    if abort_host:
+                                        return
                                     try:
                                         r = await client.post(
                                             f"{uhost}/rest/2.0/pcs/superfile2",
@@ -527,6 +564,7 @@ class TeraboxUploader:
                                             },
                                             files={"file": ("blob", data, "application/octet-stream")},
                                             headers={"Origin": base, "Referer": f"{base}/"},
+                                            timeout=part_timeout,
                                         )
                                         self._remember_cookies(acc, r)
                                         r.raise_for_status()
@@ -540,30 +578,26 @@ class TeraboxUploader:
                                         return
                                     except httpx.HTTPStatusError as exc:
                                         if exc.response is not None and exc.response.status_code in (401, 403):
+                                            abort_host = True
                                             raise
-                                        if attempt >= 2:
+                                        if attempt >= 3:
                                             raise
-                                        await asyncio.sleep(0.5 * (attempt + 1))
+                                        await asyncio.sleep(0.4 * (attempt + 1))
+                                    except (TeraboxAuthError, TeraboxQuotaError, TeraboxFileSizeLimitError):
+                                        abort_host = True
+                                        raise
                                     except Exception:
-                                        if attempt >= 2:
+                                        if attempt >= 3:
                                             raise
-                                        await asyncio.sleep(0.5 * (attempt + 1))
+                                        await asyncio.sleep(0.4 * (attempt + 1))
 
                         pending_tasks = [
-                            asyncio.create_task(run_part(i, ps))
+                            run_part(i, ps)
                             for i, ps in enumerate(part_sizes)
                             if i not in done_parts
                         ]
                         if pending_tasks:
-                            done_t, pending_t = await asyncio.wait(pending_tasks, return_when=asyncio.FIRST_EXCEPTION)
-                            for pt in pending_t:
-                                pt.cancel()
-                            if pending_t:
-                                await asyncio.gather(*pending_t, return_exceptions=True)
-                            for dt in done_t:
-                                exc = dt.exception()
-                                if exc is not None:
-                                    raise exc
+                            await asyncio.gather(*pending_tasks)
                         uploaded_ok = True
                         break
                     except httpx.HTTPStatusError as exc:
@@ -571,6 +605,8 @@ class TeraboxUploader:
                         if exc.response is not None and exc.response.status_code in (401, 403):
                             break
                         continue
+                    except (TeraboxAuthError, TeraboxQuotaError, TeraboxFileSizeLimitError):
+                        raise
                     except Exception as exc:
                         last_err = exc
                         continue
@@ -591,32 +627,41 @@ class TeraboxUploader:
 
         commit_resp = None
         created: dict[str, Any] = {}
-        for c_attempt in range(3):
-            commit_resp = await client.post(
-                f"{base}/api/create",
-                params={**CONST_PARAMS, "a": "commit", "jsToken": acc.jstoken},
-                data={
-                    "path": remote_path,
-                    "size": str(size),
-                    "isdir": "0",
-                    "uploadid": upload_id,
-                    "target_path": folder_path,
-                    "block_list": json.dumps(block_list),
-                    "content-md5": hashes["file"],
-                    "slice-md5": hashes["slice"],
-                    "content-crc32": str(hashes["crc32"]),
-                    "rtype": rtype,
-                    "local_mtime": "0",
-                },
-                headers=self._headers(acc, {"Content-Type": "application/x-www-form-urlencoded"}),
-            )
+        for c_attempt in range(4):
+            base = self._base(acc)
+            try:
+                commit_resp = await client.post(
+                    f"{base}/api/create",
+                    params={**CONST_PARAMS, "a": "commit", "jsToken": acc.jstoken},
+                    data={
+                        "path": remote_path,
+                        "size": str(size),
+                        "isdir": "0",
+                        "uploadid": upload_id,
+                        "target_path": folder_path,
+                        "block_list": json.dumps(block_list),
+                        "content-md5": hashes["file"],
+                        "slice-md5": hashes["slice"],
+                        "content-crc32": str(hashes["crc32"]),
+                        "rtype": rtype,
+                        "local_mtime": "0",
+                    },
+                    headers=self._headers(acc, {"Content-Type": "application/x-www-form-urlencoded"}),
+                )
+            except (httpx.HTTPError, TimeoutError, OSError):
+                if c_attempt < 3:
+                    await self._reset_client(acc, upload=True)
+                    client = self._get_client(acc, upload=True)
+                    await asyncio.sleep(0.6 * (c_attempt + 1))
+                    continue
+                raise
             self._remember_cookies(acc, commit_resp)
             created = commit_resp.json()
             c_errno = created.get("errno")
-            if c_errno is not None and int(c_errno) in TOKEN_EXPIRED_ERRNOS and c_attempt < 2:
+            if c_errno is not None and int(c_errno) in TOKEN_EXPIRED_ERRNOS and c_attempt < 3:
                 await self._bootstrap_tokens(client, acc, force=True)
                 continue
-            if c_errno is not None and int(c_errno) == 10 and c_attempt < 2:
+            if c_errno is not None and int(c_errno) == 10 and c_attempt < 3:
                 await asyncio.sleep(1.0)
                 continue
             self._check_errno(created, f"commit({remote_path})")

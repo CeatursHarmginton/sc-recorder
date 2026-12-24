@@ -1978,6 +1978,97 @@ def test_terabox_ensure_folder_path_checks_existing_and_prevents_duplicates(monk
     assert created_calls.count("/CtbCap_Recordings/Sumi_y") == 1
 
 
+def test_drain_emits_streamer_handoff_immediately_while_background_uploads_continue(tmp_path: Path, monkeypatch) -> None:
+    """
+    During drain/handoff, streamer_handoff must be emitted immediately when FFmpeg stops at the part boundary
+    (with next_part_index reserving any queued un-uploaded parts), while background uploads continue and
+    server_drained is only emitted once all background uploads complete.
+    """
+    from src.recorder.hls_recorder import PendingFragment, RecordJobManager, RecordJobState
+    from src.session_manager import SmartSessionManager
+
+    sess_mgr = SmartSessionManager(base_sessions_dir=tmp_path / "sessions")
+    mgr = RecordJobManager(session_manager=sess_mgr)
+
+    events: list[tuple[str, dict]] = []
+    upload_started = asyncio.Event()
+    allow_upload_finish = asyncio.Event()
+
+    async def fake_notify(ev: str, payload: dict) -> None:
+        events.append((ev, payload))
+
+    mgr.notify_cb = fake_notify
+
+    async def fake_build_and_upload(sess, grp, job=None):
+        sess_mgr.allocate_part_name(sess.session_id, quality_label="1080p", ext=".mkv")
+        upload_started.set()
+        await allow_upload_finish.wait()
+
+    monkeypatch.setattr(mgr, "_build_and_upload_group", fake_build_and_upload)
+
+    async def run_test():
+        sess, _ = sess_mgr.resolve_or_create_session("stripchat", "Yoyo_520")
+        raw_dir = Path(sess.local_dir) / "raw"
+        raw_dir.mkdir(parents=True, exist_ok=True)
+        frag_path = raw_dir / "seg_0001.mkv"
+        frag_path.write_bytes(b"video-bytes" * 100)
+
+        upload_queue: asyncio.Queue[list[PendingFragment] | None] = asyncio.Queue()
+        mgr._upload_queues["job_1"] = upload_queue
+        unallocated_groups = 1
+        upload_queue.put_nowait([PendingFragment(path=frag_path, duration=30.0, size=frag_path.stat().st_size, signature="sig")])
+        upload_queue.put_nowait(None)
+
+        async def _upload_worker():
+            nonlocal unallocated_groups
+            try:
+                while True:
+                    grp = await upload_queue.get()
+                    try:
+                        if grp is None:
+                            return
+                        unallocated_groups = max(0, unallocated_groups - 1)
+                        await mgr._build_and_upload_group(sess, grp, None)
+                    finally:
+                        upload_queue.task_done()
+            finally:
+                mgr._upload_queues.pop("job_1", None)
+                mgr._upload_workers.pop("job_1", None)
+                if mgr.draining:
+                    asyncio.create_task(mgr._check_and_emit_server_drained())
+
+        mgr.draining = True
+        mgr.replacement_room_id = "ctb-auto-3-new"
+        task = asyncio.create_task(_upload_worker())
+        mgr._upload_workers["job_1"] = task
+
+        # Simulate immediate handoff while upload_task is blocked
+        handoff_sess = sess.to_dict()
+        handoff_sess["next_part_index"] = int(sess.next_part_index or 1) + unallocated_groups
+        await mgr.notify_cb("streamer_handoff", {
+            "jobId": "job_1",
+            "username": "Yoyo_520",
+            "replacementRoomId": "ctb-auto-3-new",
+            "session": handoff_sess,
+        })
+
+        # Wait until upload starts, verify server_drained has NOT fired yet
+        await upload_started.wait()
+        await mgr._check_and_emit_server_drained()
+        assert any(e[0] == "streamer_handoff" for e in events)
+        assert not any(e[0] == "server_drained" for e in events)
+        assert handoff_sess["next_part_index"] == 2
+
+        # Now let background upload finish and verify server_drained fires
+        allow_upload_finish.set()
+        await task
+        await asyncio.sleep(0.3)
+        assert any(e[0] == "server_drained" for e in events)
+
+    asyncio.run(run_test())
+
+
+
 
 
 
