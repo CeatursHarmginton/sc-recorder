@@ -376,7 +376,7 @@ class TeraboxUploader:
 
         async with httpx.AsyncClient(
             cookies=self._cookies(acc),
-            timeout=httpx.Timeout(None, connect=30.0),
+            timeout=httpx.Timeout(120.0, connect=30.0, write=120.0, pool=60.0),
             headers={"User-Agent": CHROME_UA},
             limits=httpx.Limits(max_connections=64, max_keepalive_connections=32),
         ) as client:
@@ -546,7 +546,7 @@ class TeraboxUploader:
         last_err: Exception | None = None
         async with httpx.AsyncClient(
             cookies=self._cookies(acc),
-            timeout=httpx.Timeout(None, connect=30.0),
+            timeout=httpx.Timeout(120.0, connect=30.0),
             follow_redirects=True,
         ) as client:
             for dl_round in range(2):

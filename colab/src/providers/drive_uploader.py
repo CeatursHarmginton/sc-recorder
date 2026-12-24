@@ -991,6 +991,10 @@ class DriveUploader:
 
             folder_acc_id = preferred_folder_account_id or preferred_account_id
             use_folder_id = preferred_folder_id if (preferred_folder_id and folder_acc_id and acc.id == folder_acc_id) else ""
+            if on_log:
+                slot = pool.account_slot_number(acc.id)
+                prov = getattr(acc, "provider", "drive") or "drive"
+                on_log(f"[Drive Pool] Đang upload {remote_name or local_path.name} -> #{slot} ({prov}: {acc.email or acc.displayName or acc.id})")
             try:
                 res = await self.upload_file(
                     acc,
