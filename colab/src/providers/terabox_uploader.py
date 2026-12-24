@@ -30,7 +30,7 @@ CHROME_UA = (
 CONST_PARAMS = {"app_id": "250528", "web": "1", "channel": "dubox", "clienttype": "0"}
 UPLOAD_PART_SIZE = 4 * 1024 * 1024
 LOCATE_TTL = 600.0
-UPLOAD_CONCURRENCY = 8
+UPLOAD_CONCURRENCY = 32
 FALLBACK_UPLOAD_HOSTS = (
     "https://d.terabox.com",
     "https://dm1-cdata.terabox.com",
@@ -394,7 +394,7 @@ class TeraboxUploader:
                     if locate_pass > 0 or host_idx > 0:
                         # A different host will not accept the previous host's uploadid.
                         upload_id = await self._precreate_upload(client, acc, remote_path, folder_path, size, hashes, rtype)
-                    for conc in (UPLOAD_CONCURRENCY, 4, 2, 1):
+                    for conc in (UPLOAD_CONCURRENCY, 16, 8, 4, 2, 1):
                         try:
                             sem = asyncio.Semaphore(conc)
                             prog_lock = asyncio.Lock()
@@ -466,7 +466,7 @@ class TeraboxUploader:
 
             commit_resp = None
             created: dict[str, Any] = {}
-            for c_attempt in range(2):
+            for c_attempt in range(3):
                 commit_resp = await client.post(
                     f"{base}/api/create",
                     params={**CONST_PARAMS, "a": "commit", "jsToken": acc.jstoken},
@@ -485,10 +485,14 @@ class TeraboxUploader:
                     },
                     headers=self._headers(acc, {"Content-Type": "application/x-www-form-urlencoded"}),
                 )
+                self._remember_cookies(acc, commit_resp)
                 created = commit_resp.json()
                 c_errno = created.get("errno")
-                if c_errno is not None and int(c_errno) in TOKEN_EXPIRED_ERRNOS and c_attempt == 0:
+                if c_errno is not None and int(c_errno) in TOKEN_EXPIRED_ERRNOS and c_attempt < 2:
                     await self._bootstrap_tokens(client, acc, force=True)
+                    continue
+                if c_errno is not None and int(c_errno) == 10 and c_attempt < 2:
+                    await asyncio.sleep(1.0)
                     continue
                 self._check_errno(created, f"commit({remote_path})")
                 break

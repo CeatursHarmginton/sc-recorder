@@ -1187,16 +1187,22 @@ class RecordJobManager:
             return
         if not sess.uploaded_parts and not sess.merged_full_file:
             return
-        try:
-            await self._upload_file_with_pool(
-                sess,
-                sess.manifest_path(),
-                "_session_manifest.json",
-                job,
-                replace_existing=True,
-            )
-        except Exception:
-            pass
+        for attempt in range(2):
+            try:
+                await self._upload_file_with_pool(
+                    sess,
+                    sess.manifest_path(),
+                    "_session_manifest.json",
+                    job,
+                    replace_existing=True,
+                )
+                return
+            except Exception as exc:
+                if attempt == 0:
+                    await asyncio.sleep(1.5)
+                    continue
+                if job:
+                    job.log(f"[Drive Manifest] ⚠ Không thể đồng bộ _session_manifest.json: {exc}")
 
     async def _build_and_upload_group(
         self,
