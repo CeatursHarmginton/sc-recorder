@@ -1764,6 +1764,7 @@ def test_terabox_superfile2_403_switches_upload_host_immediately(tmp_path: Path,
     TeraboxUploader must immediately switch to the next upload host instead of retrying 403 15 times
     on the same blocked host.
     """
+    import time
     import httpx
     from src.providers.terabox_uploader import TeraboxUploader
     from src.providers.drive_uploader import DriveAccount
@@ -1904,6 +1905,7 @@ def test_terabox_ensure_folder_path_checks_existing_and_prevents_duplicates(monk
     ensure_folder_path must list existing folders on TeraBox before calling /api/create
     and serialize concurrent calls per (parent, segment) so root/streamer folders are never duplicated.
     """
+    import time
     import httpx
     from src.providers.terabox_uploader import TeraboxUploader
     from src.providers.drive_uploader import DriveAccount
@@ -2074,6 +2076,7 @@ def test_terabox_commit_errno10_and_31355_switches_and_demotes_upload_host(tmp_p
     on the first upload host, TeraboxUploader must demote that host and immediately retry on
     the next upload host within the same upload_file call.
     """
+    import time
     import httpx
     from src.providers.terabox_uploader import TeraboxUploader
     from src.providers.drive_uploader import DriveAccount
@@ -2144,6 +2147,98 @@ def test_terabox_commit_errno10_and_31355_switches_and_demotes_upload_host(tmp_p
     assert res["provider"] == "terabox"
     assert superfile_hosts == ["https://flaky-edge.terabox.com", "https://dm1-cdata.terabox.com"]
     assert uploader._locate_cache["https://www.terabox.com"][0][0] == "https://dm1-cdata.terabox.com"
+
+
+def test_terabox_concurrent_reset_client_never_closes_inflight_client(tmp_path: Path, monkeypatch) -> None:
+    """
+    When one concurrent upload hits a network error and calls _reset_client(),
+    other in-flight uploads sharing the same account must NOT get
+    'Cannot send a request, as the client has been closed.'
+    """
+    import time
+    import httpx
+    from src.providers.terabox_uploader import TeraboxUploader
+    from src.providers.drive_uploader import DriveAccount
+
+    f1 = tmp_path / "f1.mkv"
+    f2 = tmp_path / "f2.mkv"
+    f1.write_bytes(b"a" * 2048)
+    f2.write_bytes(b"b" * 2048)
+
+    acc = DriveAccount(
+        id="tb_conc",
+        email="tb@terabox.com",
+        provider="terabox",
+        authMode="cookie",
+        cookies={"ndus": "fake_ndus"},
+        regionHost="https://www.terabox.com",
+        jstoken="fake_js",
+    )
+
+    uploader = TeraboxUploader()
+    uploader._folder_cache.add("tb_conc:/CtbCap_Recordings/S1")
+    uploader._folder_cache.add("tb_conc:/CtbCap_Recordings/S2")
+    uploader._locate_cache["https://www.terabox.com"] = (["https://dm1-cdata.terabox.com"], time.time() + 600)
+
+    class FakeResp:
+        def __init__(self, status_code: int, json_data: dict | None = None, url: str = "https://example.com"):
+            self.status_code = status_code
+            self._json = json_data or {}
+            self.text = ""
+            self.request = httpx.Request("POST", url)
+
+        def json(self):
+            return self._json
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise httpx.HTTPStatusError(f"Error '{self.status_code}'", request=self.request, response=self)
+
+    precreate_calls = 0
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            self.is_closed = False
+            self.cookies = httpx.Cookies()
+
+        async def aclose(self):
+            self.is_closed = True
+
+        async def get(self, url, **kwargs):
+            if self.is_closed:
+                raise RuntimeError("Cannot send a request, as the client has been closed.")
+            return FakeResp(200, {"data": {"uk": 1}}, url=url)
+
+        async def post(self, url, **kwargs):
+            nonlocal precreate_calls
+            if self.is_closed:
+                raise RuntimeError("Cannot send a request, as the client has been closed.")
+            if "/api/precreate" in url:
+                precreate_calls += 1
+                if precreate_calls == 1:
+                    raise httpx.ConnectError("All connection attempts failed")
+                return FakeResp(200, {"errno": 0, "uploadid": f"UP-{precreate_calls}"}, url=url)
+            if "/rest/2.0/pcs/superfile2" in url:
+                await asyncio.sleep(0.05)
+                if self.is_closed:
+                    raise RuntimeError("Cannot send a request, as the client has been closed.")
+                return FakeResp(200, {"errno": 0, "md5": "abc"}, url=url)
+            if "/api/create" in url:
+                return FakeResp(200, {"errno": 0, "fs_id": 100}, url=url)
+            return FakeResp(200, {}, url=url)
+
+    monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
+
+    async def run_both():
+        return await asyncio.gather(
+            uploader.upload_file(acc, f1, "CtbCap_Recordings/S1"),
+            uploader.upload_file(acc, f2, "CtbCap_Recordings/S2"),
+        )
+
+    r1, r2 = asyncio.run(run_both())
+    assert r1["provider"] == "terabox"
+    assert r2["provider"] == "terabox"
+
 
 
 

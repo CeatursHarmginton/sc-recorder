@@ -158,33 +158,49 @@ class TeraboxUploader:
         self._folder_locks: dict[str, asyncio.Lock] = {}
         self._ready_accounts: set[str] = set()
         self._clients: dict[str, httpx.AsyncClient] = {}
+        self._retired_clients: list[httpx.AsyncClient] = []
 
     def _get_client(self, acc: Any, *, upload: bool = False) -> httpx.AsyncClient:
         acc_id = str(getattr(acc, "id", "") or id(acc))
         key = f"{acc_id}:{'up' if upload else 'api'}"
         c = self._clients.get(key)
         if c is not None and not getattr(c, "is_closed", False):
-            for ck, cv in self._cookies(acc).items():
-                c.cookies.set(ck, cv)
+            if hasattr(c, "cookies") and hasattr(c.cookies, "set"):
+                for ck, cv in self._cookies(acc).items():
+                    c.cookies.set(ck, cv)
             return c
         if upload:
-            c = httpx.AsyncClient(
-                cookies=self._cookies(acc),
-                timeout=httpx.Timeout(60.0, connect=10.0, write=60.0, pool=30.0),
-                headers={"User-Agent": CHROME_UA},
-                limits=httpx.Limits(max_connections=64, max_keepalive_connections=32),
-            )
+            limits = httpx.Limits(max_connections=64, max_keepalive_connections=32, keepalive_expiry=20.0)
+            kwargs: dict[str, Any] = {
+                "cookies": self._cookies(acc),
+                "timeout": httpx.Timeout(60.0, connect=10.0, write=60.0, pool=30.0),
+                "headers": {"User-Agent": CHROME_UA},
+                "limits": limits,
+            }
+            try:
+                kwargs["transport"] = httpx.AsyncHTTPTransport(local_address="0.0.0.0", limits=limits)
+            except Exception:
+                pass
+            c = httpx.AsyncClient(**kwargs)
         else:
-            c = httpx.AsyncClient(
-                cookies=self._cookies(acc),
-                timeout=httpx.Timeout(20.0, connect=10.0),
-                headers={"User-Agent": CHROME_UA},
-                follow_redirects=True,
-            )
+            limits = httpx.Limits(max_connections=32, max_keepalive_connections=16, keepalive_expiry=20.0)
+            kwargs = {
+                "cookies": self._cookies(acc),
+                "timeout": httpx.Timeout(20.0, connect=10.0),
+                "headers": {"User-Agent": CHROME_UA},
+                "follow_redirects": True,
+                "limits": limits,
+            }
+            try:
+                kwargs["transport"] = httpx.AsyncHTTPTransport(local_address="0.0.0.0", limits=limits)
+            except Exception:
+                pass
+            c = httpx.AsyncClient(**kwargs)
         self._clients[key] = c
         return c
 
     async def _reset_client(self, acc: Any, *, upload: bool | None = None) -> None:
+        """Detach cached client(s) so new requests get a fresh pool without closing clients still in use by concurrent uploads."""
         acc_id = str(getattr(acc, "id", "") or id(acc))
         keys = (
             [f"{acc_id}:up", f"{acc_id}:api"]
@@ -193,9 +209,13 @@ class TeraboxUploader:
         )
         for key in keys:
             c = self._clients.pop(key, None)
-            if c is not None and hasattr(c, "aclose"):
+            if c is not None:
+                self._retired_clients.append(c)
+        while len(self._retired_clients) > 8:
+            old = self._retired_clients.pop(0)
+            if hasattr(old, "aclose"):
                 try:
-                    await c.aclose()
+                    await old.aclose()
                 except Exception:
                     pass
 
@@ -552,7 +572,8 @@ class TeraboxUploader:
                                     if abort_host:
                                         return
                                     try:
-                                        r = await client.post(
+                                        active_client = self._get_client(acc, upload=True)
+                                        r = await active_client.post(
                                             f"{uhost}/rest/2.0/pcs/superfile2",
                                             params={
                                                 "method": "upload",
@@ -585,7 +606,9 @@ class TeraboxUploader:
                                     except (TeraboxAuthError, TeraboxQuotaError, TeraboxFileSizeLimitError):
                                         abort_host = True
                                         raise
-                                    except Exception:
+                                    except Exception as exc:
+                                        if "closed" in str(exc).lower():
+                                            await self._reset_client(acc, upload=True)
                                         if attempt >= 3:
                                             raise
                                         await asyncio.sleep(0.4 * (attempt + 1))
