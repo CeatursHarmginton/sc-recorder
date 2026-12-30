@@ -12,9 +12,10 @@ import time
 def ensure_dependencies() -> None:
     if shutil.which("ffmpeg") is None and os.name != "nt":
         print("[Bootstrap] Installing ffmpeg & aria2...", flush=True)
-        subprocess.run(["apt-get", "update", "-qq"], check=False)
+        sudo = [] if (hasattr(os, "geteuid") and os.geteuid() == 0) else ["sudo"]
+        subprocess.run([*sudo, "apt-get", "update", "-qq"], check=False)
         subprocess.run(
-            ["apt-get", "install", "-y", "-qq", "git", "curl", "wget", "ffmpeg", "aria2"],
+            [*sudo, "apt-get", "install", "-y", "-qq", "git", "curl", "wget", "ffmpeg", "aria2"],
             check=False,
         )
 
